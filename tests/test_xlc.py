@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compiler tests for XL v0.1. Run: python xeno-lang/tests/test_xlc.py"""
 import os
+import json
 import subprocess
 import sys
 import tempfile
@@ -661,6 +662,179 @@ int main(void) {
             # and the compiled kernel must actually compute the right number
             run = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+
+class TestModules(unittest.TestCase):
+    """`import name` compiles a module graph into one C translation unit."""
+
+    def compile_files(self, files, root="main.xl"):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in files.items():
+                p = os.path.join(d, name)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(text)
+            return xlc.compile_path(os.path.join(d, root))
+
+    def test_module_import_codegen(self):
+        code, manifest, _ = self.compile_files({
+            "vec.xl": """
+const N: usize = 4
+struct Vec2 { x: f32 y: f32 }
+fn scale(v: Vec2, k: f32) -> Vec2 {
+  let r: Vec2
+  r.x = v.x * k
+  r.y = v.y * k
+  return r
+}
+@export
+fn dot(a: f32[N], b: f32[N]) -> f32 {
+  let acc: f32 = 0.0
+  for i in 0..N { acc += a[i] * b[i] }
+  return acc
+}
+""",
+            "main.xl": """
+import vec
+@export
+fn run(x: f32) -> f32 {
+  let v: Vec2
+  v.x = x
+  v.y = 2.0
+  let w: Vec2 = scale(v, 3.0)
+  let a: f32[N] = [1.0, 2.0, 3.0, 4.0]
+  let b: f32[N] = [4.0, 3.0, 2.0, 1.0]
+  return w.x + w.y + dot(a, b)
+}
+""",
+        })
+        # the imported struct is emitted before the importer's functions
+        self.assertLess(code.index("typedef struct Vec2"),
+                        code.index("XL_EXPORT float xl_run("))
+        self.assertIn("static inline Vec2 xl_scale(", code)
+        self.assertIn("xl_dot(a, b)", code)
+        by_name = {m["name"]: m for m in manifest}
+        self.assertEqual(by_name["dot"]["module"], "vec")
+        self.assertEqual(by_name["run"]["module"], "main")
+
+    def test_module_diamond_import_once(self):
+        code, _, _ = self.compile_files({
+            "d.xl": "fn base() -> i32 { return 7 }\n",
+            "b.xl": "import d\nfn b() -> i32 { return base() + 1 }\n",
+            "c.xl": "import d\nfn c() -> i32 { return base() + 2 }\n",
+            "main.xl": """
+import b
+import c
+@export
+fn run() -> i32 { return b() + c() }
+""",
+        })
+        # d is imported by both b and c but emitted exactly once
+        self.assertEqual(code.count("static inline int32_t xl_base(void) {"), 1)
+
+    def test_module_missing_import(self):
+        with self.assertRaises(xlc.XLError) as cm:
+            self.compile_files({"main.xl": "import nope\nfn f() { }\n"})
+        self.assertIn("cannot import 'nope'", cm.exception.msg)
+        self.assertEqual(cm.exception.line, 1)
+        self.assertTrue(cm.exception.file.endswith("main.xl"))
+
+    def test_module_cycle(self):
+        with self.assertRaises(xlc.XLError) as cm:
+            self.compile_files({
+                "a.xl": "import b\nfn a() { }\n",
+                "b.xl": "import a\nfn b() { }\n",
+            }, root="a.xl")
+        self.assertIn("import cycle: a.xl -> b.xl -> a.xl", cm.exception.msg)
+        with self.assertRaises(xlc.XLError) as cm:
+            self.compile_files({"s.xl": "import s\nfn f() { }\n"}, root="s.xl")
+        self.assertIn("import cycle: s.xl -> s.xl", cm.exception.msg)
+
+    def test_module_duplicate_definition(self):
+        with self.assertRaises(xlc.XLError) as cm:
+            self.compile_files({
+                "a.xl": "fn helper() -> i32 { return 1 }\n",
+                "b.xl": "fn helper() -> i32 { return 2 }\n",
+                "main.xl": "import a\nimport b\n@export\nfn run() -> i32 { return helper() }\n",
+            })
+        self.assertIn("duplicate function 'helper'", cm.exception.msg)
+        self.assertIn("also defined in a.xl", cm.exception.msg)
+        self.assertTrue(cm.exception.file.endswith("b.xl"))
+
+    def test_module_import_requires_file(self):
+        with self.assertRaises(xlc.XLError) as cm:
+            xlc.compile_source("import vec\nfn f() { }\n")
+        self.assertIn("import needs a file", cm.exception.msg)
+
+    def test_module_end_to_end_gcc(self):
+        files = {
+            "math.xl": """
+const N: usize = 4
+@export
+fn sum4(a: f32[N]) -> f32 {
+  let acc: f32 = 0.0
+  for i in 0..N { acc += a[i] }
+  return acc
+}
+""",
+            "main.xl": """
+import math
+@export
+fn run() -> f32 {
+  let a: f32[N] = [1.0, 2.0, 3.0, 4.0]
+  return sum4(a)
+}
+""",
+        }
+        driver = """
+#include <stdio.h>
+float xl_run(void);
+int main(void) {
+    float r = xl_run();
+    printf("%f\\n", r);
+    return (r > 9.99f && r < 10.01f) ? 0 : 1;
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in files.items():
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            c = os.path.join(d, "out.c")
+            man = os.path.join(d, "out.json")
+            drv = os.path.join(d, "main.c")
+            exe = os.path.join(d, "mod.exe" if os.name == "nt" else "mod")
+            r = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "xlc.py"),
+                 os.path.join(d, "main.xl"), "-o", c, "--manifest", man],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(man, encoding="utf-8") as f:
+                manifest = json.load(f)
+            self.assertEqual({m["name"]: m["module"] for m in manifest},
+                             {"run": "main", "sum4": "math"})
+            with open(drv, "w", encoding="utf-8") as f:
+                f.write(driver)
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"), c, drv, "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_module_cli_error_names_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("a.xl", "import b\nfn a() { }\n"),
+                               ("b.xl", "import a\nfn b() { }\n")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            r = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "xlc.py"),
+                 os.path.join(d, "a.xl"), "-o", os.path.join(d, "a.c")],
+                capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("import cycle", r.stderr)
+        self.assertIn("b.xl:1:", r.stderr)
 
 
 if __name__ == "__main__":

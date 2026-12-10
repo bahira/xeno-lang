@@ -23,11 +23,32 @@ fn helper(a: f32[N], b: f32[N]) -> f32 { ... }   // internal, static inline
 
 - Statements are separated by whitespace; `;` is accepted and ignored.
 - `//` and `/* */` comments.
-- Declarations: `const name: type = const_expr`, `struct`, `fn`, and `extern fn`
-  (a C function declared elsewhere: emitted verbatim and callable directly).
+- Declarations: `import name`, `const name: type = const_expr`, `struct`, `fn`,
+  and `extern fn` (a C function declared elsewhere: emitted verbatim and
+  callable directly).
 - Attributes: `@export` (emits `xl_<name>` with external linkage and adds the
   function to the manifest), `@inline` (accepted, ignored). Any other
   attribute is a compile error.
+
+### Modules
+
+```xl
+import vec          // loads vec.xl from the directory of this file
+```
+
+- `import name` loads `name.xl`, resolved next to the importing file. A file is
+  loaded at most once, however many modules import it (a diamond is fine).
+- The module graph is merged into one flat namespace, dependencies first: a
+  declaration from an imported file is visible in the importer, and imported
+  structs are declared before the importer's code (so fields may name them).
+  There are no qualified names and no private declarations: every name in the
+  graph must be unique (`vec` and `main` cannot both define `fn helper`).
+- Imports are transitive: importing `b` also exposes what `b` imports.
+- A cycle is rejected with `import cycle: a.xl -> b.xl -> a.xl` at the import
+  that closes it; a missing file is `cannot import 'name': <path> not found`.
+- The whole graph is compiled into a single C translation unit.
+- `import` needs a file to resolve against, so `compile_source` (in-memory)
+  rejects it; compile the file itself with `xlc.py`.
 
 ## 2. Types
 
@@ -223,8 +244,10 @@ gcc -std=c11 -O3 -mavx2 -mfma -ffast-math -fopenmp-simd \
 ```
 
 The manifest lists every `@export` function with its arguments
-(`name`, `base`, `dims`, `len`, `array`) and return type; the benchmark driver
-is generated from it.
+(`name`, `base`, `dims`, `len`, `array`), its return type, and `module` (the
+file stem that declared it); the benchmark driver is generated from it.
 
-Errors are reported as `xlc: error: line:col: message`, followed by the source
-line and a caret pointing at the failing token or statement.
+Errors in a single-file compile are `xlc: error: line:col: message`. When a
+module graph is involved the file is named too: `xlc: error: file.xl:line:col:
+message`, followed by the source line and a caret pointing at the failing
+token or statement.

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -67,11 +68,13 @@ class Tok:
 
 
 class XLError(Exception):
-    def __init__(self, msg: str, line: Optional[int] = None, col: Optional[int] = None):
+    def __init__(self, msg: str, line: Optional[int] = None, col: Optional[int] = None,
+                 file: Optional[str] = None):
         super().__init__(msg)
         self.msg = msg
         self.line = line
         self.col = col
+        self.file = file  # set for multi-file (module) compiles
 
 
 def lex(src: str) -> list[Tok]:
@@ -192,6 +195,7 @@ class Node:
     ty: Optional[Type] = None
     line: int = 0
     col: int = 0
+    file: Optional[str] = None  # set when compiling from a file (modules)
 
 
 @dataclass
@@ -329,6 +333,12 @@ class Block(Node):
 
 
 @dataclass
+class Import(Node):
+    """`import name`: load `name.xl` from the importing file's directory."""
+    name: str
+
+
+@dataclass
 class ConstDecl:
     name: str
     type_ref: TypeRef
@@ -367,9 +377,10 @@ class Program:
 # --------------------------------------------------------------------------
 
 class Parser:
-    def __init__(self, toks: list[Tok]):
+    def __init__(self, toks: list[Tok], file: Optional[str] = None):
         self.t = toks
         self.i = 0
+        self.file = file
 
     def peek(self, k: int = 0) -> Tok:
         return self.t[self.i + k]
@@ -408,7 +419,9 @@ class Parser:
     def parse(self) -> Program:
         decls = []
         while self.peek().kind != "eof":
-            if self.at("const"):
+            if self.at("import"):
+                decls.append(self.parse_import())
+            elif self.at("const"):
                 decls.append(self.parse_const())
             elif self.at("extern"):
                 decls.append(self.parse_extern())
@@ -417,6 +430,13 @@ class Parser:
             else:
                 decls.append(self.parse_fn())
         return Program(decls)
+
+    def parse_import(self) -> Import:
+        """`import name`: the file is `name.xl` next to the importing file."""
+        tok = self.expect("import")
+        d = Import(self.expect_id())
+        d.line, d.col, d.file = tok.line, tok.col, self.file
+        return d
 
     def parse_extern(self) -> Fn:
         """`extern fn name(params) -> ret`: a C function declared elsewhere."""
@@ -446,7 +466,7 @@ class Parser:
         self.expect("=")
         expr = self.parse_expr()
         d = ConstDecl(name, tr, expr)
-        d.line, d.col = tok.line, tok.col
+        d.line, d.col, d.file = tok.line, tok.col, self.file
         return d
 
     def parse_struct(self) -> StructDecl:
@@ -463,7 +483,7 @@ class Parser:
                 self.eat(";")
         self.expect("}")
         d = StructDecl(name, fields)
-        d.line, d.col = tok.line, tok.col
+        d.line, d.col, d.file = tok.line, tok.col, self.file
         return d
 
     def parse_attrs(self) -> dict[str, Any]:
@@ -503,7 +523,7 @@ class Parser:
             ret = self.parse_type()
         body = self.parse_block()
         fn = Fn(name, attrs, params, ret, body)
-        fn.line, fn.col = tok.line, tok.col
+        fn.line, fn.col, fn.file = tok.line, tok.col, self.file
         return fn
 
     def parse_type(self) -> TypeRef:
@@ -531,6 +551,7 @@ class Parser:
         node = self._parse_stmt()
         if not getattr(node, "line", 0):
             node.line, node.col = tok.line, tok.col
+        node.file = self.file
         return node
 
     def _parse_stmt(self) -> Node:
@@ -679,6 +700,7 @@ class Parser:
         node = self._parse_primary()
         if not getattr(node, "line", 0):
             node.line, node.col = tok.line, tok.col
+        node.file = self.file
         return node
 
     def _parse_primary(self) -> Node:
@@ -845,6 +867,18 @@ class Checker:
         self.loop_vars: list[str] = []
         self.dead: list[set[str]] = []
         self.cur_decl: Any = None
+        # first declaration of each global name -> file, for duplicate errors
+        self.origin: dict[str, Optional[str]] = {}
+
+    def dup(self, what: str, name: str, d: Any) -> XLError:
+        """A duplicate-definition error, naming the other file when there is one."""
+        other, here = self.origin.get(name), getattr(d, "file", None)
+        where = ""
+        if other and here and other != here:
+            where = f" (also defined in {os.path.basename(other)})"
+        return XLError(f"duplicate {what} {name!r}{where}",
+                       getattr(d, "line", 0) or None, getattr(d, "col", 0) or None,
+                       getattr(d, "file", None))
 
     def const_value(self, name: str, stack: tuple[str, ...] = ()) -> Any:
         """Resolve a constant on demand, so constants may be declared in any order."""
@@ -908,8 +942,10 @@ class Checker:
             self._check()
         except XLError as ex:
             d = getattr(self, "cur_decl", None)
+            if ex.file is None and d is not None:
+                ex.file = getattr(d, "file", None)
             if ex.line is None and d is not None and getattr(d, "line", 0):
-                raise XLError(ex.msg, d.line, d.col) from None
+                raise XLError(ex.msg, d.line, d.col, ex.file) from None
             raise
 
     def _check(self) -> None:
@@ -917,8 +953,9 @@ class Checker:
             self.cur_decl = d
             if isinstance(d, ConstDecl):
                 if d.name in self.const_exprs:
-                    raise XLError(f"duplicate constant {d.name!r}")
+                    raise self.dup("constant", d.name, d)
                 self.const_exprs[d.name] = d
+                self.origin.setdefault(d.name, getattr(d, "file", None))
         for name in list(self.const_exprs):
             self.const_value(name)
         for d in self.prog.decls:
@@ -933,8 +970,9 @@ class Checker:
                     raise XLError(f"struct name {d.name!r} collides with a builtin type",
                                   d.line, d.col)
                 if d.name in seen_structs:
-                    raise XLError(f"duplicate struct {d.name!r}", d.line, d.col)
+                    raise self.dup("struct", d.name, d)
                 seen_structs.add(d.name)
+                self.origin.setdefault(d.name, getattr(d, "file", None))
         for d in self.prog.decls:
             if isinstance(d, StructDecl):
                 self.cur_decl = d
@@ -967,8 +1005,9 @@ class Checker:
                         raise XLError(f"{d.name}: parameter {pname!r} cannot be void")
                 ret = self.resolve(d.ret) if d.ret else Type("void")
                 if d.name in self.fns:
-                    raise XLError(f"duplicate function {d.name!r}")
+                    raise self.dup("function", d.name, d)
                 self.fns[d.name] = (params, ret)
+                self.origin.setdefault(d.name, getattr(d, "file", None))
                 if d.extern:
                     self.externs.add(d.name)
         for d in self.prog.decls:
@@ -984,8 +1023,10 @@ class Checker:
         try:
             self._check_fn(fn)
         except XLError as ex:
+            if ex.file is None:
+                ex.file = getattr(fn, "file", None)
             if ex.line is None and getattr(fn, "line", 0):
-                raise XLError(ex.msg, fn.line, fn.col) from None
+                raise XLError(ex.msg, fn.line, fn.col, ex.file) from None
             raise
 
     def _check_fn(self, fn: Fn) -> None:
@@ -1795,8 +1836,8 @@ class Codegen:
 # Driver
 # --------------------------------------------------------------------------
 
-def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
-    prog = Parser(lex(src)).parse()
+def generate(prog: Program) -> tuple[str, list[dict[str, Any]]]:
+    """Check a merged program, emit one C translation unit and its manifest."""
     ck = Checker(prog)
     ck.check()
     c = Codegen(prog, ck)
@@ -1805,7 +1846,7 @@ def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
     for d in prog.decls:
         if isinstance(d, Fn) and "export" in d.attrs:
             params, ret = ck.fns[d.name]
-            manifest.append({
+            entry = {
                 "name": d.name,
                 "ret": str(ret),
                 "ret_base": ret.base,
@@ -1815,18 +1856,89 @@ def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
                      "array": t.is_array}
                     for n, t in params
                 ],
-            })
+            }
+            if getattr(d, "file", None):
+                entry["module"] = os.path.splitext(os.path.basename(d.file))[0]
+            manifest.append(entry)
     return code, manifest
 
 
-def render_error(ex: XLError, src: Optional[str]) -> str:
+def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
+    prog = Parser(lex(src)).parse()
+    for d in prog.decls:
+        if isinstance(d, Import):
+            raise XLError("import needs a file to resolve against: compile the file",
+                          d.line, d.col)
+    return generate(prog)
+
+
+def load_modules(root: str, sources: dict[str, str]) -> Program:
+    """Parse `root` and everything it imports, dependencies first.
+
+    Fills `sources` (path -> text) for error rendering. Imports are resolved
+    as `<name>.xl` next to the importing file; each file is loaded once."""
+    decls: list[Any] = []
+    done: set[str] = set()
+
+    def visit(path: str, imp: Optional[Import], stack: list[tuple[str, str]]) -> None:
+        key = os.path.normcase(os.path.abspath(path))
+        if key in done:
+            return
+        for k in range(len(stack)):
+            if stack[k][0] == key:
+                chain = " -> ".join(os.path.basename(p) for _, p in stack[k:])
+                raise XLError(f"import cycle: {chain} -> {os.path.basename(path)}",
+                              imp.line if imp else None, imp.col if imp else None,
+                              imp.file if imp else path)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                src = f.read()
+        except FileNotFoundError:
+            if imp is None:
+                raise
+            raise XLError(f"cannot import {imp.name!r}: {path} not found",
+                          imp.line, imp.col, imp.file) from None
+        sources[path] = src
+        try:
+            prog = Parser(lex(src), file=path).parse()
+        except XLError as ex:
+            if ex.file is None:
+                ex.file = path
+            raise
+        for d in prog.decls:
+            d.file = path
+        stack.append((key, path))
+        for d in prog.decls:
+            if isinstance(d, Import):
+                target = os.path.normpath(
+                    os.path.join(os.path.dirname(path), d.name + ".xl"))
+                visit(target, d, stack)
+        stack.pop()
+        done.add(key)
+        decls.extend(d for d in prog.decls if not isinstance(d, Import))
+
+    visit(root, None, [])
+    return Program(decls)
+
+
+def compile_path(path: str) -> tuple[str, list[dict[str, Any]], dict[str, str]]:
+    """Compile a .xl file and its imports. Returns C, manifest and sources."""
+    sources: dict[str, str] = {}
+    prog = load_modules(path, sources)
+    code, manifest = generate(prog)
+    return code, manifest, sources
+
+
+def render_error(ex: XLError, src: Optional[str],
+                 name: Optional[str] = None) -> str:
     """`line:col: message` plus the source line and a caret, when known."""
     if ex.line is None or src is None:
         return f"xlc: error: {ex.msg}"
     lines = src.splitlines()
     text = lines[ex.line - 1] if 0 < ex.line <= len(lines) else ""
     col = ex.col or 1
-    return (f"xlc: error: {ex.line}:{col}: {ex.msg}\n"
+    where = f"{name}:{ex.line}:{col}" if name else f"{ex.line}:{col}"
+    return (f"xlc: error: {where}: {ex.msg}\n"
             f"  {text}\n"
             f"  {' ' * (col - 1)}^")
 
@@ -1837,13 +1949,17 @@ def main(argv: list[str]) -> int:
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--manifest")
     args = ap.parse_args(argv)
-    src: Optional[str] = None
+    sources: dict[str, str] = {}
     try:
-        with open(args.input, "r", encoding="utf-8") as f:
-            src = f.read()
-        code, manifest = compile_source(src)
+        prog = load_modules(args.input, sources)
+        code, manifest = generate(prog)
     except XLError as ex:
-        print(render_error(ex, src), file=sys.stderr)
+        src = sources.get(ex.file) if ex.file else None
+        if src is None and sources:
+            src = next(iter(sources.values()))
+        # one file keeps the original `line:col` format; modules name the file
+        name = os.path.basename(ex.file) if ex.file and len(sources) > 1 else None
+        print(render_error(ex, src, name), file=sys.stderr)
         return 1
     except OSError as ex:
         print(f"xlc: error: {ex}", file=sys.stderr)
