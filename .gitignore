@@ -8,3 +8,4 @@ tests/spear.c
 __pycache__/
 *.pyc
 bench/_build*
+docs/_site/
