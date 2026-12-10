@@ -30,8 +30,8 @@ issue when its milestone completes). Statuses: `todo`, `running`, `done`,
 | M2 | todo | after M4 (touches xlc.py builtin table; avoid conflicting with the structs worktree) |
 | M3 | done | 4 kernels ported; Socratic review rejected the first Kulisch version (negatives silently dropped, then a 2^23 scale bug hidden by parity) -> fixed with a two-magnitude accumulator, exactness checked against a Neumaier double reference (max diff 0) and independently re-checked against a long double reference on 20 seeds + a cancellation case (0 mismatches) |
 | M4 | done | bc85c51 + Socratic review (additions only, 7 new tests with a gcc end-to-end); merged as 547c59e, suite re-run in main |
-| M5 | todo | after M4 |
-| M6 | todo | after M4 |
+| M5 | done | 6a065eb: alloc/free + str (xl_str slice) + 6 tests incl. a gcc end-to-end; 47 tests green; reviewed (malloc/free real, checker rejects double free / use after free in a block) |
+| M6 | running | subagent in the main tree (xlc.py only) |
 | M7 | done | docs/site.py builds docs/_site (8 pages + dashboard); the v1.0 release tag itself remains |
-| M8 | todo | |
+| M8 | running | subagent in the worktree m8-tensor-ops (runtime + tests only) |
 | M9 | blocked | generics over shapes (#3), stdlib (#8), autodiff (#9), XENO (#6), XPv4 (#7), GPU (#11): multi-session features |
