@@ -23,9 +23,9 @@ fn helper(a: f32[N], b: f32[N]) -> f32 { ... }   // internal, static inline
 
 - Statements are separated by whitespace; `;` is accepted and ignored.
 - `//` and `/* */` comments.
-- Declarations: `import name`, `const name: type = const_expr`, `struct`, `fn`,
-  and `extern fn` (a C function declared elsewhere: emitted verbatim and
-  callable directly).
+- Declarations: `import name`, `const name: type = const_expr`, `struct`, `fn`
+  (optionally with shape parameters: `fn f<S: usize>(...)`), and `extern fn`
+  (a C function declared elsewhere: emitted verbatim and callable directly).
 - Attributes: `@export` (emits `xl_<name>` with external linkage and adds the
   function to the manifest), `@inline` (accepted, ignored). Any other
   attribute is a compile error.
@@ -107,7 +107,8 @@ struct Particle {
   type `Particle *restrict`, and `let ps: Particle[4]` is zero-initialized.
 - There are no struct literals: build a record with `let p: T` (all zero) plus
   field assignments, or return it from a function. There are no methods,
-  generics, unions or inheritance.
+  generic structs, unions or inheritance. (Shape generics are a function
+  feature: see below.)
 - Codegen: each declaration becomes `typedef struct T { ... } T;`, so the
   generated C uses plain C structs.
 
@@ -127,6 +128,46 @@ Struct checking rules:
   be hidden), and a struct needs at least one field.
 - A record argument matches a record parameter exactly (same name, no pointer
   mismatch); an array of records matches an array parameter of the same shape.
+
+### Shape generics (compile-time dimensions)
+
+A function may take compile-time shape parameters, so one source kernel works
+at several sizes:
+
+```xl
+fn sum<S: usize>(x: f32[S]) -> f32 {
+  let acc: f32 = 0.0
+  for i in 0..S { acc += x[i] }
+  return acc
+}
+
+@export
+fn run(a: f32[4], b: f32[8]) -> f32 { return sum(a) + sum(b) }
+```
+
+- Syntax: `fn name<S: usize, T: usize>(...)`. `usize` is the only bound:
+  these are dimensions, not type parameters. Unbounded or non-`usize`
+  parameters are rejected.
+- `S` may be used as an array dimension (`f32[S]`, `f32[S][S]`), as a `usize`
+  value in the body (`S`, `for i in 0..S`), and in local types
+  (`let t: f32[S]`). It may not be used as a type name or shadowed by a
+  `let`/loop variable.
+- Calls are monomorphized: each distinct shape becomes its own C function,
+  named `xl_<fn>__gen_S4` (one `<name><value>` segment per parameter, in
+  declaration order). The `__gen_` suffix is reserved. The same shape reached
+  from several call sites is emitted once.
+- Every argument must agree on each parameter: passing `f32[4]` and `f32[8]`
+  for two `f32[S]` parameters is a compile error. Every parameter must be
+  inferable from an argument; `fn f<S: usize>(n: usize)` called without an
+  `S`-shaped argument is rejected.
+- A generic dimension must be the bare parameter (`f32[S]`), not an
+  expression such as `f32[2 * S]`.
+- Recursion with the same shape is allowed. Recursion that would instantiate
+  a different shape is rejected, since it would monomorphize forever.
+- A generic function is checked once per instantiation. If it is never
+  called its body is not checked and no code is emitted.
+- `@export` on a generic function exports one symbol per instantiation and
+  adds one manifest entry per shape (`dot__gen_S4`, `dot__gen_S8`, ...).
 
 ### Heap and strings
 
