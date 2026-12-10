@@ -348,6 +348,170 @@ int main(void) {
             run = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_libxl_build_and_link(self):
+        # lib/xl.h (versioned header) + libxl.a (static archive), linked in
+        tiny = r'''
+#include "xl.h"
+#include <stdio.h>
+int main(void) {
+    float a[3] = {1, 2, 3}, b[3];
+    xl_rt_copy_f32(b, a, 3);
+    printf("%s %u %f\n", xl_version_string(), xl_version(), b[2]);
+    return (xl_version() == XL_VERSION && XL_VERSION_MAJOR == 0 && b[2] == 3.0f) ? 0 : 1;
+}
+'''
+        with tempfile.TemporaryDirectory() as d:
+            lib = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "lib", "build_libxl.py"),
+                 "--out", d], capture_output=True, text=True)
+            self.assertEqual(lib.returncode, 0, lib.stderr)
+            archive = os.path.join(d, "libxl.a")
+            self.assertTrue(os.path.exists(archive))
+            c = os.path.join(d, "tiny.c")
+            exe = os.path.join(d, "tiny.exe" if os.name == "nt" else "tiny")
+            with open(c, "w") as f:
+                f.write(tiny)
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "lib"), c, archive, "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_tensor_ops_numpy_parity(self):
+        # pad / concat / ND gather-scatter against numpy; without numpy the
+        # test falls back to an independent pure-Python reference
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        driver = r'''
+#include "xl_runtime.h"
+#include <stdio.h>
+static void show(const char *tag, const float *v, size_t n) {
+    printf("%s", tag);
+    for (size_t i = 0; i < n; ++i) printf(" %a", (double)v[i]);
+    printf("\n");
+}
+int main(void) {
+    float src[12];
+    for (int i = 0; i < 12; ++i) src[i] = (float)(i + 1);
+    float pad[30];
+    xl_rt_pad_const_f32(pad, src, 3, 4, 1, 1, -1.0f);
+    show("pad_const", pad, 30);
+    float edge[40];
+    xl_rt_pad_edge_f32(edge, src, 3, 4, 1, 2);
+    show("pad_edge", edge, 40);
+    float a[6] = {1, 2, 3, 4, 5, 6}, b[4] = {7, 8, 9, 10}, cat[10];
+    xl_rt_concat_last_f32(cat, a, b, 2, 3, 2);
+    show("concat", cat, 10);
+    float cube[24];
+    for (int i = 0; i < 24; ++i) cube[i] = (float)i * 0.5f;
+    size_t shape[3] = {2, 3, 4};
+    size_t ci[15] = {0, 0, 0, 1, 2, 3, 1, 0, 2, 0, 2, 1, 1, 1, 1};
+    float g[5];
+    xl_rt_gather_nd_f32(g, cube, ci, shape, 3, 5);
+    show("gather_nd", g, 5);
+    float sc[24];
+    xl_rt_fill_f32(sc, 24, 0.0f);
+    size_t si[18] = {0, 0, 0, 1, 2, 3, 1, 2, 3, 0, 2, 1, 1, 0, 0, 1, 2, 3};
+    float vals[6] = {10, 20, 30, 40, 50, 60};
+    xl_rt_scatter_nd_f32(sc, si, vals, shape, 3, 6);
+    show("scatter_nd", sc, 24);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as d:
+            c = os.path.join(d, "parity.c")
+            exe = os.path.join(d, "parity.exe" if os.name == "nt" else "parity")
+            with open(c, "w") as f:
+                f.write(driver)
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"), c, "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        got = {}
+        for line in run.stdout.splitlines():
+            tag, *vals = line.split()
+            got[tag] = [float.fromhex(v) for v in vals]
+        if np is not None:
+            want = self._tensor_ops_reference_numpy(np)
+            # the pure-Python fallback is the same reference, kept honest
+            self.assertEqual(self._tensor_ops_reference_py(), want)
+        else:
+            want = self._tensor_ops_reference_py()
+        self.assertEqual(got, want)
+
+    @staticmethod
+    def _tensor_ops_reference_numpy(np):
+        src = np.arange(1, 13, dtype=np.float32).reshape(3, 4)
+        cube = (np.arange(24, dtype=np.float32) * np.float32(0.5)).reshape(2, 3, 4)
+        shape = (2, 3, 4)
+        coords = [(0, 0, 0), (1, 2, 3), (1, 0, 2), (0, 2, 1), (1, 1, 1)]
+        s_coords = [(0, 0, 0), (1, 2, 3), (1, 2, 3), (0, 2, 1), (1, 0, 0), (1, 2, 3)]
+        vals = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+        sc = np.zeros(shape, dtype=np.float32)
+        for c, v in zip(s_coords, vals):
+            sc[c] = v
+        return {
+            "pad_const": np.pad(src, ((1, 1), (1, 1)), mode="constant",
+                                constant_values=-1).reshape(-1).tolist(),
+            "pad_edge": np.pad(src, ((1, 1), (2, 2)), mode="edge").reshape(-1).tolist(),
+            "concat": np.concatenate(
+                [np.arange(1, 7, dtype=np.float32).reshape(2, 3),
+                 np.arange(7, 11, dtype=np.float32).reshape(2, 2)],
+                axis=1).reshape(-1).tolist(),
+            "gather_nd": cube[tuple(np.array(coords).T)].tolist(),
+            "scatter_nd": sc.reshape(-1).tolist(),
+        }
+
+    @staticmethod
+    def _tensor_ops_reference_py():
+        # independent of numpy: same operations written out as loops
+        src = [float(i + 1) for i in range(12)]
+        rows, cols = 3, 4
+        dr, dc, pr, pc = rows + 2, cols + 2, 1, 1
+        pad_const = [-1.0] * (dr * dc)
+        for r in range(rows):
+            for c in range(cols):
+                pad_const[(r + pr) * dc + c + pc] = src[r * cols + c]
+        dr, dc, pr, pc = rows + 2, cols + 4, 1, 2
+        pad_edge = []
+        for r in range(dr):
+            sr = min(max(r - pr, 0), rows - 1)
+            for c in range(dc):
+                sc = min(max(c - pc, 0), cols - 1)
+                pad_edge.append(src[sr * cols + sc])
+        concat = []
+        for r in range(2):
+            concat += src[r * 3:r * 3 + 3] + [7.0 + r * 2, 8.0 + r * 2]
+        shape = (2, 3, 4)
+        cube = [i * 0.5 for i in range(24)]
+        coords = [(0, 0, 0), (1, 2, 3), (1, 0, 2), (0, 2, 1), (1, 1, 1)]
+        s_coords = [(0, 0, 0), (1, 2, 3), (1, 2, 3), (0, 2, 1), (1, 0, 0), (1, 2, 3)]
+        vals = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+
+        def flat(idx):
+            off = 0
+            for i, s in zip(idx, shape):
+                off = off * s + i
+            return off
+
+        scatter = [0.0] * 24
+        for c, v in zip(s_coords, vals):
+            scatter[flat(c)] = v
+        return {
+            "pad_const": pad_const,
+            "pad_edge": pad_edge,
+            "concat": concat,
+            "gather_nd": [cube[flat(c)] for c in coords],
+            "scatter_nd": scatter,
+        }
+
     def test_error_spans(self):
         # golden output: line:col, the source line and a caret
         src = "fn f() -> i32\n{\n  return nope\n}\n"

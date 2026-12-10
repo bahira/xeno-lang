@@ -137,6 +137,73 @@ int main(void) {
         }
     }
 
+    /* ---- pad / concat / ND gather-scatter ---- */
+    {
+        float src[12];
+        for (int i = 0; i < 12; ++i) src[i] = (float)(i + 1);
+
+        /* constant pad 3x4 -> 5x6, one row/column of -1 on each side */
+        {
+            float p[30];
+            xl_rt_pad_const_f32(p, src, 3, 4, 1, 1, -1.0f);
+            for (int r = 0; r < 5; ++r)
+                for (int c = 0; c < 6; ++c) {
+                    int inside = r >= 1 && r <= 3 && c >= 1 && c <= 4;
+                    float want = inside ? src[(r - 1) * 4 + (c - 1)] : -1.0f;
+                    assert(p[r * 6 + c] == want);
+                }
+        }
+
+        /* edge pad 3x4 -> 5x8 (1 row, 2 columns), against clamped indices */
+        {
+            float p[40];
+            xl_rt_pad_edge_f32(p, src, 3, 4, 1, 2);
+            for (int r = 0; r < 5; ++r)
+                for (int c = 0; c < 8; ++c) {
+                    int sr = r - 1 < 0 ? 0 : (r - 1 > 2 ? 2 : r - 1);
+                    int sc = c - 2 < 0 ? 0 : (c - 2 > 3 ? 3 : c - 2);
+                    assert(p[r * 8 + c] == src[sr * 4 + sc]);
+                }
+        }
+
+        /* concat along the last axis: 2x3 ++ 2x2 -> 2x5 */
+        {
+            float a[6] = {1, 2, 3, 4, 5, 6}, b[4] = {7, 8, 9, 10}, cat[10];
+            xl_rt_concat_last_f32(cat, a, b, 2, 3, 2);
+            for (int r = 0; r < 2; ++r)
+                for (int c = 0; c < 5; ++c)
+                    assert(cat[r * 5 + c] == (c < 3 ? a[r * 3 + c] : b[r * 2 + c - 3]));
+        }
+
+        /* ND (3-D) gather/scatter over a flat 2x3x4 array */
+        {
+            float cube[24];
+            size_t shape[3] = {2, 3, 4};
+            for (int i = 0; i < 24; ++i) cube[i] = (float)i * 0.5f;
+            size_t coords[15] = {0, 0, 0, 1, 2, 3, 1, 0, 2, 0, 2, 1, 1, 1, 1};
+            float g[5];
+            xl_rt_gather_nd_f32(g, cube, coords, shape, 3, 5);
+            for (int i = 0; i < 5; ++i) {
+                size_t want = coords[i * 3] * 12 + coords[i * 3 + 1] * 4 + coords[i * 3 + 2];
+                assert(xl_rt_flat_index(coords + i * 3, shape, 3) == want);
+                assert(g[i] == cube[want]);
+            }
+            /* scatter, with a coordinate written three times: last write wins */
+            float sc[24], vals[6] = {10, 20, 30, 40, 50, 60};
+            size_t sc_idx[18] = {0, 0, 0, 1, 2, 3, 1, 2, 3, 0, 2, 1, 1, 0, 0, 1, 2, 3};
+            xl_rt_fill_f32(sc, 24, 0.0f);
+            xl_rt_scatter_nd_f32(sc, sc_idx, vals, shape, 3, 6);
+            assert(sc[0] == 10.0f);            /* (0,0,0) */
+            assert(sc[23] == 60.0f);           /* (1,2,3): 20, 30, then 60 */
+            assert(sc[9] == 40.0f);            /* (0,2,1) */
+            assert(sc[12] == 50.0f);           /* (1,0,0) */
+            assert(sc[1] == 0.0f && sc[22] == 0.0f);
+            /* n == 0 writes nothing */
+            xl_rt_scatter_nd_f32(sc, sc_idx, vals, shape, 3, 0);
+            assert(sc[23] == 60.0f);
+        }
+    }
+
     /* ---- compensated summation ---- */
     {
         /* cancellation: 1e8 eats the four 1.0s in f32, so the naive sum is 0.

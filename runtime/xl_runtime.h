@@ -460,4 +460,54 @@ static inline float xl_rt_strided_dot_f32(float *a, float *b, size_t n,
     return xl_rt_acc_value_f32(&acc);
 }
 
+/* dst is (rows + 2*pr) x (cols + 2*pc); the border is `value` */
+static inline void xl_rt_pad_const_f32(float *dst, float *src, size_t rows, size_t cols,
+                                       size_t pr, size_t pc, float value) {
+    size_t dr = rows + 2 * pr, dc = cols + 2 * pc;
+    xl_rt_fill_f32(dst, dr * dc, value);
+    for (size_t r = 0; r < rows; ++r)
+        for (size_t c = 0; c < cols; ++c)
+            dst[(r + pr) * dc + (c + pc)] = src[r * cols + c];
+}
+/* edge mode: the border repeats the nearest source row/column. Requires a
+ * non-empty source (rows > 0, cols > 0). */
+static inline void xl_rt_pad_edge_f32(float *dst, float *src, size_t rows, size_t cols,
+                                      size_t pr, size_t pc) {
+    size_t dr = rows + 2 * pr, dc = cols + 2 * pc;
+    for (size_t r = 0; r < dr; ++r) {
+        size_t sr = r < pr ? 0 : (r - pr >= rows ? rows - 1 : r - pr);
+        for (size_t c = 0; c < dc; ++c) {
+            size_t sc = c < pc ? 0 : (c - pc >= cols ? cols - 1 : c - pc);
+            dst[r * dc + c] = src[sr * cols + sc];
+        }
+    }
+}
+/* a is rows x ca, b is rows x cb, dst is rows x (ca + cb) */
+static inline void xl_rt_concat_last_f32(float *dst, float *a, float *b,
+                                         size_t rows, size_t ca, size_t cb) {
+    size_t dc = ca + cb;
+    for (size_t r = 0; r < rows; ++r) {
+        memcpy(dst + r * dc, a + r * ca, ca * sizeof *dst);
+        memcpy(dst + r * dc + ca, b + r * cb, cb * sizeof *dst);
+    }
+}
+/* row-major offset of the coordinate idx[0..ndim) in a dense array of shape */
+static inline size_t xl_rt_flat_index(size_t *idx, size_t *shape, size_t ndim) {
+    size_t off = 0;
+    for (size_t d = 0; d < ndim; ++d) off = off * shape[d] + idx[d];
+    return off;
+}
+/* ND gather: idx is n * ndim coordinates, dst[i] = src[flat_index(i)] */
+static inline void xl_rt_gather_nd_f32(float *dst, float *src, size_t *idx,
+                                       size_t *shape, size_t ndim, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = src[xl_rt_flat_index(idx + i * ndim, shape, ndim)];
+}
+/* ND scatter: dst[flat_index(i)] = src[i]; duplicate coordinates: last wins */
+static inline void xl_rt_scatter_nd_f32(float *dst, size_t *idx, float *src,
+                                        size_t *shape, size_t ndim, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        dst[xl_rt_flat_index(idx + i * ndim, shape, ndim)] = src[i];
+}
+
 #endif /* XL_RUNTIME_H */

@@ -298,6 +298,16 @@ type.
   `xl_rt_move_f32` (overlapping), `xl_rt_transpose_f32` (2-D, dst is the
   transpose), `xl_rt_gather_f32`, `xl_rt_scatter_f32` (duplicate indices: last
   write wins).
+- Padding and joining: `xl_rt_pad_const_f32` (border of one value) and
+  `xl_rt_pad_edge_f32` (border repeats the nearest row/column) grow a 2-D
+  array by `pr` rows and `pc` columns on every side; `xl_rt_concat_last_f32`
+  joins two 2-D arrays with the same row count along the last axis.
+- ND gather/scatter: `xl_rt_gather_nd_f32` and `xl_rt_scatter_nd_f32` take a
+  flat array of `n * ndim` coordinates plus the per-dimension `shape`
+  extents, and address a dense row-major array through
+  `xl_rt_flat_index(idx, shape, ndim)`. Scatter with duplicate coordinates:
+  last write wins. 2-D and 3-D are the same code path (`ndim` is an
+  argument); `ndim` and the extents are the caller's.
 - Accumulation: `xl_rt_acc_sum_f32` keeps the running sum in a double and
   returns the correctly rounded f32 sum; it is safe under `-ffast-math`.
   `xl_rt_neumaier_sum_f32/_f64` and `xl_rt_kahan_sum_f32/_f64` are the
@@ -331,6 +341,22 @@ Not expressible today (a runtime helper or a plain loop works around it):
   stride argument can express it.
 - In-place strided transforms over overlapping source and destination: the
   copy helpers do not check for overlap (use `xl_rt_move_f32` for shifts).
+
+### libxl: the versioned library
+
+`lib/xl.h` is the public header of the runtime library: it includes
+`runtime/xl_runtime.h` (the whole runtime is header-only) and defines
+`XL_VERSION_MAJOR`, `XL_VERSION_MINOR`, `XL_VERSION_PATCH`,
+`XL_VERSION` (`major << 16 | minor << 8 | patch`) and `XL_VERSION_STRING`.
+The static archive `libxl.a` carries the non-inline entry points
+(`xl_version()`, `xl_version_string()`), built with:
+
+```
+python lib/build_libxl.py            # writes lib/build/libxl.a
+gcc -I lib program.c lib/build/libxl.a -lm -o program
+```
+
+The build script uses only `gcc` and `ar` (no new dependency).
 
 ## 7. Compiler
 
