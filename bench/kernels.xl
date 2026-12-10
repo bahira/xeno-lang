@@ -8,6 +8,10 @@ const HEADS: usize = 4
 const HDIM: usize = 64
 const SEQ: usize = 128
 const BLOCKS: usize = N / COLS
+const GQH: usize = 8      // GQA query heads
+const GKVH: usize = 2     // GQA key/value heads (group size GQH / GKVH)
+const GSEQ: usize = 64    // GQA sequence length
+const KVS: usize = 256    // KV cache slots
 
 // ---------------------------------------------------------------- helpers
 
@@ -863,4 +867,228 @@ fn plato_transfer_f64(out: f64[PD], R: f64[PD][PD], v: f64[PD], s: f64) -> void 
     for j in 0..PD { acc += R[i, j] * v[j] }
     out[i] = s * acc
   }
+}
+
+// ------------------------------------- transformer families (issue #18)
+
+@export
+fn conv2d_f32(out: f32[8][8][14][14], in: f32[8][16][16][16], wgt: f32[8][16][3][3], bias: f32[8]) -> void {
+  for n in 0..8 {
+    for o in 0..8 {
+      for h in 0..14 {
+        for w in 0..14 {
+          let acc: f32 = bias[o]
+          for c in 0..16 {
+            for kh in 0..3 {
+              for kw in 0..3 {
+                acc += in[n, c, h + kh, w + kw] * wgt[o, c, kh, kw]
+              }
+            }
+          }
+          out[n, o, h, w] = acc
+        }
+      }
+    }
+  }
+}
+
+// The 2x2 window is fully unrolled: gcc 15.2 miscompiles the loop form at
+// -O3 -mavx2 (the strided-load vectorization drops a row), in plain C too.
+@export
+fn maxpool2d_f32(out: f32[8][16][8][8], in: f32[8][16][16][16]) -> void {
+  for n in 0..8 {
+    for c in 0..16 {
+      for h in 0..8 {
+        for w in 0..8 {
+          let a: f32 = in[n, c, h * 2, w * 2]
+          let b: f32 = in[n, c, h * 2, w * 2 + 1]
+          let d: f32 = in[n, c, h * 2 + 1, w * 2]
+          let e: f32 = in[n, c, h * 2 + 1, w * 2 + 1]
+          out[n, c, h, w] = max(max(a, b), max(d, e))
+        }
+      }
+    }
+  }
+}
+
+@export
+fn batched_gemm_f32(C: f32[4][64][64], A: f32[4][64][64], B: f32[4][64][64]) -> void {
+  for b in 0..4 {
+    for i in 0..64 {
+      let acc: f32[64]
+      for k in 0..64 {
+        let aik: f32 = A[b, i, k]
+        for j in 0..64 { acc[j] += aik * B[b, k, j] }
+      }
+      for j in 0..64 { C[b, i, j] = acc[j] }
+    }
+  }
+}
+
+// grouped-query attention: 8 query heads share 2 kv heads, causal mask
+@export
+fn gqa_attention_f32(O: f32[8][64][64], Q: f32[8][64][64], K: f32[2][64][64], V: f32[2][64][64]) -> void {
+  for h in 0..GQH {
+    let kvh: usize = h / (GQH / GKVH)
+    for i in 0..GSEQ {
+      let s: f32[GSEQ]
+      for j in 0..GSEQ {
+        if j <= i {
+          let acc: f32 = 0.0
+          for d in 0..64 { acc += Q[h, i, d] * K[kvh, j, d] }
+          s[j] = acc * 0.125
+        } else {
+          s[j] = -1e30
+        }
+      }
+      let mx: f32 = s[0]
+      for j in 1..GSEQ { if s[j] > mx { mx = s[j] } }
+      let sum: f32 = 0.0
+      for j in 0..GSEQ {
+        s[j] = exp_fast(s[j] - mx)
+        sum += s[j]
+      }
+      for d in 0..64 {
+        let acc: f32 = 0.0
+        for j in 0..GSEQ { acc += s[j] * V[kvh, j, d] }
+        O[h, i, d] = acc / sum
+      }
+    }
+  }
+}
+
+// fused KV-cache append + causal attention: token t writes K/V into slot[t]
+// and attends over the cached entries 0..t
+@export
+fn fused_attn_kv_cache_f32(O: f32[4][SEQ][HDIM], Q: f32[4][SEQ][HDIM], K: f32[4][SEQ][HDIM], V: f32[4][SEQ][HDIM], Kc: f32[4][KVS][HDIM], Vc: f32[4][KVS][HDIM], slot: i32[SEQ]) -> void {
+  for h in 0..HEADS {
+    for t in 0..SEQ {
+      let p: usize = usize(slot[t])
+      for d in 0..HDIM {
+        Kc[h, p, d] = K[h, t, d]
+        Vc[h, p, d] = V[h, t, d]
+      }
+      let s: f32[SEQ]
+      for j in 0..SEQ {
+        if j <= t {
+          let pos: usize = usize(slot[j])
+          let acc: f32 = 0.0
+          for d in 0..HDIM { acc += Q[h, t, d] * Kc[h, pos, d] }
+          s[j] = acc * 0.125
+        } else {
+          s[j] = -1e30
+        }
+      }
+      let mx: f32 = s[0]
+      for j in 1..SEQ { if s[j] > mx { mx = s[j] } }
+      let sum: f32 = 0.0
+      for j in 0..SEQ {
+        s[j] = exp_fast(s[j] - mx)
+        sum += s[j]
+      }
+      for d in 0..HDIM {
+        let acc: f32 = 0.0
+        for j in 0..SEQ { acc += s[j] * Vc[h, usize(slot[j]), d] }
+        O[h, t, d] = acc / sum
+      }
+    }
+  }
+}
+
+// int4 weight dequantization fused into a GEMM: Wq[k, j/2] packs columns
+// j (low nibble) and j+1 (high nibble) as (nibble - 8) * scale[k]
+@export
+fn int4_dequant_gemm_f32(C: f32[64][64], A: f32[64][128], Wq: i8[128][32], scale: f32[128]) -> void {
+  for i in 0..64 {
+    let acc: f32[64]
+    for k in 0..128 {
+      let aik: f32 = A[i, k]
+      let sk: f32 = scale[k]
+      for j in 0..64 {
+        let b: i32 = i32(Wq[k, j / 2])
+        let nib: i32 = (j % 2 == 0) ? (b & 15) : ((b >> 4) & 15)
+        acc[j] += aik * (f32(nib - 8) * sk)
+      }
+    }
+    for j in 0..64 { C[i, j] = acc[j] }
+  }
+}
+
+@export
+fn dropout_f32(out: f32[N], in: f32[N], rnd: u32[N], p: f32) -> void {
+  let keep: f32 = 1.0 - p
+  for i in 0..N {
+    let u: f32 = f32(rnd[i] >> 8) * (1.0 / 16777216.0)
+    out[i] = u >= p ? in[i] / keep : 0.0
+  }
+}
+
+@export
+fn embedding_backward_f32(dtable: f32[1024][HDIM], dy: f32[SEQ][HDIM], tokens: i32[SEQ]) -> void {
+  for r in 0..1024 {
+    for d in 0..HDIM { dtable[r, d] = 0.0 }
+  }
+  for t in 0..SEQ {
+    let tok: usize = usize(tokens[t])
+    for d in 0..HDIM { dtable[tok, d] += dy[t, d] }
+  }
+}
+
+// inverse of rope_f32: rotates the gradients back (R^T), in place
+@export
+fn rope_backward_f32(dq: f32[HEADS][SEQ][HDIM], dk: f32[HEADS][SEQ][HDIM]) -> void {
+  let freq: f32[32]
+  for d in 0..32 { freq[d] = pow(10000.0, -2.0 * f32(d) / 64.0) }
+  for h in 0..HEADS {
+    for pos in 0..SEQ {
+      for d in 0..32 {
+        let ang: f32 = f32(pos) * freq[d]
+        let c: f32 = cos(ang)
+        let s: f32 = sin(ang)
+        let ax: f32 = dq[h, pos, d]
+        let ay: f32 = dq[h, pos, d + 32]
+        dq[h, pos, d] = ax * c + ay * s
+        dq[h, pos, d + 32] = -ax * s + ay * c
+        let kx: f32 = dk[h, pos, d]
+        let ky: f32 = dk[h, pos, d + 32]
+        dk[h, pos, d] = kx * c + ky * s
+        dk[h, pos, d + 32] = -kx * s + ky * c
+      }
+    }
+  }
+}
+
+// residual add fused with the following RMSNorm (res holds the running stream)
+@export
+fn fused_residual_rmsnorm_f32(out: f32[ROWS][COLS], res: f32[ROWS][COLS], x: f32[ROWS][COLS], gamma: f32[COLS]) -> void {
+  for r in 0..ROWS {
+    for c in 0..COLS { res[r, c] += x[r, c] }
+    let s: f32 = 0.0
+    for c in 0..COLS { s += res[r, c] * res[r, c] }
+    let rs: f32 = sqrt(s / f32(COLS) + 1e-6)
+    for c in 0..COLS { out[r, c] = res[r, c] / rs * gamma[c] }
+  }
+}
+
+// Insert (v, ix) into a descending top-16 list; ties keep the lower index first.
+fn top16_insert(bv: f32[16], bi: i32[16], v: f32, ix: i32) -> void {
+  if !(v > bv[15]) { return }
+  let pos: usize = 0
+  while pos < 16 && bv[pos] >= v { pos += 1 }
+  for jj in 0..(15 - pos) {
+    let j: usize = 15 - jj
+    bv[j] = bv[j - 1]
+    bi[j] = bi[j - 1]
+  }
+  bv[pos] = v
+  bi[pos] = ix
+}
+
+@export
+fn top_k16_f32(idx: i32[16], val: f32[16], in: f32[N]) -> void {
+  for j in 0..16 {
+    val[j] = -3.4028235e38
+    idx[j] = 0
+  }
+  for i in 0..N { top16_insert(val, idx, in[i], i32(i)) }
 }
