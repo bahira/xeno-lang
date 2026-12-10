@@ -43,13 +43,16 @@ TOL = {
     "cross_entropy_f32": 1e-4, "adamw_step_f32": 1e-4,
     "histogram_softmax_f32": 1e-4, "sinkhorn_4x4_f32": 1e-4,
 }
-DEFAULT_TOL = 1e-4
+DEFAULT_TOL = 1e-5  # FUNCTIONS_50.md: elementwise tolerance; overrides below
 # absolute floor for values near zero (relative error is meaningless there)
 ATOL = 1e-5
 POSITIVE = {"p", "prob", "probs", "scale", "mass", "v"}
 # kernels whose argument semantics require positive inputs (Sinkhorn scales a
 # positive matrix; on [-1, 1) a near-zero row sum explodes)
 KERNEL_POSITIVE = {"sinkhorn_4x4_f32": {"in"}}
+# kernels that mutate their inputs: timed with one call per rep on freshly
+# initialized data (G-B4)
+IN_PLACE = {"sgd_step_f32", "adamw_step_f32", "axpy_f32", "rope_f32"}
 
 
 def cdecl_arg(a: dict) -> str:
@@ -277,9 +280,14 @@ def gen_driver(manifest: list[dict]) -> str:
         else:
             L.append(f"    IMPL({name})({call_args});")
         L.append("    double _c1 = now_ns();")
-        L.append("    int _reps = (_c1 > _c0) ? (int)(200000.0 / (_c1 - _c0)) : 1;")
+        L.append("    int _reps = (_c1 > _c0) ? (int)(200000.0 / (_c1 - _c0)) : 1024;")
+        L.append("    /* a call shorter than the clock resolution gets a fixed rep count */")
         L.append("    if (_reps < 1) _reps = 1;")
         L.append("    if (_reps > 65536) _reps = 65536;")
+        if name in IN_PLACE:
+            # in-place: state must be fresh for each timed call, otherwise the
+            # timed arithmetic is on inf/NaN, not on real data
+            L.append("    _reps = 1;")
         L.append("    for (int _rep = 0; _rep < trials + 5; ++_rep) {")
         for a in args:
             L.extend("        " + s for s in init_call(a, "SEED + (uint64_t)_rep", name))
