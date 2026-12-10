@@ -62,6 +62,108 @@ IN_PLACE = {"sgd_step_f32", "adamw_step_f32", "axpy_f32", "rope_f32",
 # they are checked against the C reference in tests/test_asm.c)
 ASM_KERNELS = {"dot_f32", "relu_f32", "axpy_f32"}
 
+# Per-kernel input policy (G-B7): argument name -> array mode name, "index:<n>"
+# for an i32 index that must stay inside <n> rows, or a scalar literal.
+# Arguments not listed keep the defaults declared in init_call(): uniform
+# [-1, 1) floats, [0, 64) i32, 0.5 f32 scalars. Every kernel below is listed
+# only where the uniform default makes it degenerate or unrealistic.
+POLICY: dict[str, dict[str, object]] = {
+    # elementwise / normalization: gamma is a scale near 1, beta is near 0
+    "axpy_f32": {"a": 0.5},
+    "layernorm_f32": {"gamma": "gamma", "beta": "beta"},
+    "rmsnorm_f32": {"gamma": "gamma"},
+    "groupnorm_f32": {"gamma": "gamma", "beta": "beta"},
+    # softmax family: logits in a realistic [-3, 3) range
+    "softmax_f32": {"in": "logits"},
+    "logsumexp_f32": {"in": "logits"},
+    "online_softmax_f32": {"in": "logits"},
+    # y is a softmax output (a distribution), dy is a small gradient
+    "softmax_backward_f32": {"y": "prob", "dy": "small"},
+    "attention_f32": {"Q": "small", "K": "small", "V": "uniform"},
+    "flash_attention_f32": {"Q": "small", "K": "small", "V": "uniform"},
+    # gather kernels must touch the whole table, not the first 64 rows
+    "kv_gather_f32": {"idx": "index:256"},
+    "kv_evict_f32": {"keep": "mask"},
+    "embedding_gather_f32": {"tokens": "index:1024"},
+    # quantization: some all-zero blocks hit int8_pack's s == 0 branch
+    "int8_pack_f32": {"x": "zero_blocks"},
+    "bf16_unpack_f32": {"in": "bf16"},
+    # sampling: a real distribution, a real tail mass
+    "top_p_f32": {"p": "prob", "mass": 0.9},
+    "multinomial_f32": {"p": "prob"},
+    # loss / optimizer: labels index a logits column, AdamW gets real hparams
+    "cross_entropy_f32": {"logits": "logits", "target": "index:128"},
+    "sgd_step_f32": {"grad": "small", "lr": 0.01},
+    "adamw_step_f32": {
+        "param": "gamma", "grad": "small", "m": "small", "v": "tiny_pos",
+        "lr": 1e-3, "beta1": 0.9, "beta2": 0.999, "eps": 1e-8, "wd": 0.01, "t": 10,
+    },
+    "layernorm_backward_f32": {"gamma": "gamma", "dy": "small"},
+    "sinkhorn_4x4_f32": {"in": "positive"},
+    "xpv4_topk_f32": {"db": "uniform", "query": "small"},
+}
+# Kernels that get the special-value verify pass (0, -0, inf, -inf, nan,
+# denormal). The set is narrowed per kernel when a value is undefined behaviour
+# or has no meaning for the reference (see SPECIAL_FINITE/NO_NAN/NORMAL below).
+# int8_dot_i32 has no float inputs, so it has no special values to test (the
+# whole-buffer checksum after a timed call still covers it).
+SPECIAL_FINITE = {
+    # nan/inf go through an int cast, or a min/max range scan, where the
+    # result is UB or has no meaning in either implementation
+    "argmax_f32", "top_k_f32", "top_p_f32", "multinomial_f32",
+    "cross_entropy_f32", "xpv4_topk_f32", "int8_pack_f32",
+    "histogram_softmax_f32",
+    # -ffast-math implies -ffinite-math-only, so infinities are outside the
+    # contract: inf*0 / inf-inf fold differently from the IEEE reference
+    # (e.g. gelu(-inf) is -inf in XL but NaN in C, softmax(inf) is 1 vs NaN).
+    # Only finite specials (0, -0, denormal, ordinary) are checked here.
+    "gelu_f32", "gelu_backward_f32", "softmax_f32", "logsumexp_f32",
+    "online_softmax_f32", "attention_f32", "flash_attention_f32",
+    "pareto_exp_f32",
+}
+# Denormals are flushed under -ffast-math; the vectorized AdamW then yields NaN
+# where the -O2 reference stays finite (verified: the same XL source at -O2
+# matches bit-for-bit). Only normal finite specials are checked for it.
+SPECIAL_NORMAL = {"adamw_step_f32"}
+# Kernels where NaN propagation differs between the -ffast-math XL build and
+# the -O2 C reference: fast-math lets the compiler assume no NaN, so e.g.
+# relu(nan) is nan in XL but 0 in the reference. NaN is outside the contract of
+# a fast-math kernel, so these get every other special value (0, -0, +-inf,
+# denormal, ordinary) and NaN is documented as unchecked in the report.
+SPECIAL_NO_NAN = {"relu_f32", "sigmoid_f32", "tanh_f32"}
+SPECIAL = {m for m in (
+    "rope_f32", "relu_f32", "gelu_f32", "sigmoid_f32", "tanh_f32", "silu_f32",
+    "axpy_f32", "residual_add_f32", "gelu_backward_f32", "layernorm_f32",
+    "rmsnorm_f32", "groupnorm_f32", "softmax_f32", "logsumexp_f32",
+    "online_softmax_f32", "softmax_backward_f32", "reduce_sum_f32",
+    "reduce_max_f32", "reduce_mean_f32", "reduce_var_f32", "dot_f32",
+    "gemv_f32", "gemm_f32", "gemm_bias_relu_f32", "qk_dot_f32", "attention_f32",
+    "flash_attention_f32", "kv_gather_f32", "kv_evict_f32",
+    "int8_dequant_f32", "bf16_pack_f32", "bf16_unpack_f32", "mse_f32",
+    "sgd_step_f32", "adamw_step_f32", "transpose_f32",
+    "layernorm_backward_f32", "embedding_gather_f32", "pareto_exp_f32",
+    "sinkhorn_4x4_f32", "xeno_bf16_pack_unpack_f32", "histogram_softmax_f32",
+)}
+
+
+def special_level(name: str) -> int:
+    """0 = none, 1 = full, 2 = finite, 3 = no NaN, 4 = normal finite."""
+    if name in SPECIAL_NORMAL:
+        return 4
+    if name in SPECIAL_FINITE:
+        return 2
+    if name in SPECIAL_NO_NAN:
+        return 3
+    return 1 if name in SPECIAL else 0
+
+
+# f32/f64 array mode names -> the integer the generated init helper switches on
+MODE = {
+    "uniform": 0, "positive": 1, "small": 2, "prob": 3, "gamma": 4,
+    "beta": 5, "zero_blocks": 6, "logits": 7, "tiny_pos": 8, "bf16": 1,
+    "mask": 2,
+}
+
 
 def cdecl_arg(a: dict) -> str:
     ct = CTYPE[a["base"]]
@@ -74,17 +176,34 @@ def cdecl(m: dict, prefix: str) -> str:
     return f"{ret} {prefix}{m['name']}({args});"
 
 
-def init_call(a: dict, seed: str, kernel: str = "") -> list[str]:
-    """Return C statements that fill an argument deterministically."""
+def init_call(a: dict, seed: str, kernel: str = "", sp: int | str = 0) -> list[str]:
+    """Return C statements that fill an argument deterministically.
+
+    sp selects the special-value pass (0 = the normal policy). It only reaches
+    the float helpers: index arguments stay in range even in a special pass,
+    because an out-of-range gather index is undefined behaviour in both
+    implementations and would not test anything.
+    """
     ct = CTYPE[a["base"]]
+    pol = POLICY.get(kernel, {}).get(a["name"])
     if a["array"]:
-        positive = POSITIVE | KERNEL_POSITIVE.get(kernel, set())
-        mode = 2 if a["name"] == "keep" else (1 if a["name"] in positive else 0)
-        return [f"init_{a['base']}({a['name']}, {a['len']}, {seed}, {mode});"]
+        if isinstance(pol, str) and pol.startswith("index:"):
+            mode = 1000 + int(pol.split(":")[1])
+        elif isinstance(pol, str):
+            mode = MODE[pol]
+        elif isinstance(pol, int):
+            mode = pol
+        else:
+            positive = POSITIVE | KERNEL_POSITIVE.get(kernel, set())
+            mode = 2 if a["name"] == "keep" else (1 if a["name"] in positive else 0)
+        return [f"init_{a['base']}({a['name']}, {a['len']}, {seed}, {mode}, {sp});"]
     # scalars
+    if pol is not None and not isinstance(pol, str):
+        if a["base"] == "bool":
+            return [f"{a['name']} = {'true' if pol else 'false'};"]
+        return [f"{a['name']} = ({ct}){pol};"]
     if a["base"] in ("f32", "f64"):
-        v = "0.5" if a["base"] == "f32" else "0.5"
-        return [f"{a['name']} = ({ct}){v};"]
+        return [f"{a['name']} = ({ct})0.5;"]
     if a["base"] == "bool":
         return [f"{a['name']} = true;"]
     return [f"{a['name']} = ({ct})5;"]
@@ -97,57 +216,123 @@ static uint64_t splitmix64(uint64_t *s) {
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
 }
-static inline void init_f32(float *a, size_t n, uint64_t seed, int pos) {
+static inline double unit_f(uint64_t *s) {
+    return (double)(splitmix64(s) >> 40) / 16777216.0;
+}
+/* Special-value pass (G-B8): sp=1 cycles 0, -0, +inf, -inf, nan, a denormal
+ * and two ordinary values; sp=2 is the finite subset (0, -0, denormal, 0.5)
+ * for kernels whose integer cast is undefined for non-finite input or whose
+ * fast-math build folds infinities differently; sp=3 drops only NaN; sp=4
+ * keeps only normal finite values (denormals flushed under fast-math). */
+static inline float special_f32(size_t i, int sp) {
+    static const float full[8] = {0.0f, -0.0f, INFINITY, -INFINITY, NAN, 1e-40f, 0.5f, -0.5f};
+    static const float safe[4] = {0.0f, -0.0f, 1e-40f, 0.5f};
+    static const float nonan[8] = {0.0f, -0.0f, INFINITY, -INFINITY, 1e-40f, 0.5f, -0.5f, 1.0f};
+    static const float norm[6] = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -0.5f};
+    return sp == 2 ? safe[i & 3] : sp == 3 ? nonan[i & 7] : sp == 4 ? norm[i % 6] : full[i & 7];
+}
+static inline double special_f64(size_t i, int sp) {
+    static const double full[8] = {0.0, -0.0, INFINITY, -INFINITY, NAN, 1e-310, 0.5, -0.5};
+    static const double safe[4] = {0.0, -0.0, 1e-310, 0.5};
+    static const double nonan[8] = {0.0, -0.0, INFINITY, -INFINITY, 1e-310, 0.5, -0.5, 1.0};
+    static const double norm[6] = {0.0, -0.0, 1.0, -1.0, 0.5, -0.5};
+    return sp == 2 ? safe[i & 3] : sp == 3 ? nonan[i & 7] : sp == 4 ? norm[i % 6] : full[i & 7];
+}
+static inline void init_f32(float *a, size_t n, uint64_t seed, int mode, int sp) {
     uint64_t s = seed;
+    if (sp) { for (size_t i = 0; i < n; ++i) a[i] = special_f32(i, sp); return; }
     for (size_t i = 0; i < n; ++i) {
-        double u = (double)(splitmix64(&s) >> 40) / 16777216.0;
-        a[i] = (float)(pos ? (0.1 + 1.8 * u) : (2.0 * u - 1.0));
+        double u = unit_f(&s);
+        switch (mode) {
+        case 1:  a[i] = (float)(0.1 + 1.8 * u); break;
+        case 2:  a[i] = (float)(0.1 * (2.0 * u - 1.0)); break;
+        case 3:  a[i] = (float)(0.1 + 1.8 * u); break;  /* normalized below */
+        case 4:  a[i] = (float)(1.0 + 0.2 * u); break;
+        case 5:  a[i] = (float)(0.2 * u - 0.1); break;
+        case 6:  a[i] = ((i / 128) % 16 == 0) ? 0.0f : (float)(2.0 * u - 1.0); break;
+        case 7:  a[i] = (float)(6.0 * u - 3.0); break;
+        case 8:  a[i] = (float)(1e-4 * (0.5 + u)); break;
+        default: a[i] = (float)(2.0 * u - 1.0); break;
+        }
+    }
+    if (mode == 3) {
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) sum += a[i];
+        for (size_t i = 0; i < n; ++i) a[i] = (float)(a[i] / sum);
     }
 }
-static inline void init_f64(double *a, size_t n, uint64_t seed, int pos) {
+static inline void init_f64(double *a, size_t n, uint64_t seed, int mode, int sp) {
     uint64_t s = seed;
+    if (sp) { for (size_t i = 0; i < n; ++i) a[i] = special_f64(i, sp); return; }
     for (size_t i = 0; i < n; ++i) {
-        double u = (double)(splitmix64(&s) >> 40) / 16777216.0;
-        a[i] = pos ? (0.1 + 1.8 * u) : (2.0 * u - 1.0);
+        double u = unit_f(&s);
+        switch (mode) {
+        case 1:  a[i] = 0.1 + 1.8 * u; break;
+        case 2:  a[i] = 0.1 * (2.0 * u - 1.0); break;
+        case 3:  a[i] = 0.1 + 1.8 * u; break;
+        case 4:  a[i] = 1.0 + 0.2 * u; break;
+        case 5:  a[i] = 0.2 * u - 0.1; break;
+        case 6:  a[i] = ((i / 128) % 16 == 0) ? 0.0 : (2.0 * u - 1.0); break;
+        case 7:  a[i] = 6.0 * u - 3.0; break;
+        case 8:  a[i] = 1e-4 * (0.5 + u); break;
+        default: a[i] = 2.0 * u - 1.0; break;
+        }
+    }
+    if (mode == 3) {
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) sum += a[i];
+        for (size_t i = 0; i < n; ++i) a[i] /= sum;
     }
 }
-static inline void init_i8(int8_t *a, size_t n, uint64_t seed, int pos) {
-    uint64_t s = seed; (void)pos;
+static inline void init_i8(int8_t *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)mode; (void)sp;
     for (size_t i = 0; i < n; ++i) a[i] = (int8_t)((int)(splitmix64(&s) % 255) - 127);
 }
-static inline void init_i16(int16_t *a, size_t n, uint64_t seed, int pos) {
-    uint64_t s = seed; (void)pos;
+static inline void init_i16(int16_t *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)mode; (void)sp;
     for (size_t i = 0; i < n; ++i) a[i] = (int16_t)splitmix64(&s);
 }
-static inline void init_i32(int32_t *a, size_t n, uint64_t seed, int mode) {
-    uint64_t s = seed;
+static inline void init_i32(int32_t *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)sp;
+    size_t range = mode >= 1000 ? (size_t)(mode - 1000) : 0;
     for (size_t i = 0; i < n; ++i) {
         uint64_t r = splitmix64(&s);
-        a[i] = (int32_t)(mode == 2 ? (r % 2) : (r % 64));
+        if (range) a[i] = (int32_t)(r % range);
+        else if (mode == 2) a[i] = (r % 4) != 0;  /* ~75% kept, like a cache */
+        else a[i] = (int32_t)(r % 64);
     }
 }
-static inline void init_i64(int64_t *a, size_t n, uint64_t seed, int pos) {
-    uint64_t s = seed; (void)pos;
+static inline void init_i64(int64_t *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)mode; (void)sp;
     for (size_t i = 0; i < n; ++i) a[i] = (int64_t)splitmix64(&s);
 }
-static inline void init_u8(uint8_t *a, size_t n, uint64_t seed, int pos) {
-    uint64_t s = seed; (void)pos;
+static inline void init_u8(uint8_t *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)mode; (void)sp;
     for (size_t i = 0; i < n; ++i) a[i] = (uint8_t)splitmix64(&s);
 }
-static inline void init_u16(uint16_t *a, size_t n, uint64_t seed, int pos) {
-    uint64_t s = seed; (void)pos;
-    for (size_t i = 0; i < n; ++i) a[i] = (uint16_t)(0x3F80u | (splitmix64(&s) & 0x3FFu));
+static inline void init_u16(uint16_t *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)sp;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t r = splitmix64(&s);
+        if (mode == 1) {  /* a real bf16 pattern: truncate a float in [-1, 1) */
+            float f = (float)(2.0 * ((double)(r >> 40) / 16777216.0) - 1.0);
+            uint32_t b; memcpy(&b, &f, 4);
+            a[i] = (uint16_t)(b >> 16);
+        } else {
+            a[i] = (uint16_t)(0x3F80u | (r & 0x3FFu));
+        }
+    }
 }
-static inline void init_u32(uint32_t *a, size_t n, uint64_t seed, int pos) {
-    uint64_t s = seed; (void)pos;
+static inline void init_u32(uint32_t *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)mode; (void)sp;
     for (size_t i = 0; i < n; ++i) a[i] = (uint32_t)splitmix64(&s);
 }
-static inline void init_u64(uint64_t *a, size_t n, uint64_t seed, int pos) {
-    uint64_t s = seed; (void)pos;
+static inline void init_u64(uint64_t *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)mode; (void)sp;
     for (size_t i = 0; i < n; ++i) a[i] = splitmix64(&s);
 }
-static inline void init_bool(bool *a, size_t n, uint64_t seed, int pos) {
-    uint64_t s = seed; (void)pos;
+static inline void init_bool(bool *a, size_t n, uint64_t seed, int mode, int sp) {
+    uint64_t s = seed; (void)mode; (void)sp;
     for (size_t i = 0; i < n; ++i) a[i] = (splitmix64(&s) & 1) != 0;
 }
 """
@@ -216,8 +401,12 @@ def gen_driver(manifest: list[dict]) -> str:
         args = m["args"]
         ret_base = m["ret_base"]
         # ---- verify ----
+        # verify_<name>(sp): sp=0 is the kernel's input policy; sp>0 is the
+        # special-value pass, run only for the kernels in SPECIAL.
+        call_args = ", ".join(a["name"] for a in args)
         L.append("#ifdef VERIFY")
-        L.append(f"static int verify_{name}(void) {{")
+        L.append(f"static int verify_{name}(int _sp) {{")
+        L.append("    (void)_sp;")
         for a in args:
             if a["array"]:
                 L.append(f"    {CTYPE[a['base']]} {a['name']}[{a['len']}];")
@@ -228,8 +417,7 @@ def gen_driver(manifest: list[dict]) -> str:
             L.append(f"    {CTYPE[ret_base]} _r_xl, _r_c;")
         L.append("")
         for a in args:
-            L.extend("    " + s for s in init_call(a, "SEED", name))
-        call_args = ", ".join(a["name"] for a in args)
+            L.extend("    " + s for s in init_call(a, "SEED", name, "_sp"))
         if ret_base != "void":
             L.append(f"    _r_xl = xl_{name}({call_args});")
         else:
@@ -238,7 +426,7 @@ def gen_driver(manifest: list[dict]) -> str:
             if a["array"]:
                 L.append(f"    memcpy(ref_{a['name']}, {a['name']}, sizeof({a['name']}));")
         for a in args:
-            L.extend("    " + s for s in init_call(a, "SEED", name))
+            L.extend("    " + s for s in init_call(a, "SEED", name, "_sp"))
         if ret_base != "void":
             L.append(f"    _r_c = cref_{name}({call_args});")
         else:
@@ -251,8 +439,10 @@ def gen_driver(manifest: list[dict]) -> str:
                 continue
             if a["base"] in ("f32", "f64"):
                 L.append(f"    for (size_t _i = 0; _i < {a['len']}; ++_i) {{")
-                L.append(f"        if (isnan((double)ref_{a['name']}[_i]) && isnan((double){a['name']}[_i])) continue;")
-                L.append(f"        double _d = fabs((double)ref_{a['name']}[_i] - (double){a['name']}[_i]);")
+                L.append(f"        double _c = (double)ref_{a['name']}[_i], _x = (double){a['name']}[_i];")
+                L.append("        if (isnan(_c) && isnan(_x)) continue;")
+                L.append("        if (isinf(_c) && isinf(_x) && signbit(_c) == signbit(_x)) continue;")
+                L.append("        double _d = fabs(_c - _x);")
                 L.append(f"        double _r = _d / (fabs((double){a['name']}[_i]) + 1e-6);")
                 L.append("        if (_d > _max_abs) _max_abs = _d;")
                 L.append("        if (_r > _max_rel) _max_rel = _r;")
@@ -263,17 +453,24 @@ def gen_driver(manifest: list[dict]) -> str:
                 L.append(f"    for (size_t _i = 0; _i < {a['len']}; ++_i)")
                 L.append(f"        if (ref_{a['name']}[_i] != {a['name']}[_i]) _mismatch++;")
         if ret_base in ("f32", "f64"):
-            L.append("    if (!(isnan((double)_r_xl) && isnan((double)_r_c))) { double _d = fabs((double)_r_xl - (double)_r_c);")
+            L.append("    if (!(isnan((double)_r_xl) && isnan((double)_r_c)) &&")
+            L.append("        !(isinf((double)_r_xl) && isinf((double)_r_c) && signbit((double)_r_xl) == signbit((double)_r_c))) {")
+            L.append("      double _d = fabs((double)_r_xl - (double)_r_c);")
             L.append("      double _r = _d / (fabs((double)_r_xl) + 1e-6);")
             L.append("      if (_d > _max_abs) _max_abs = _d;")
             L.append("      if (_r > _max_rel) _max_rel = _r;")
             L.append(f"      if (!(_d <= {ATOL!r} || _r <= {tol!r})) _bad++; }}")
         elif ret_base != "void":
             L.append("    if (_r_xl != _r_c) _mismatch++;")
-        L.append(f'    printf("{{\\"name\\":\\"{name}\\",\\"max_abs\\":%.6g,\\"max_rel\\":%.6g,\\"mismatch\\":%ld,\\"ok\\":%s}}\\n",')
-        L.append('           _max_abs, _max_rel, _mismatch, (_bad == 0 && _mismatch == 0) ? "true" : "false");')
-        L.append('    return (_bad == 0 && _mismatch == 0);')
+        L.append(f'    const char *_nm = _sp ? "{name}[special]" : "{name}";')
+        L.append('    printf("{\\"name\\":\\"%s\\",\\"max_abs\\":%.6g,\\"max_rel\\":%.6g,\\"mismatch\\":%ld,\\"ok\\":%s}\\n",')
+        L.append("           _nm, _max_abs, _max_rel, _mismatch, (_bad == 0 && _mismatch == 0) ? \"true\" : \"false\");")
+        L.append("    return (_bad == 0 && _mismatch == 0);")
         L.append("}")
+        # special-value pass: a fresh call with special inputs, same parity rules
+        lvl = special_level(name)
+        if lvl:
+            L.append(f"static int verify_{name}_special(void) {{ return !verify_{name}({lvl}); }}")
         L.append("#endif")
         L.append("")
 
@@ -296,7 +493,7 @@ def gen_driver(manifest: list[dict]) -> str:
             if ret_base != "void":
                 L.append(f"    {CTYPE[ret_base]} _r;")
             for a in args:
-                L.extend("    " + s for s in init_call(a, "SEED", name))
+                L.extend("    " + s for s in init_call(a, "SEED", name, 0))
             L.append("    double _c0 = now_ns();")
             if ret_base != "void":
                 L.append(f"    _r = {call};")
@@ -313,7 +510,7 @@ def gen_driver(manifest: list[dict]) -> str:
                 L.append("    _reps = 1;")
             L.append("    for (int _rep = 0; _rep < trials + 5; ++_rep) {")
             for a in args:
-                L.extend("        " + s for s in init_call(a, "SEED + (uint64_t)_rep", name))
+                L.extend("        " + s for s in init_call(a, "SEED + (uint64_t)_rep", name, 0))
             L.append("        double _t0 = now_ns();")
             L.append("        for (int _q = 0; _q < _reps; ++_q) {")
             if ret_base != "void":
@@ -354,7 +551,11 @@ def gen_driver(manifest: list[dict]) -> str:
     L.append("#ifdef VERIFY")
     L.append("    int fails = 0;")
     for m in manifest:
-        L.append(f"    fails += !verify_{m['name']}();")
+        L.append(f"    fails += !verify_{m['name']}(0);")
+    L.append("    /* special-value pass: 0, -0, inf, -inf, nan, denormals */")
+    for m in manifest:
+        if special_level(m["name"]):
+            L.append(f"    fails += verify_{m['name']}_special();")
     L.append('    fprintf(stderr, "parity failures: %d\\n", fails);')
     L.append("    return fails ? 1 : 0;")
     L.append("#else")
@@ -464,12 +665,16 @@ def main() -> int:
 
     print("[4/5] running ...")
     parity: dict[str, dict] = {}
+    special: dict[str, dict] = {}
     if not args.skip_verify:
         p = subprocess.run([str(BUILD / "verify.exe")], cwd=str(BUILD),
                            capture_output=True, text=True)
         for row in parse_json_lines(p.stdout):
-            parity[row["name"]] = row
-        print("      " + p.stderr.strip())
+            if row["name"].endswith("[special]"):
+                special[row["name"][: -len("[special]")]] = row
+            else:
+                parity[row["name"]] = row
+        print("      " + p.stderr.strip().replace("\n", "\n      "))
     else:
         print("      (skipped)")
 
@@ -526,6 +731,7 @@ def main() -> int:
             "max_abs": par.get("max_abs"),
             "mismatch": par.get("mismatch"),
             "ok": par.get("ok"),
+            "special_ok": special.get(n, {}).get("ok"),
         })
     (BUILD / "results.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
 
@@ -546,6 +752,8 @@ def main() -> int:
     winsa = sum(1 for x in spa if x > 1.0)
     winsn = sum(1 for x in spn if x > 1.0)
     fails = [r["name"] for r in rows if r["ok"] is False]
+    sp_fails = [r["name"] for r in rows if r["special_ok"] is False]
+    sp_runs = sum(1 for r in rows if r["special_ok"] is not None)
     near = [r["name"] for r in rows if r["speedup_base"] is not None and r["speedup_base"] < 1.05]
     approx = [r["name"] for r in rows if r["max_rel"] is not None and r["max_rel"] > 0]
     spreads = sorted(r["xl_spread"] for r in rows if r["xl_spread"] is not None)
@@ -577,21 +785,25 @@ def main() -> int:
              f"({', '.join(sorted(ASM_KERNELS))}), checked against the C reference in tests/test_asm.c",
              f"- Timings: median of {args.trials} batched runs after 5 warmups, min across "
              f"{args.rounds} process rounds", "",
-             "| # | Kernel | XL ns | C -O2 | C eq | C++ | asm | C native | x vs -O2 | x vs eq | x vs C++ | x vs asm | x vs native | spread | max abs | max rel | parity |",
-             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+             "| # | Kernel | XL ns | C -O2 | C eq | C++ | asm | C native | x vs -O2 | x vs eq | x vs C++ | x vs asm | x vs native | spread | max abs | max rel | parity | special |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|"]
     for i, r in enumerate(rows, 1):
         max_rel = "-" if r["max_rel"] is None else f"{r['max_rel']:.2e}"
         max_abs = "-" if r["max_abs"] is None else f"{r['max_abs']:.2e}"
         parity = "PASS" if r["ok"] else ("FAIL" if r["ok"] is not None else "n/a")
+        special_s = "PASS" if r["special_ok"] else ("FAIL" if r["special_ok"] is not None else "n/a")
         spread = "-" if r["xl_spread"] is None else f"{r['xl_spread'] * 100:.0f}%"
         lines.append(f"| {i} | `{r['name']}` | {r['xl_ns'] or 0:.1f} | {r['c_ns'] or 0:.1f} | "
                      f"{r['c_eq_ns'] or 0:.1f} | {r['cpp_ns'] or 0:.1f} | {r['asm_ns'] or 0:.1f} | "
                      f"{r['c_native_ns'] or 0:.1f} | {fmt(r['speedup_base'])} | "
                      f"{fmt(r['speedup_eq'])} | {fmt(r['speedup_cpp'])} | {fmt(r['speedup_asm'])} | "
-                     f"{fmt(r['speedup_native'])} | {spread} | {max_abs} | {max_rel} | {parity} |")
+                     f"{fmt(r['speedup_native'])} | {spread} | {max_abs} | {max_rel} | {parity} | {special_s} |")
     lines += ["", "## Summary", "",
               f"- Kernels: **{len(rows)}**",
               f"- Parity failures: **{len(fails)}**" + (f" ({', '.join(fails)})" if fails else ""),
+              f"- Special-value parity failures: **{len(sp_fails)}**"
+              + (f" ({', '.join(sp_fails)})" if sp_fails else "")
+              + f" over {sp_runs} kernels (0, -0, inf, -inf, nan, denormals)",
               f"- Beats C `-O2`: **{wins}/{len(sp)}** (geomean **{geo(sp):.2f}x**)",
               f"- Beats C with the same flags as XL: **{winse}/{len(spe)}** (geomean **{geo(spe):.2f}x**)",
               f"- Beats C++ (same source, g++): **{winsc}/{len(spc)}** (geomean **{geo(spc):.2f}x**)",
@@ -607,8 +819,15 @@ def main() -> int:
               "- Kernels with a non-zero max rel err use vectorizable fast-math primitives "
               "(`exp_fast`/`tanh_fast`/`gelu_fast`) instead of libm: "
               + (", ".join(approx) if approx else "none") + ".",
-              "- Parity is per element (abs <= 1e-5 or rel <= tol), matching NaNs count as equal, "
-              "and it runs on the XL build that is timed (XL at the timed flags, C reference at -O2).",
+              "- Parity is per element (abs <= 1e-5 or rel <= tol), matching NaNs and same-sign "
+              "infinities count as equal, and it runs on the XL build that is timed (XL at the "
+              "timed flags, C reference at -O2).",
+              "- Inputs are per kernel (normalized probabilities, full index ranges, real AdamW "
+              "hyper-parameters, zero blocks, ...), not one uniform distribution.",
+              "- The special-value pass checks 0, -0, inf, -inf, nan and denormals per kernel. "
+              "NaN and/or inf are left out for kernels where `-ffast-math` (which assumes finite "
+              "math) or an int cast makes them undefined; see `SPECIAL*` in `run_bench.py`. "
+              "`int8_dot_i32` has no float inputs and gets no special pass.",
               ""]
     (report).write_text("\n".join(lines), encoding="utf-8")
     print(f"      wins vs C -O2: {wins}/{len(sp)}  geomean {geo(sp):.2f}x")
@@ -617,6 +836,7 @@ def main() -> int:
     print(f"      wins vs asm subset: {winsa}/{len(spa)}  geomean {geo(spa):.2f}x")
     print(f"      wins vs native: {winsn}/{len(spn)}  geomean {geo(spn):.2f}x")
     print(f"      parity failures: {len(fails)}")
+    print(f"      special-value parity failures: {len(sp_fails)} (over {sp_runs} kernels)")
     print(f"      median run-to-run spread: {med_spread * 100:.0f}%")
     print(f"      wrote {report}")
     return 0
