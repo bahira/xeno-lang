@@ -21,10 +21,11 @@ session can honestly go.
 
 | Milestone | Status | Notes |
 |---|---|---|
-| M10 | running | subagent, main tree (runtime + tests only) |
+| M10 | done | 090e911 + reviewed; merged, 57 tests OK (strict and fast-math), verify_codex 31/31; #31 closed (the plan had #30/#31 swapped, corrected) |
 | M11 | running | subagent, worktree m11-simd (xlc.py only) |
 | M12 | done | cf9575a + reviewed; merged, CI runs tests/test_generics.py (15 tests); #3 closed |
 | M13 | running | subagent, main tree (new lib/xeno.xl + tests/test_xeno.py only) |
 | M14 | done | c4cf78f (worktree): top-k branch-and-bound (parity bitwise vs cref, 84% pages pruned), Hamming sketch, M61 hash; parity test passes |
-| M15 | todo | after M10/M11 merge |
+| M15 | done | 84d3856 + reviewed; merged, tests/test_tensor.py OK (bit-exact vs naive C refs); #8 closed |
 | M16 | done | docs/RELEASE_v0.1.md + docs site page (3edfd46); the v1.0 git tag itself awaits approval |
+| M17 | running | autodiff (#9): subagent in the main tree (new lib/autodiff.xl only) |
