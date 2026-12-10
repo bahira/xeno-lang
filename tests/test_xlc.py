@@ -280,19 +280,37 @@ fn dot(a: f32[N], b: f32[N]) -> f32 {
   return acc
 }
 """
+        driver = """
+#include <stdio.h>
+float xl_dot(float *a, float *b);
+int main(void) {
+    float a[32], b[32];
+    for (int i = 0; i < 32; ++i) { a[i] = (float)i; b[i] = 2.0f; }
+    float r = xl_dot(a, b);
+    printf("%f\\n", r);
+    return (r > 991.0f && r < 993.0f) ? 0 : 1; /* 2 * sum(0..31) = 992 */
+}
+"""
         with tempfile.TemporaryDirectory() as d:
             xl = os.path.join(d, "k.xl")
             c = os.path.join(d, "k.c")
+            drv = os.path.join(d, "main.c")
+            exe = os.path.join(d, "k.exe" if os.name == "nt" else "k")
             with open(xl, "w") as f:
                 f.write(src)
             code, _ = compile_src(src)
             with open(c, "w") as f:
                 f.write(code)
+            with open(drv, "w") as f:
+                f.write(driver)
             r = subprocess.run(
                 ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                 "-I", os.path.join(ROOT, "runtime"), "-c", c, "-o", os.path.join(d, "k.o")],
+                 "-I", os.path.join(ROOT, "runtime"), c, drv, "-lm", "-o", exe],
                 capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
+            # and the compiled kernel must actually compute the right number
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 
 if __name__ == "__main__":
