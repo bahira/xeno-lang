@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """XL 50-kernel benchmark runner.
 
 Compiles bench/kernels.xl with xlc, generates a C driver from the manifest,
@@ -47,6 +47,9 @@ DEFAULT_TOL = 1e-4
 # absolute floor for values near zero (relative error is meaningless there)
 ATOL = 1e-5
 POSITIVE = {"p", "prob", "probs", "scale", "mass", "v"}
+# kernels whose argument semantics require positive inputs (Sinkhorn scales a
+# positive matrix; on [-1, 1) a near-zero row sum explodes)
+KERNEL_POSITIVE = {"sinkhorn_4x4_f32": {"in"}}
 
 
 def cdecl_arg(a: dict) -> str:
@@ -60,11 +63,12 @@ def cdecl(m: dict, prefix: str) -> str:
     return f"{ret} {prefix}{m['name']}({args});"
 
 
-def init_call(a: dict, seed: str) -> list[str]:
+def init_call(a: dict, seed: str, kernel: str = "") -> list[str]:
     """Return C statements that fill an argument deterministically."""
     ct = CTYPE[a["base"]]
     if a["array"]:
-        mode = 2 if a["name"] == "keep" else (1 if a["name"] in POSITIVE else 0)
+        positive = POSITIVE | KERNEL_POSITIVE.get(kernel, set())
+        mode = 2 if a["name"] == "keep" else (1 if a["name"] in positive else 0)
         return [f"init_{a['base']}({a['name']}, {a['len']}, {seed}, {mode});"]
     # scalars
     if a["base"] in ("f32", "f64"):
@@ -205,7 +209,7 @@ def gen_driver(manifest: list[dict]) -> str:
             L.append(f"    {CTYPE[ret_base]} _r_xl, _r_c;")
         L.append("")
         for a in args:
-            L.extend("    " + s for s in init_call(a, "SEED"))
+            L.extend("    " + s for s in init_call(a, "SEED", name))
         call_args = ", ".join(a["name"] for a in args)
         if ret_base != "void":
             L.append(f"    _r_xl = xl_{name}({call_args});")
@@ -215,7 +219,7 @@ def gen_driver(manifest: list[dict]) -> str:
             if a["array"]:
                 L.append(f"    memcpy(ref_{a['name']}, {a['name']}, sizeof({a['name']}));")
         for a in args:
-            L.extend("    " + s for s in init_call(a, "SEED"))
+            L.extend("    " + s for s in init_call(a, "SEED", name))
         if ret_base != "void":
             L.append(f"    _r_c = cref_{name}({call_args});")
         else:
@@ -266,7 +270,7 @@ def gen_driver(manifest: list[dict]) -> str:
         if ret_base != "void":
             L.append(f"    {CTYPE[ret_base]} _r;")
         for a in args:
-            L.extend("    " + s for s in init_call(a, "SEED"))
+            L.extend("    " + s for s in init_call(a, "SEED", name))
         L.append("    double _c0 = now_ns();")
         if ret_base != "void":
             L.append(f"    _r = IMPL({name})({call_args});")
@@ -278,7 +282,7 @@ def gen_driver(manifest: list[dict]) -> str:
         L.append("    if (_reps > 65536) _reps = 65536;")
         L.append("    for (int _rep = 0; _rep < trials + 5; ++_rep) {")
         for a in args:
-            L.extend("        " + s for s in init_call(a, "SEED + (uint64_t)_rep"))
+            L.extend("        " + s for s in init_call(a, "SEED + (uint64_t)_rep", name))
         L.append("        double _t0 = now_ns();")
         L.append("        for (int _q = 0; _q < _reps; ++_q) {")
         if ret_base != "void":
