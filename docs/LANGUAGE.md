@@ -163,7 +163,63 @@ reference before timing.
   must keep a deterministic accumulation order or use `f64`.
 - No implicit array/pointer decay in arithmetic: index arrays explicitly.
 
-## 6. Compiler
+## 6. Runtime tensor helpers
+
+`runtime/xl_runtime.h` provides flat-array helpers that XL code calls through
+`extern fn` declarations (they are not builtins):
+
+```xl
+extern fn xl_rt_transpose_f32(dst: f32[6], src: f32[6], rows: usize, cols: usize)
+extern fn xl_rt_strided_copy_f32(dst: f32[6], src: f32[6], n: usize, ds: usize, ss: usize)
+extern fn xl_rt_acc_sum_f32(x: f32[N], n: usize) -> f32
+```
+
+The `xl_rt_` prefix keeps them apart from compiled kernels: `fn transpose_f32`
+becomes `xl_transpose_f32` in C, so a runtime helper with that name would
+clash. Pointer parameters are not `const`: XL has no `const` in its type
+system, and an `extern fn` declaration of a `const` parameter is a conflicting
+type.
+
+- Data movement (f32, flat row-major, no bounds checks; `n` is the caller's
+  extent): `xl_rt_fill_f32`, `xl_rt_copy_f32` (non-overlapping),
+  `xl_rt_move_f32` (overlapping), `xl_rt_transpose_f32` (2-D, dst is the
+  transpose), `xl_rt_gather_f32`, `xl_rt_scatter_f32` (duplicate indices: last
+  write wins).
+- Accumulation: `xl_rt_acc_sum_f32` keeps the running sum in a double and
+  returns the correctly rounded f32 sum; it is safe under `-ffast-math`.
+  `xl_rt_neumaier_sum_f32/_f64` and `xl_rt_kahan_sum_f32/_f64` are the
+  textbook compensated forms: exact when compiled without `-ffast-math`,
+  because fast-math may reassociate the correction term away.
+- Views/strides: `xl_rt_strided_copy_f32` and `xl_rt_strided_dot_f32` take a
+  base pointer plus element strides (a zero stride broadcasts, a stride of
+  `k` selects every `k`-th element). A "view" is therefore just
+  `(pointer, stride)` handed over as two arguments.
+
+### What XL can and cannot express
+
+Expressible today:
+
+- Flat arrays of any rank, row-major, with `a[i]`, `m[i, j]`, `t[i, j, k]`.
+- A pointer to one element: `&a[i]` (type `&f32`), usable as a base pointer.
+- Prefix indexing (`m[i]` gives the row pointer) to pass a sub-array to an
+  array parameter.
+- Whole arrays as arguments to array parameters, and scalar strides/extents
+  as `usize` arguments to the helpers above.
+
+Not expressible today (a runtime helper or a plain loop works around it):
+
+- A first-class view, slice or reshape type. An array parameter has one fixed
+  compile-time shape; there is no alias with a different shape, and no
+  assignment through a strided view (only helper functions write).
+- Pointer arithmetic (`p + 1` is a type error), and `&m[i]` on a sub-array
+  ("cannot take the address of an array"). An offset view therefore needs
+  `&a[i]` on an element or an offset parameter in the helper.
+- Broadcast as a zero-stride view at the language level; only a helper's
+  stride argument can express it.
+- In-place strided transforms over overlapping source and destination: the
+  copy helpers do not check for overlap (use `xl_rt_move_f32` for shifts).
+
+## 7. Compiler
 
 ```
 python xeno-lang/xlc.py module.xl -o module.c --manifest module.json
