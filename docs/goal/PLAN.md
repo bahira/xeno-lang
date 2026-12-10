@@ -29,4 +29,4 @@ session can honestly go.
 | M15 | done | 84d3856 + reviewed; merged, tests/test_tensor.py OK (bit-exact vs naive C refs); #8 closed |
 | M16 | done | docs/RELEASE_v0.1.md + docs site page (3edfd46); the v1.0 git tag itself awaits approval |
 | M17 | done | 4f8369d + reviewed; reverse-mode AD over lib/tensor.xl, gradcheck worst 2.2e-5 < 1e-4; #9 closed |
-| M18 | running | the rest of #17: libxl versioned header + pad/concat/ND gather with numpy parity (subagent, main tree) |
+| M18 | done | 4775ebc + reviewed; libxl.a + versioned lib/xl.h, pad/concat/ND gather-scatter with numpy parity, 59 tests OK; #17 closed. Its "-Werror on autodiff C" claim is stale: both flag sets compile clean now (re-checked) |
