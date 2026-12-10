@@ -22,9 +22,11 @@ fn helper(a: f32[N], b: f32[N]) -> f32 { ... }   // internal, static inline
 
 - Statements are separated by whitespace; `;` is accepted and ignored.
 - `//` and `/* */` comments.
-- Declarations: `const name: type = const_expr`, `fn`.
+- Declarations: `const name: type = const_expr`, `fn`, and `extern fn` (a C
+  function declared elsewhere: emitted verbatim and callable directly).
 - Attributes: `@export` (emits `xl_<name>` with external linkage and adds the
-  function to the manifest), `@inline` (accepted, ignored).
+  function to the manifest), `@inline` (accepted, ignored). Any other
+  attribute is a compile error.
 
 ## 2. Types
 
@@ -45,7 +47,8 @@ fn gemv(y: f32[256], A: f32[256][256], x: f32[256]) -> void {
 
 - Parameters: arrays become `T *restrict`, scalars become `T`.
 - `let` locals: scalars or fixed-size arrays. Locals are zero-initialized
-  (`let t: f32[64]` gives sixty-four zeros; `let t: f32[64] = 1.0` fills 1.0).
+  (`let t: f32[64]` gives sixty-four zeros; `let t: f32[64] = 1.0` fills 1.0;
+  `let t: f32[4] = [1.0, 2.0, 3.0, 4.0]` initializes element by element).
 - No array return. Mutate an out parameter instead.
 - No global mutable state.
 
@@ -56,6 +59,8 @@ fn gemv(y: f32[256], A: f32[256][256], x: f32[256]) -> void {
 statements.
 
 `for i in a..b` is `i: usize`, ascending by one, `a` inclusive, `b` exclusive.
+The bounds must be integers, the end bound is evaluated once, and the loop
+variable is read-only.
 
 ## 4. Expressions
 
@@ -73,16 +78,16 @@ statements.
 
 | Name | Arity | Notes |
 |---|---|---|
-| `sqrt rsqrt exp exp2 log log2 tanh erf sin cos tan atan floor ceil round fabs sigmoid` | 1 | maps to libm (`f32` -> `*f`) |
+| `sqrt rsqrt exp exp2 log log2 tanh erf sin cos tan atan floor ceil round fabs sigmoid trunc sinh cosh asin acos expm1 log1p erfc abs` | 1 | maps to libm (`f32` -> `*f`); `abs` is `fabs` for floats and `abs`/`llabs` for integers |
 | `pow fmin fmax atan2 copysign` | 2 | libm |
 | `fma` | 3 | fused multiply-add |
-| `clamp(x, lo, hi)` | 3 | generic macro |
+| `clamp(x, lo, hi)` | 3 | typed inline functions behind `_Generic`; each argument evaluated once |
 | `min(a, b) max(a, b)` | 2 | ternary; arguments are evaluated twice |
 | `select(c, a, b)` | 3 | `c ? a : b` |
 | `bits_f32(x)` | 1 | `float -> u32` bit reinterpretation |
 | `from_bits_f32(u)` | 1 | `u32 -> float` bit reinterpretation |
 | `lcg_next(s)` | 1 | `u32 -> u32` LCG step |
-| `popcount(u)` | 1 | population count |
+| `popcount(u)` | 1 | population count, 64-bit |
 | `softplus mish normcdf huber smoothstep smootherstep lorentz` | 1 | SuperSpear-derived f32 primitives |
 | `swiglu(g, u)` | 2 | `u * silu(g)` |
 
@@ -112,3 +117,6 @@ gcc -std=c11 -O3 -mavx2 -mfma -ffast-math -fopenmp-simd \
 The manifest lists every `@export` function with its arguments
 (`name`, `base`, `dims`, `len`, `array`) and return type; the benchmark driver
 is generated from it.
+
+Errors are reported as `xlc: error: line:col: message`, followed by the source
+line and a caret pointing at the failing token or statement.

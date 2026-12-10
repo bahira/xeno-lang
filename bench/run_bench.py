@@ -5,6 +5,7 @@ Compiles bench/kernels.xl with xlc, generates a C driver from the manifest,
 builds three variants and reports parity + timings:
 
   c_base    gcc -O2                       (the C the language claims to beat)
+  c_eq      gcc -O3 -mavx2 -mfma -ffast-math  (the same flags as XL)
   c_native  gcc -O3 -march=native -fno-tree-vectorize -fno-slp-vectorize
   xl        gcc -O3 -mavx2 -mfma -ffast-math -fopenmp-simd
 
@@ -13,9 +14,11 @@ Usage: python xeno-lang/bench/run_bench.py [--trials 15] [--no-native]
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import math
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -380,16 +383,25 @@ def main() -> int:
     common = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror"] + inc
     link = ["-Wl,--stack,16777216"]
 
-    print("[2/5] building verify ...")
-    run(common + ["-O2", "-DVERIFY", str(driver), str(xl_c),
-                  str(cref), "-o", str(BUILD / "verify.exe")] + link)
+    print("[2/5] building verify (XL at the timed flags, C reference at -O2) ...")
+    xl_flags = ["-O3", "-mavx2", "-mfma", "-ffast-math", "-fopenmp-simd"]
+    # one object per implementation: the XL code under test is the one that is
+    # timed, not an -O2 rebuild of it
+    run(common + ["-O2", "-DVERIFY", "-c", str(driver), "-o", str(BUILD / "driver.o")])
+    run(common + xl_flags + ["-c", str(xl_c), "-o", str(BUILD / "xl.o")])
+    run(common + ["-O2", "-c", str(cref), "-o", str(BUILD / "cref.o")])
+    run(["gcc", str(BUILD / "driver.o"), str(BUILD / "xl.o"), str(BUILD / "cref.o"),
+         "-o", str(BUILD / "verify.exe")] + link)
 
     print("[3/5] building benches ...")
-    xl_flags = ["-O3", "-mavx2", "-mfma", "-ffast-math", "-fopenmp-simd"]
     run(common + xl_flags + ["-DUSE_XL", str(driver), str(xl_c),
                              "-o", str(BUILD / "bench_xl.exe")] + link)
     run(common + ["-O2", "-DUSE_C", str(driver), str(cref),
                   "-o", str(BUILD / "bench_c_base.exe")] + link)
+    # equal-flags baseline: the same compiler flags as XL, so the comparison
+    # isolates the language/codegen rather than the optimization level
+    run(common + xl_flags + ["-DUSE_C", str(driver), str(cref),
+                             "-o", str(BUILD / "bench_c_eq.exe")] + link)
     native_ok = False
     if not args.no_native:
         native_ok = True
@@ -408,8 +420,9 @@ def main() -> int:
     else:
         print("      (skipped)")
 
-    def timed(exe: str) -> dict[str, float]:
-        best: dict[str, float] = {}
+    def timed(exe: str) -> dict[str, list[float]]:
+        # every round is kept, so the report can show the run-to-run spread
+        vals: dict[str, list[float]] = {}
         for _ in range(args.rounds):
             p = subprocess.run([str(BUILD / exe), str(args.trials)], cwd=str(BUILD),
                                capture_output=True, text=True)
@@ -418,13 +431,16 @@ def main() -> int:
                 print(p.stderr)
                 raise SystemExit(f"{exe} failed")
             for r in parse_json_lines(p.stdout):
-                n, v = r["name"], r["ns"]
-                if n not in best or v < best[n]:
-                    best[n] = v
-        return best
+                vals.setdefault(r["name"], []).append(r["ns"])
+        return vals
+
+    def best(vals: dict[str, list[float]], n: str) -> float | None:
+        xs = vals.get(n) or []
+        return min(xs) if xs else None
 
     xl = timed("bench_xl.exe")
     cb = timed("bench_c_base.exe")
+    ce = timed("bench_c_eq.exe")
     cn = timed("bench_c_native.exe") if native_ok else {}
 
     print("[5/5] report ...")
@@ -432,13 +448,18 @@ def main() -> int:
     for m in manifest:
         n = m["name"]
         par = parity.get(n, {})
+        x, c0, ceq, cnat = best(xl, n), best(cb, n), best(ce, n), best(cn, n)
+        xs = xl.get(n) or []
         rows.append({
             "name": n,
-            "xl_ns": xl.get(n),
-            "c_ns": cb.get(n),
-            "c_native_ns": cn.get(n),
-            "speedup_base": (cb[n] / xl[n]) if n in xl and n in cb and xl[n] else None,
-            "speedup_native": (cn[n] / xl[n]) if n in xl and n in cn and xl[n] else None,
+            "xl_ns": x,
+            "c_ns": c0,
+            "c_eq_ns": ceq,
+            "c_native_ns": cnat,
+            "speedup_base": (c0 / x) if x and c0 else None,
+            "speedup_eq": (ceq / x) if x and ceq else None,
+            "speedup_native": (cnat / x) if x and cnat else None,
+            "xl_spread": ((max(xs) - min(xs)) / min(xs)) if len(xs) > 1 and min(xs) else None,
             "max_rel": par.get("max_rel"),
             "max_abs": par.get("max_abs"),
             "mismatch": par.get("mismatch"),
@@ -449,31 +470,62 @@ def main() -> int:
     def fmt(x):
         return "-" if x is None else f"{x:.2f}"
 
+    def geo(xs):
+        return math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else 0
+
+    sp = [r["speedup_base"] for r in rows if r["speedup_base"]]
+    spe = [r["speedup_eq"] for r in rows if r["speedup_eq"]]
+    spn = [r["speedup_native"] for r in rows if r["speedup_native"]]
+    wins = sum(1 for x in sp if x > 1.0)
+    winse = sum(1 for x in spe if x > 1.0)
+    winsn = sum(1 for x in spn if x > 1.0)
+    fails = [r["name"] for r in rows if r["ok"] is False]
+    near = [r["name"] for r in rows if r["speedup_base"] is not None and r["speedup_base"] < 1.05]
+    approx = [r["name"] for r in rows if r["max_rel"] is not None and r["max_rel"] > 0]
+    spreads = sorted(r["xl_spread"] for r in rows if r["xl_spread"] is not None)
+    med_spread = spreads[len(spreads) // 2] if spreads else 0.0
+
+    def provenance() -> list[str]:
+        def out(cmd: list[str]) -> str:
+            return subprocess.run(cmd, cwd=str(REPO), capture_output=True,
+                                  text=True).stdout.strip()
+        commit = out(["git", "rev-parse", "--short", "HEAD"]) or "unknown"
+        dirty = " (dirty)" if out(["git", "status", "--porcelain"]) else ""
+        gcc = out(["gcc", "--version"]).splitlines()
+        return [
+            f"- Date: {datetime.datetime.now():%Y-%m-%d %H:%M}",
+            f"- Commit: `{commit}`{dirty}",
+            f"- Compiler: {gcc[0] if gcc else 'gcc'}",
+            f"- Machine: {platform.processor() or platform.machine()}, "
+            f"{platform.system()}, {os.cpu_count()} logical CPUs",
+        ]
+
     lines = ["# XL 50-kernel benchmark results", "",
              "Generated by `xeno-lang/bench/run_bench.py`. Raw data: `bench/build/results.json`.", "",
-             "| # | Kernel | XL ns | C -O2 ns | C native ns | x vs C -O2 | x vs native | max abs err | max rel err | parity |",
-             "|---|---|---:|---:|---:|---:|---:|---:|---:|---|"]
+             "## Provenance", "", *provenance(),
+             f"- XL flags: `{' '.join(xl_flags)}`",
+             "- C baselines: `-O2` (the language claim), the same flags as XL (equal-flags), "
+             "and `-O3 -march=native -ffast-math -fno-tree-vectorize -fno-tree-slp-vectorize` (native control)",
+             f"- Timings: median of {args.trials} batched runs after 5 warmups, min across "
+             f"{args.rounds} process rounds", "",
+             "| # | Kernel | XL ns | C -O2 ns | C eq ns | C native ns | x vs -O2 | x vs eq | x vs native | spread | max abs | max rel | parity |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for i, r in enumerate(rows, 1):
         max_rel = "-" if r["max_rel"] is None else f"{r['max_rel']:.2e}"
         max_abs = "-" if r["max_abs"] is None else f"{r['max_abs']:.2e}"
         parity = "PASS" if r["ok"] else ("FAIL" if r["ok"] is not None else "n/a")
+        spread = "-" if r["xl_spread"] is None else f"{r['xl_spread'] * 100:.0f}%"
         lines.append(f"| {i} | `{r['name']}` | {r['xl_ns'] or 0:.1f} | {r['c_ns'] or 0:.1f} | "
-                     f"{r['c_native_ns'] or 0:.1f} | {fmt(r['speedup_base'])} | {fmt(r['speedup_native'])} | "
+                     f"{r['c_eq_ns'] or 0:.1f} | {r['c_native_ns'] or 0:.1f} | {fmt(r['speedup_base'])} | "
+                     f"{fmt(r['speedup_eq'])} | {fmt(r['speedup_native'])} | {spread} | "
                      f"{max_abs} | {max_rel} | {parity} |")
-    sp = [r["speedup_base"] for r in rows if r["speedup_base"]]
-    spn = [r["speedup_native"] for r in rows if r["speedup_native"]]
-    wins = sum(1 for x in sp if x > 1.0)
-    winsn = sum(1 for x in spn if x > 1.0)
-    geo = math.exp(sum(math.log(x) for x in sp) / len(sp)) if sp else 0
-    geon = math.exp(sum(math.log(x) for x in spn) / len(spn)) if spn else 0
-    fails = [r["name"] for r in rows if r["ok"] is False]
-    near = [r["name"] for r in rows if r["speedup_base"] is not None and r["speedup_base"] < 1.05]
-    approx = [r["name"] for r in rows if r["max_rel"] is not None and r["max_rel"] > 0]
     lines += ["", "## Summary", "",
               f"- Kernels: **{len(rows)}**",
               f"- Parity failures: **{len(fails)}**" + (f" ({', '.join(fails)})" if fails else ""),
-              f"- Beats C `-O2`: **{wins}/{len(sp)}** (geomean **{geo:.2f}x**)",
-              f"- Beats C native: **{winsn}/{len(spn)}** (geomean **{geon:.2f}x**)",
+              f"- Beats C `-O2`: **{wins}/{len(sp)}** (geomean **{geo(sp):.2f}x**)",
+              f"- Beats C with the same flags as XL: **{winse}/{len(spe)}** (geomean **{geo(spe):.2f}x**)",
+              f"- Beats C native: **{winsn}/{len(spn)}** (geomean **{geo(spn):.2f}x**)",
+              f"- Run-to-run spread (min..max over {args.rounds} rounds): median **{med_spread * 100:.0f}%**",
               "",
               "## Caveats",
               "",
@@ -483,18 +535,15 @@ def main() -> int:
               "- Kernels with a non-zero max rel err use vectorizable fast-math primitives "
               "(`exp_fast`/`tanh_fast`/`gelu_fast`) instead of libm: "
               + (", ".join(approx) if approx else "none") + ".",
-              "- Parity accepts `max_rel <= tol` OR `max_abs <= 1e-5` (f32 ULP-level differences "
-              "where the reference value is near zero), and always requires integer outputs to match exactly.",
-              "",
-              "Hardware: Intel i7-7660U, 2C/4T, AVX2+FMA, Windows 11, gcc 15.2 (MinGW).",
-              "The XL build uses `-O3 -mavx2 -mfma -ffast-math`; the C baseline uses `-O2`.",
-              "The native control uses `-O3 -march=native -ffast-math -fno-tree-vectorize -fno-tree-slp-vectorize`.",
-              f"Timings: median of {args.trials} batched runs after 5 warmups, min across "
-              f"{args.rounds} process rounds (thermal-noise control).", ""]
+              "- Parity is per element (abs <= 1e-5 or rel <= tol), matching NaNs count as equal, "
+              "and it runs on the XL build that is timed (XL at the timed flags, C reference at -O2).",
+              ""]
     (report).write_text("\n".join(lines), encoding="utf-8")
-    print(f"      wins vs C -O2: {wins}/{len(sp)}  geomean {geo:.2f}x")
-    print(f"      wins vs native: {winsn}/{len(spn)}  geomean {geon:.2f}x")
+    print(f"      wins vs C -O2: {wins}/{len(sp)}  geomean {geo(sp):.2f}x")
+    print(f"      wins vs C equal flags: {winse}/{len(spe)}  geomean {geo(spe):.2f}x")
+    print(f"      wins vs native: {winsn}/{len(spn)}  geomean {geo(spn):.2f}x")
     print(f"      parity failures: {len(fails)}")
+    print(f"      median run-to-run spread: {med_spread * 100:.0f}%")
     print(f"      wrote {report}")
     return 0
 

@@ -33,7 +33,7 @@ KEYWORDS = {
 }
 
 # The only attributes the compiler understands; anything else is a typo.
-ATTRS = {"export"}
+ATTRS = {"export", "inline"}
 
 # Names XL would emit verbatim into C, so they cannot be identifiers.
 C_KEYWORDS = {
