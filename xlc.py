@@ -629,6 +629,7 @@ class Parser:
 MATH1 = {
     "sqrt", "rsqrt", "exp", "exp2", "log", "log2", "tanh", "erf", "sin", "cos",
     "tan", "atan", "floor", "ceil", "round", "fabs", "sigmoid",
+    "trunc", "sinh", "cosh", "asin", "acos", "expm1", "log1p", "erfc", "abs",
 }
 MATH2 = {"pow", "fmin", "fmax", "atan2", "copysign"}
 MATH3 = {"fma", "clamp"}
@@ -1380,6 +1381,13 @@ class Codegen:
                 return f"(1.0f/({('sqrtf' if suff else 'sqrt')}({args[0]})))"
             if n == "sigmoid":
                 return f"xl_sigmoid_f({args[0]})" if suff == "f" else f"xl_sigmoid_d({args[0]})"
+            if n == "abs":
+                if suff or f64:
+                    return f"fabs{suff}({args[0]})"
+                b = e.args[0].ty.base if e.args[0].ty else "i32"
+                if b in ("u64", "usize"):
+                    return f"({args[0]})"
+                return f"llabs((long long)({args[0]}))" if b == "i64" else f"abs({args[0]})"
             return f"{n}{suff}({args[0]})"
         if n in MATH2:
             if n in ("fmin", "fmax"):

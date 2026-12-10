@@ -250,6 +250,26 @@ fn f(x: f32) -> f32 { return sqrtf(x) }
         self.assertIn("return sqrtf(x);", code)
         self.assertNotIn("xl_sqrtf", code)
 
+    def test_math_builtins(self):
+        code, _ = compile_src("fn f(x: f32) -> f32 { return trunc(x) + abs(x) }")
+        self.assertIn("truncf(", code)
+        self.assertIn("fabsf(", code)
+        code, _ = compile_src("fn f(x: i32) -> i32 { return abs(x) }")
+        self.assertIn("abs(", code)
+
+    def test_runtime_header(self):
+        # tests/test_runtime.c was never built by anything; run it here
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "rt.exe" if os.name == "nt" else "rt")
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"),
+                 os.path.join(HERE, "test_runtime.c"), "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32

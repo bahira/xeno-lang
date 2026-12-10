@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
@@ -33,10 +34,32 @@ static inline float xl_from_bits_f32(uint32_t u) { float x; memcpy(&x, &u, 4); r
 static inline uint32_t xl_lcg_next(uint32_t s) { return s * 1664525u + 1013904223u; }
 
 /* ---- integer helpers ---- */
-static inline int xl_popcount(uint32_t x) { return __builtin_popcount(x); }
+static inline int xl_popcount(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    int c = 0;
+    while (x) { x &= x - 1; ++c; }
+    return c;
+#endif
+}
 
-/* ---- generic clamp (arguments are simple expressions in XL output) ---- */
-#define xl_clamp(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
+/* ---- clamp ----
+ * Typed inline functions behind a _Generic macro: each argument is evaluated
+ * exactly once (a plain macro would evaluate it up to three times). Integer
+ * arguments are promoted to int64_t, the widest type the macro can carry. */
+static inline float xl_clamp_f(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+static inline double xl_clamp_d(double x, double lo, double hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+static inline int64_t xl_clamp_i(int64_t x, int64_t lo, int64_t hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+#define xl_clamp(x, lo, hi) _Generic((x), \
+    float: xl_clamp_f, double: xl_clamp_d, \
+    default: xl_clamp_i)(x, lo, hi)
 
 /* ---- activations ---- */
 static inline float xl_sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }

@@ -2,6 +2,9 @@
 #include <assert.h>
 #include <stdio.h>
 
+static int probe_calls = 0;
+static int probe(void) { ++probe_calls; return 5; }
+
 int main(void) {
     /* bit reinterpretation round-trips */
     assert(xl_from_bits_f32(xl_bits_f32(1.5f)) == 1.5f);
@@ -15,6 +18,17 @@ int main(void) {
     assert(xl_clamp(5.0f, 0.0f, 1.0f) == 1.0f);
     assert(xl_clamp(-5, 0, 1) == 0);
     assert(xl_clamp(0.5f, 0.0f, 1.0f) == 0.5f);
+    assert(xl_clamp(2.5, 0.0, 1.0) == 1.0);
+
+    /* clamp evaluates each argument exactly once */
+    probe_calls = 0;
+    assert(xl_clamp(probe(), 0, 10) == 5);
+    assert(probe_calls == 1);
+
+    /* popcount counts all 64 bits, not just the low 32 */
+    assert(xl_popcount(0u) == 0);
+    assert(xl_popcount(0xffffffffull) == 32);
+    assert(xl_popcount((1ull << 40) | 3ull) == 3);
 
     /* activations are finite and match known values */
     assert(fabsf(xl_sigmoid_f(0.0f) - 0.5f) < 1e-6f);
