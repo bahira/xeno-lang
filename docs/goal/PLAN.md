@@ -28,4 +28,5 @@ session can honestly go.
 | M14 | done | c4cf78f (worktree): top-k branch-and-bound (parity bitwise vs cref, 84% pages pruned), Hamming sketch, M61 hash; parity test passes |
 | M15 | done | 84d3856 + reviewed; merged, tests/test_tensor.py OK (bit-exact vs naive C refs); #8 closed |
 | M16 | done | docs/RELEASE_v0.1.md + docs site page (3edfd46); the v1.0 git tag itself awaits approval |
-| M17 | running | autodiff (#9): subagent in the main tree (new lib/autodiff.xl only) |
+| M17 | done | 4f8369d + reviewed; reverse-mode AD over lib/tensor.xl, gradcheck worst 2.2e-5 < 1e-4; #9 closed |
+| M18 | running | the rest of #17: libxl versioned header + pad/concat/ND gather with numpy parity (subagent, main tree) |
