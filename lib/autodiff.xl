@@ -1,0 +1,260 @@
+// Reverse-mode automatic differentiation over the tensor stdlib (issue #9).
+//
+// The tape is a fixed-capacity record, exactly like Tensor: XL has no dynamic
+// array of records on the heap (alloc is a &u8 byte buffer and there is no
+// pointer cast), so the nodes live in a static array of ADCAP records.
+//
+// Each node records the op that produced it, its parent nodes and the value
+// its backward rule needs; the adjoint of the node is stored next to it. The
+// forward math is delegated to lib/tensor.xl (tensor_add, tensor_mul,
+// tensor_matmul, tensor_sum, tensor_relu, tensor_softmax), so this is reverse
+// mode *over the tensor stdlib*, and the tape only adds the recording and the
+// vector-Jacobian products.
+//
+// Invariant: a node's parents always have a smaller index (nodes are appended),
+// so the reverse sweep visits every node after its children and an adjoint
+// update never aliases the adjoint it reads.
+//
+// Ops: add, mul, matmul, sum, relu, softmax. Every op that cannot be recorded
+// (tape full, shape mismatch, bad index) returns ADNONE instead of silently
+// corrupting the tape.
+
+import tensor
+
+const ADCAP: usize = 64          // tape nodes (fixed capacity)
+const ADNONE: usize = 4294967295  // "no node": a failed push, never a valid index
+
+const OP_LEAF: u32 = 0
+const OP_ADD: u32 = 1
+const OP_MUL: u32 = 2
+const OP_MATMUL: u32 = 3
+const OP_SUM: u32 = 4
+const OP_RELU: u32 = 5
+const OP_SOFTMAX: u32 = 6
+
+struct ADNode {
+  op: u32
+  a: usize          // first parent
+  b: usize          // second parent (ADNONE for unary ops)
+  val: Tensor       // forward value
+  adj: Tensor       // accumulated adjoint
+  saved: Tensor     // op-specific saved value (softmax: its output)
+}
+
+struct Tape {
+  n: usize
+  nodes: ADNode[ADCAP]
+}
+
+// ---------------------------------------------------------------- the tape
+
+// Reset the tape. Nodes are initialized when they are pushed.
+@export
+fn tape_init(t: &Tape) -> void {
+  t.n = 0
+}
+
+// Append a node for `op` over parents a, b with an out shape of rows x cols.
+// Fails (ADNONE) when the tape is full or the shape does not fit a Tensor.
+fn tape_push(t: &Tape, op: u32, a: usize, b: usize, rows: usize, cols: usize) -> usize {
+  if t.n >= ADCAP { return ADNONE }
+  if rows * cols > TCAP { return ADNONE }
+  let i: usize = t.n
+  t.nodes[i].op = op
+  t.nodes[i].a = a
+  t.nodes[i].b = b
+  t.nodes[i].val.rows = rows
+  t.nodes[i].val.cols = cols
+  t.nodes[i].adj.rows = rows
+  t.nodes[i].adj.cols = cols
+  t.nodes[i].saved.rows = 0
+  t.nodes[i].saved.cols = 0
+  for j in 0..(rows * cols) {
+    t.nodes[i].val.data[j] = 0.0
+    t.nodes[i].adj.data[j] = 0.0
+  }
+  t.n += 1
+  return i
+}
+
+// ------------------------------------------------------- forward (recording)
+
+@export
+fn ad_leaf(t: &Tape, x: &Tensor) -> usize {
+  let i: usize = tape_push(t, OP_LEAF, ADNONE, ADNONE, x.rows, x.cols)
+  if i == ADNONE { return ADNONE }
+  for j in 0..(x.rows * x.cols) { t.nodes[i].val.data[j] = x.data[j] }
+  return i
+}
+
+@export
+fn ad_add(t: &Tape, a: usize, b: usize) -> usize {
+  if a >= t.n || b >= t.n { return ADNONE }
+  if !tensor_same(&t.nodes[a].val, &t.nodes[b].val) { return ADNONE }
+  let i: usize = tape_push(t, OP_ADD, a, b, t.nodes[a].val.rows, t.nodes[a].val.cols)
+  if i == ADNONE { return ADNONE }
+  tensor_add(&t.nodes[i].val, &t.nodes[a].val, &t.nodes[b].val)
+  return i
+}
+
+@export
+fn ad_mul(t: &Tape, a: usize, b: usize) -> usize {
+  if a >= t.n || b >= t.n { return ADNONE }
+  if !tensor_same(&t.nodes[a].val, &t.nodes[b].val) { return ADNONE }
+  let i: usize = tape_push(t, OP_MUL, a, b, t.nodes[a].val.rows, t.nodes[a].val.cols)
+  if i == ADNONE { return ADNONE }
+  tensor_mul(&t.nodes[i].val, &t.nodes[a].val, &t.nodes[b].val)
+  return i
+}
+
+// out[M][N] = a[M][K] * b[K][N]
+@export
+fn ad_matmul(t: &Tape, a: usize, b: usize) -> usize {
+  if a >= t.n || b >= t.n { return ADNONE }
+  if t.nodes[a].val.cols != t.nodes[b].val.rows { return ADNONE }
+  let i: usize = tape_push(t, OP_MATMUL, a, b, t.nodes[a].val.rows, t.nodes[b].val.cols)
+  if i == ADNONE { return ADNONE }
+  tensor_matmul(&t.nodes[i].val, &t.nodes[a].val, &t.nodes[b].val)
+  return i
+}
+
+// Sum a whole tensor to a 1 x 1 node.
+@export
+fn ad_sum(t: &Tape, a: usize) -> usize {
+  if a >= t.n { return ADNONE }
+  let i: usize = tape_push(t, OP_SUM, a, ADNONE, 1, 1)
+  if i == ADNONE { return ADNONE }
+  t.nodes[i].val.data[0] = tensor_sum(&t.nodes[a].val)
+  return i
+}
+
+@export
+fn ad_relu(t: &Tape, a: usize) -> usize {
+  if a >= t.n { return ADNONE }
+  let i: usize = tape_push(t, OP_RELU, a, ADNONE, t.nodes[a].val.rows, t.nodes[a].val.cols)
+  if i == ADNONE { return ADNONE }
+  tensor_relu(&t.nodes[i].val, &t.nodes[a].val)
+  return i
+}
+
+// Softmax per row. The output is saved: dS = S * (dY - sum(dY * S)).
+@export
+fn ad_softmax(t: &Tape, a: usize) -> usize {
+  if a >= t.n { return ADNONE }
+  let i: usize = tape_push(t, OP_SOFTMAX, a, ADNONE, t.nodes[a].val.rows, t.nodes[a].val.cols)
+  if i == ADNONE { return ADNONE }
+  tensor_softmax(&t.nodes[i].val, &t.nodes[a].val)
+  t.nodes[i].saved.rows = t.nodes[i].val.rows
+  t.nodes[i].saved.cols = t.nodes[i].val.cols
+  for j in 0..(t.nodes[i].val.rows * t.nodes[i].val.cols) {
+    t.nodes[i].saved.data[j] = t.nodes[i].val.data[j]
+  }
+  return i
+}
+
+// ------------------------------------------------------ backward (adjoints)
+
+fn ad_backward_node(t: &Tape, i: usize) -> void {
+  let op: u32 = t.nodes[i].op
+  if op == OP_LEAF { return }
+  let pa: usize = t.nodes[i].a
+  let pb: usize = t.nodes[i].b
+  let n: usize = t.nodes[i].adj.rows * t.nodes[i].adj.cols
+  if op == OP_ADD {
+    for j in 0..n {
+      t.nodes[pa].adj.data[j] += t.nodes[i].adj.data[j]
+      t.nodes[pb].adj.data[j] += t.nodes[i].adj.data[j]
+    }
+  } else if op == OP_MUL {
+    // d(a * b) = da * b + db * a; a and b may be the same node.
+    for j in 0..n {
+      t.nodes[pa].adj.data[j] += t.nodes[i].adj.data[j] * t.nodes[pb].val.data[j]
+      t.nodes[pb].adj.data[j] += t.nodes[i].adj.data[j] * t.nodes[pa].val.data[j]
+    }
+  } else if op == OP_MATMUL {
+    // C = A(MxK) B(KxN): dA = dC B^T, dB = A^T dC.
+    let M: usize = t.nodes[i].val.rows
+    let N: usize = t.nodes[i].val.cols
+    let K: usize = t.nodes[pa].val.cols
+    for m in 0..M {
+      for k in 0..K {
+        let acc: f64 = 0.0
+        for nn in 0..N {
+          acc += f64(t.nodes[i].adj.data[m * N + nn]) * f64(t.nodes[pb].val.data[k * N + nn])
+        }
+        t.nodes[pa].adj.data[m * K + k] += f32(acc)
+      }
+    }
+    for k in 0..K {
+      for nn in 0..N {
+        let acc: f64 = 0.0
+        for m in 0..M {
+          acc += f64(t.nodes[pa].val.data[m * K + k]) * f64(t.nodes[i].adj.data[m * N + nn])
+        }
+        t.nodes[pb].adj.data[k * N + nn] += f32(acc)
+      }
+    }
+  } else if op == OP_SUM {
+    for j in 0..(t.nodes[pa].adj.rows * t.nodes[pa].adj.cols) {
+      t.nodes[pa].adj.data[j] += t.nodes[i].adj.data[0]
+    }
+  } else if op == OP_RELU {
+    for j in 0..n {
+      if t.nodes[pa].val.data[j] > 0.0 {
+        t.nodes[pa].adj.data[j] += t.nodes[i].adj.data[j]
+      }
+    }
+  } else if op == OP_SOFTMAX {
+    for r in 0..t.nodes[i].val.rows {
+      let base: usize = r * t.nodes[i].val.cols
+      let dot: f64 = 0.0
+      for c in 0..t.nodes[i].val.cols {
+        dot += f64(t.nodes[i].adj.data[base + c]) * f64(t.nodes[i].saved.data[base + c])
+      }
+      for c in 0..t.nodes[i].val.cols {
+        t.nodes[pa].adj.data[base + c] += t.nodes[i].saved.data[base + c] *
+          (t.nodes[i].adj.data[base + c] - f32(dot))
+      }
+    }
+  }
+}
+
+// Seed the last node with d(loss)/d(loss) = 1 and sweep the tape backwards.
+// The last node must be the scalar loss. All adjoints are zeroed first, so the
+// call is repeatable on the same tape.
+@export
+fn ad_backward(t: &Tape) -> void {
+  if t.n == 0 { return }
+  for q in 0..t.n {
+    for j in 0..(t.nodes[q].adj.rows * t.nodes[q].adj.cols) {
+      t.nodes[q].adj.data[j] = 0.0
+    }
+  }
+  let last: usize = t.n - 1
+  t.nodes[last].adj.data[0] = 1.0
+  let i: usize = t.n
+  while i > 0 {
+    i -= 1
+    ad_backward_node(t, i)
+  }
+}
+
+// ------------------------------------------------------------------ queries
+
+@export
+fn ad_value(t: &Tape, i: usize, out: &Tensor) -> bool {
+  if i >= t.n { return false }
+  out.rows = t.nodes[i].val.rows
+  out.cols = t.nodes[i].val.cols
+  for j in 0..(out.rows * out.cols) { out.data[j] = t.nodes[i].val.data[j] }
+  return true
+}
+
+@export
+fn ad_grad(t: &Tape, i: usize, out: &Tensor) -> bool {
+  if i >= t.n { return false }
+  out.rows = t.nodes[i].adj.rows
+  out.cols = t.nodes[i].adj.cols
+  for j in 0..(out.rows * out.cols) { out.data[j] = t.nodes[i].adj.data[j] }
+  return true
+}
