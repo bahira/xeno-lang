@@ -15,5 +15,7 @@ jobs:
           python-version: "3.11"
       - name: Compiler and runtime tests
         run: python tests/test_xlc.py
+      - name: Codex claims
+        run: python bench/verify_codex.py
       - name: Bench smoke (builds every kernel, checks parity, short timing)
         run: python bench/run_bench.py --trials 3 --rounds 1 --no-native --report bench/build/ci_results.md
