@@ -194,6 +194,20 @@ fn h(x: f32[4], y: f32[4]) -> f32 { return g(x, y) }
         code, _ = compile_src("fn f(a: f32[4], i: i32) -> f32 { return a[i] }")
         self.assertIn("(size_t)(i)", code)
 
+    def test_promoted_math_suffix(self):
+        code, _ = compile_src("fn f(x: f32, y: f64) -> f64 { return pow(x, y) }")
+        self.assertIn("pow(", code)  # not powf: one argument is f64
+        code, _ = compile_src("fn f(x: f32) -> f32 { return sqrt(x) }")
+        self.assertIn("sqrtf(", code)
+
+    def test_f64_rejected_by_fast_primitive(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("fn f(x: f64) -> f64 { return exp_fast(x) }")
+
+    def test_export_uses_xl_export(self):
+        code, _ = compile_src("@export fn f(x: f32) -> f32 { return x }")
+        self.assertIn("XL_EXPORT float xl_f(float x)", code)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32

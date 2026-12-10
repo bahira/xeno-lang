@@ -944,6 +944,12 @@ class Checker:
                 at = self.infer(a, env)
                 if at.is_array:
                     raise XLError(f"{e.name}: array argument")
+            if e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1:
+                for a in e.args:
+                    if a.ty and a.ty.base == "f64":
+                        raise XLError(
+                            f"{e.name}: f64 is not supported by this f32-only "
+                            "primitive, cast the argument to f32")
             if e.name in SPEAR2:
                 want = 2
             elif e.name in SPEAR1 or e.name in FAST1:
@@ -1067,7 +1073,7 @@ class Codegen:
             if isinstance(d, Fn):
                 params, ret = self.ck.fns[d.name]
                 sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
-                quals = "" if "export" in d.attrs else "static inline "
+                quals = "XL_EXPORT " if "export" in d.attrs else "static inline "
                 out.append(f"{quals}{self.ctype(ret)} xl_{d.name}({sig});")
         out.append("")
         for d in self.prog.decls:
@@ -1081,7 +1087,7 @@ class Codegen:
         self.ind = 0
         params, ret = self.ck.fns[fn.name]
         sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
-        quals = "" if "export" in fn.attrs else "static inline "
+        quals = "XL_EXPORT " if "export" in fn.attrs else "static inline "
         self.emit(f"{quals}{self.ctype(ret)} xl_{fn.name}({sig}) {{")
         self.ind += 1
         env = {n: t for n, t in params}
@@ -1261,22 +1267,23 @@ class Codegen:
         args = [self.expr(a) for a in e.args]
         if n in self.ck.fns:
             return f"xl_{n}({', '.join(args)})"
+        # the C suffix follows the promoted argument type, not args[0]
+        f64 = any(a.ty and a.ty.base == "f64" for a in e.args)
+        f32 = any(a.ty and a.ty.base == "f32" for a in e.args)
+        suff = "" if f64 else ("f" if f32 else "")
         if n in MATH1:
-            suff = "f" if e.args[0].ty and e.args[0].ty.base == "f32" else ""
             if n == "rsqrt":
                 return f"(1.0f/({('sqrtf' if suff else 'sqrt')}({args[0]})))"
             if n == "sigmoid":
                 return f"xl_sigmoid_f({args[0]})" if suff == "f" else f"xl_sigmoid_d({args[0]})"
             return f"{n}{suff}({args[0]})"
         if n in MATH2:
-            suff = "f" if (e.args[0].ty and e.args[0].ty.base == "f32") else ""
             if n in ("fmin", "fmax"):
                 return f"{n}{suff}({args[0]}, {args[1]})"
             return f"{n}{suff}({', '.join(args)})"
         if n in MATH3:
             if n == "clamp":
                 return f"xl_clamp({args[0]}, {args[1]}, {args[2]})"
-            suff = "f" if (e.args[0].ty and e.args[0].ty.base == "f32") else ""
             return f"fma{suff}({', '.join(args)})"
         if n in SPEAR1 or n in SPEAR2:
             return f"xl_{n}({', '.join(args)})"
