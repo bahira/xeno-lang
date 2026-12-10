@@ -148,4 +148,138 @@ static inline float xl_gelu_fast(float x) {
     return 0.5f * x * (1.0f + xl_tanh_fast(u));
 }
 
+/* ---- compensated summation ----
+ * A plain float reduction loses every term smaller than the running sum's ulp
+ * once the sum has grown large. Neumaier keeps a correction term and also
+ * handles a term larger than the sum (plain Kahan drops that correction).
+ *
+ * The XL default build is -ffast-math, which may reassociate the textbook
+ * correction expression (s - t) + y to 0 (it assumes t == s + y), so there are
+ * two tiers:
+ *   - xl_rt_neumaier_sum_* / xl_rt_kahan_sum_*: IEEE-exact when the translation
+ *     unit is compiled without -ffast-math. Under -ffast-math the compiler may
+ *     drop the correction.
+ *   - xl_rt_acc_*_f32: fast-math safe. The running sum is a double (a float sum
+ *     of f32 inputs is exact in double, so the result is the correctly rounded
+ *     f32 sum) and every intermediate is volatile, which fast-math cannot
+ *     reassociate. Use this one in the default build.
+ */
+typedef struct { float sum; float comp; } xl_rt_fsum_f32;
+typedef struct { double sum; double comp; } xl_rt_fsum_f64;
+
+static inline void xl_rt_fsum_add_f32(xl_rt_fsum_f32 *acc, float y) {
+    float s = acc->sum;
+    volatile float t = s + y;
+    if (fabsf(s) >= fabsf(y)) acc->comp += (s - t) + y;
+    else acc->comp += (y - t) + s;
+    acc->sum = t;
+}
+static inline float xl_rt_fsum_value_f32(const xl_rt_fsum_f32 *acc) {
+    return acc->sum + acc->comp;
+}
+static inline void xl_rt_fsum_add_f64(xl_rt_fsum_f64 *acc, double y) {
+    double s = acc->sum;
+    volatile double t = s + y;
+    if (fabs(s) >= fabs(y)) acc->comp += (s - t) + y;
+    else acc->comp += (y - t) + s;
+    acc->sum = t;
+}
+static inline double xl_rt_fsum_value_f64(const xl_rt_fsum_f64 *acc) {
+    return acc->sum + acc->comp;
+}
+
+static inline float xl_rt_neumaier_sum_f32(float *x, size_t n) {
+    xl_rt_fsum_f32 acc = {0.0f, 0.0f};
+    for (size_t i = 0; i < n; ++i) xl_rt_fsum_add_f32(&acc, x[i]);
+    return xl_rt_fsum_value_f32(&acc);
+}
+static inline double xl_rt_neumaier_sum_f64(double *x, size_t n) {
+    xl_rt_fsum_f64 acc = {0.0, 0.0};
+    for (size_t i = 0; i < n; ++i) xl_rt_fsum_add_f64(&acc, x[i]);
+    return xl_rt_fsum_value_f64(&acc);
+}
+
+/* classic Kahan: the same shape without the magnitude branch. It is kept
+ * because it is the textbook form, but prefer the Neumaier one. */
+static inline float xl_rt_kahan_sum_f32(float *x, size_t n) {
+    float s = 0.0f, c = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        volatile float y = x[i] - c;
+        volatile float t = s + y;
+        c = (t - s) - y;
+        s = t;
+    }
+    return s;
+}
+static inline double xl_rt_kahan_sum_f64(double *x, size_t n) {
+    double s = 0.0, c = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        volatile double y = x[i] - c;
+        volatile double t = s + y;
+        c = (t - s) - y;
+        s = t;
+    }
+    return s;
+}
+
+/* fast-math safe f32 accumulation: a double running sum (exact for f32
+ * inputs) with volatile stores. The result is the correctly rounded f32 sum,
+ * also under -ffast-math. */
+typedef struct { double sum; } xl_rt_acc_f32;
+static inline void xl_rt_acc_add_f32(xl_rt_acc_f32 *acc, float y) {
+    volatile double t = acc->sum + (double)y;
+    acc->sum = t;
+}
+static inline float xl_rt_acc_value_f32(const xl_rt_acc_f32 *acc) {
+    return (float)acc->sum;
+}
+static inline float xl_rt_acc_sum_f32(float *x, size_t n) {
+    xl_rt_acc_f32 acc = {0.0};
+    for (size_t i = 0; i < n; ++i) xl_rt_acc_add_f32(&acc, x[i]);
+    return xl_rt_acc_value_f32(&acc);
+}
+
+/* ---- tensor data movement (flat row-major f32) ----
+ * No bounds checks by contract: XL arrays are statically shaped, the caller
+ * owns the extents. n == 0 is a no-op in every op. Strides are in elements.
+ * Pointer parameters are not const: XL has no const in its type system, and
+ * an `extern fn` declaration of a const parameter would be a conflicting type.
+ */
+static inline void xl_rt_fill_f32(float *dst, size_t n, float v) {
+    for (size_t i = 0; i < n; ++i) dst[i] = v;
+}
+static inline void xl_rt_copy_f32(float *dst, float *src, size_t n) {
+    memcpy(dst, src, n * sizeof *dst);  /* non-overlapping, see xl_rt_move_f32 */
+}
+static inline void xl_rt_move_f32(float *dst, float *src, size_t n) {
+    memmove(dst, src, n * sizeof *dst);
+}
+/* dst is cols x rows, src is rows x cols */
+static inline void xl_rt_transpose_f32(float *dst, float *src, size_t rows, size_t cols) {
+    for (size_t r = 0; r < rows; ++r)
+        for (size_t c = 0; c < cols; ++c)
+            dst[c * rows + r] = src[r * cols + c];
+}
+static inline void xl_rt_gather_f32(float *dst, float *src, size_t *idx, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = src[idx[i]];
+}
+/* duplicate indices: the last write wins */
+static inline void xl_rt_scatter_f32(float *dst, size_t *idx, float *src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[idx[i]] = src[i];
+}
+/* dst[i * dst_stride] = src[i * src_stride] - the copy half of a view */
+static inline void xl_rt_strided_copy_f32(float *dst, float *src, size_t n,
+                                          size_t dst_stride, size_t src_stride) {
+    for (size_t i = 0; i < n; ++i) dst[i * dst_stride] = src[i * src_stride];
+}
+/* the read half of a view: strided dot product, accumulated in double (fast-
+ * math safe, see xl_rt_acc_f32) */
+static inline float xl_rt_strided_dot_f32(float *a, float *b, size_t n,
+                                          size_t a_stride, size_t b_stride) {
+    xl_rt_acc_f32 acc = {0.0};
+    for (size_t i = 0; i < n; ++i)
+        xl_rt_acc_add_f32(&acc, a[i * a_stride] * b[i * b_stride]);
+    return xl_rt_acc_value_f32(&acc);
+}
+
 #endif /* XL_RUNTIME_H */

@@ -271,6 +271,73 @@ fn f(x: f32) -> f32 { return sqrtf(x) }
             run = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_runtime_fast_math(self):
+        # the same C test under the default XL build flags (-ffast-math): the
+        # strict-only assertions are compiled out, the fast-math-safe ones run
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "rtf.exe" if os.name == "nt" else "rtf")
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O3", "-mavx2", "-mfma", "-ffast-math",
+                 "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"),
+                 os.path.join(HERE, "test_runtime.c"), "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_tensor_ops_from_xl(self):
+        # the runtime tensor ops called from XL through extern declarations
+        src = """
+extern fn xl_rt_transpose_f32(dst: f32[6], src: f32[6], rows: usize, cols: usize)
+extern fn xl_rt_strided_copy_f32(dst: f32[6], src: f32[6], n: usize, ds: usize, ss: usize)
+extern fn xl_rt_gather_f32(dst: f32[6], src: f32[6], idx: usize[6], n: usize)
+extern fn xl_rt_acc_sum_f32(x: f32[6], n: usize) -> f32
+
+const N: usize = 6
+const R: usize = 2
+const C: usize = 3
+
+@export
+fn run(a: f32[N], out: f32[N]) -> f32 {
+  let t: f32[N]
+  xl_rt_transpose_f32(t, a, R, C)
+  let idx: usize[N] = [0, 2, 4, 1, 3, 5]
+  xl_rt_gather_f32(out, t, idx, N)
+  let s: f32[N]
+  xl_rt_strided_copy_f32(s, out, 3, 1, 2)
+  return xl_rt_acc_sum_f32(s, 3)
+}
+"""
+        driver = """
+#include <stdio.h>
+float xl_run(float *a, float *out);
+int main(void) {
+    float a[6] = {1, 2, 3, 4, 5, 6}, out[6];
+    float r = xl_run(a, out);
+    /* transpose 2x3 -> {1,4,2,5,3,6}, gather -> {1,2,3,4,5,6},
+       strided copy (stride 2) -> {1,3,5}, sum -> 9 */
+    printf("%f %f %f %f %f %f -> %f\\n", out[0], out[1], out[2], out[3], out[4], out[5], r);
+    return (r == 9.0f && out[1] == 2.0f && out[4] == 5.0f) ? 0 : 1;
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            c = os.path.join(d, "t.c")
+            drv = os.path.join(d, "main.c")
+            exe = os.path.join(d, "t.exe" if os.name == "nt" else "t")
+            code, _ = compile_src(src)
+            with open(c, "w") as f:
+                f.write(code)
+            with open(drv, "w") as f:
+                f.write(driver)
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"), c, drv, "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_error_spans(self):
         # golden output: line:col, the source line and a caret
         src = "fn f() -> i32\n{\n  return nope\n}\n"
