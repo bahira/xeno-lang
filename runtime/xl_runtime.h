@@ -61,6 +61,44 @@ static inline int64_t xl_clamp_i(int64_t x, int64_t lo, int64_t hi) {
     float: xl_clamp_f, double: xl_clamp_d, \
     default: xl_clamp_i)(x, lo, hi)
 
+/* ---- heap strings ----
+ * A str is an immutable byte slice: a pointer and a length, passed by value.
+ * Literals point at static storage; concat returns an owned heap buffer that
+ * must be released with xl_str_free. There is no GC and no reference count.
+ */
+typedef struct xl_str {
+    const uint8_t *data;
+    size_t len;
+    bool owned;
+} xl_str;
+
+static inline xl_str xl_str_lit(const uint8_t *data, size_t len) {
+    xl_str s = {data, len, false};
+    return s;
+}
+static inline size_t xl_str_len(xl_str s) { return s.len; }
+static inline int xl_str_cmp(xl_str a, xl_str b) {
+    size_t n = a.len < b.len ? a.len : b.len;
+    int c = n ? memcmp(a.data, b.data, n) : 0;
+    if (c) return c;
+    return (a.len > b.len) - (a.len < b.len);
+}
+static inline bool xl_str_eq(xl_str a, xl_str b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);
+}
+static inline xl_str xl_str_concat(xl_str a, xl_str b) {
+    uint8_t *buf = (uint8_t *)malloc(a.len + b.len + 1);
+    if (!buf) { xl_str e = {NULL, 0, false}; return e; }
+    if (a.len) memcpy(buf, a.data, a.len);
+    if (b.len) memcpy(buf + a.len, b.data, b.len);
+    buf[a.len + b.len] = 0;
+    xl_str s = {buf, a.len + b.len, true};
+    return s;
+}
+static inline void xl_str_free(xl_str s) {
+    if (s.owned) free((void *)s.data);
+}
+
 /* ---- activations ---- */
 static inline float xl_sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 static inline double xl_sigmoid_d(double x) { return 1.0 / (1.0 + exp(-x)); }

@@ -1,8 +1,9 @@
 # XL v0.1 - Xeno-AI Language reference
 
 XL is a statically shaped, fast-math array language that compiles to C99.
-Everything is a scalar, a flat row-major array, or a fixed-size record. There
-is no heap, no string, no closure, no exception.
+Everything is a scalar, a flat row-major array, a fixed-size record, or an
+immutable byte string. There is a small manual heap (`alloc`/`free`), but no
+garbage collector, closure or exception.
 
 ## 1. Source shape
 
@@ -30,7 +31,8 @@ fn helper(a: f32[N], b: f32[N]) -> f32 { ... }   // internal, static inline
 
 ## 2. Types
 
-Scalars: `f32 f64 i8 i16 i32 i64 u8 u16 u32 u64 usize bool void`.
+Scalars: `f32 f64 i8 i16 i32 i64 u8 u16 u32 u64 usize bool void`, plus the
+byte-string type `str` (see "Heap and strings").
 
 Arrays: `base[d0][d1]...` where every dimension is a compile-time constant
 expression over `const` declarations. Arrays are row-major and flat in C.
@@ -105,6 +107,48 @@ Struct checking rules:
 - A record argument matches a record parameter exactly (same name, no pointer
   mismatch); an array of records matches an array parameter of the same shape.
 
+### Heap and strings
+
+```xl
+fn fill(n: usize) -> u8 {
+  let buf: &u8 = alloc(n)
+  for i in 0..n { buf[i] = u8(i) }
+  let last: u8 = buf[n - 1]
+  free(buf)
+  return last
+}
+
+fn greet(name: str) -> str {
+  let s: str = str_concat("hello, ", name)
+  return s
+}
+```
+
+- `alloc(n)` allocates `n` bytes with `malloc` and returns `&u8` (NULL when
+  out of memory). `p[i]` on a heap pointer reads or writes byte `i`; there is
+  no bounds check, exactly like C.
+- `free(p)` releases a heap pointer. It is a no-op on NULL.
+- XL has no GC, no lifetimes and no borrow checker. Ownership is manual:
+  whoever calls `alloc` must call `free` exactly once on every path.
+- The checker rejects the obvious misuse: `free` of a value that is not a heap
+  pointer (a scalar, a `str`, a `&T` with `T` other than `u8`), double free, and
+  any use of a variable after `free(p)` in the same block until it is assigned
+  again. It does not track aliases: `let q: &u8 = p free(p) q[0]` is not caught
+  and is undefined behaviour.
+- A heap pointer is not an array: it has no shape, cannot be passed where an
+  array is expected, and pointer casts do not exist. To hold typed elements,
+  use a fixed-size array local; `alloc` is a byte buffer.
+- `str` is an immutable byte slice (pointer + length + an owned flag), passed
+  by value. `"text"` is a literal backed by static storage; `\n \t \r \0 \\ \"`
+  escapes are supported.
+- `str_concat(a, b)` allocates a new str; `str_free(s)` releases it (a no-op for
+  literals). Strings are compared with `==`/`!=` (byte equality),
+  `str_eq(a, b)`, `str_cmp(a, b)` (memcmp order: negative, zero, positive) and
+  measured with `str_len(s)`. Ordering operators (`<`, `>`, ...) do not apply
+  to str.
+- Ownership of str is manual too: the result of `str_concat` must reach
+  `str_free` or it leaks. A str is not indexable and cannot be cast.
+
 ## 3. Statements
 
 `let`, assignment (`= += -= *= /= %= &= |= ^= <<= >>=`), `for i in a..b`,
@@ -147,6 +191,13 @@ variable is read-only.
 | `popcount(u)` | 1 | population count, 64-bit |
 | `softplus mish normcdf huber smoothstep smootherstep lorentz` | 1 | SuperSpear-derived f32 primitives |
 | `swiglu(g, u)` | 2 | `u * silu(g)` |
+| `alloc(n)` | 1 | `malloc(n)` bytes, returns `&u8` (NULL on failure) |
+| `free(p)` | 1 | `free`; checker rejects non-heap pointers and use-after-free |
+| `str_len(s)` | 1 | byte length |
+| `str_eq(a, b)` | 2 | byte equality (`==`/`!=` on str emit this) |
+| `str_cmp(a, b)` | 2 | memcmp order |
+| `str_concat(a, b)` | 2 | new heap str (owned: must be `str_free`d) |
+| `str_free(s)` | 1 | release an owned str; a no-op on literals |
 
 `exp`, `log`, `pow`, ... are the libm functions: results match the C reference
 exactly for the same expression order. The XL benchmark build uses

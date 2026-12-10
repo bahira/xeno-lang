@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """xlc - the XL (Xeno-AI Language) compiler.
 
-XL v0.1: statically shaped tensors, C-like syntax, no heap/structs/strings.
+XL v0.1: statically shaped tensors and records, C-like syntax, with a small
+manual heap (`alloc`/`free`) and immutable `str` values.
 Compiles a .xl module to C99 + emits a JSON manifest of @export functions.
 
 Usage:
@@ -24,7 +25,7 @@ PUNCT = [
     "..", "->", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=",
     "<<=", ">>=", "&=", "|=", "^=", "<<", ">>",
     "(", ")", "{", "}", "[", "]", ",", ":", ";", "+", "-", "*", "/", "%",
-    "=", "<", ">", "!", "?", "@", ".", "&", "|", "^", "~",
+    "=", "<", ">", "!", "?", "@", ".", "&", "|", "^", "~", '"',
 ]
 
 KEYWORDS = {
@@ -46,20 +47,20 @@ C_KEYWORDS = {
 
 BASE_TYPES = {
     "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
-    "usize", "bool", "void",
+    "usize", "bool", "void", "str",
 }
 
 CTYPE = {
     "f32": "float", "f64": "double",
     "i8": "int8_t", "i16": "int16_t", "i32": "int32_t", "i64": "int64_t",
     "u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
-    "usize": "size_t", "bool": "bool", "void": "void",
+    "usize": "size_t", "bool": "bool", "void": "void", "str": "xl_str",
 }
 
 
 @dataclass
 class Tok:
-    kind: str          # id | num | punct | eof
+    kind: str          # id | num | str | punct | eof
     val: str
     line: int
     col: int
@@ -100,6 +101,18 @@ def lex(src: str) -> list[Tok]:
             if nl >= 0:
                 line_start = nl + 1
             i = j + 2
+            continue
+        if c == '"':
+            # a string literal: escapes are kept raw and decoded by the parser
+            j = i + 1
+            while j < n and src[j] != '"':
+                if src[j] == "\n":
+                    raise XLError("unterminated string literal", line, col)
+                j += 2 if src[j] == "\\" else 1
+            if j >= n:
+                raise XLError("unterminated string literal", line, col)
+            toks.append(Tok("str", src[i + 1:j], line, col))
+            i = j + 1
             continue
         if c.isalpha() or c == "_":
             j = i + 1
@@ -189,6 +202,11 @@ class Num(Node):
 @dataclass
 class BoolLit(Node):
     value: bool
+
+
+@dataclass
+class StrLit(Node):
+    value: str  # the decoded bytes, without quotes
 
 
 @dataclass
@@ -668,6 +686,9 @@ class Parser:
         if tok.kind == "num":
             self.i += 1
             return Num(tok.val)
+        if tok.kind == "str":
+            self.i += 1
+            return StrLit(unescape(tok.val, tok.line, tok.col))
         if tok.kind == "id":
             if tok.val in ("true", "false"):
                 self.i += 1
@@ -711,10 +732,21 @@ MATH3 = {"fma", "clamp"}
 SPEAR1 = {"softplus", "mish", "normcdf", "huber", "smoothstep", "smootherstep", "lorentz"}
 SPEAR2 = {"swiglu"}
 FAST1 = {"exp_fast", "tanh_fast", "silu_fast", "gelu_fast", "sigmoid_fast"}
+STR_FNS = {"str_len", "str_eq", "str_cmp", "str_concat", "str_free"}
+HEAP_FNS = {"alloc", "free"}
 # Names a user function cannot take: they would collide with runtime symbols.
-RESERVED_FNS = MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | {
+RESERVED_FNS = MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | STR_FNS | HEAP_FNS | {
     "min", "max", "select", "bits_f32", "from_bits_f32", "lcg_next", "popcount",
 }
+
+
+def is_str(t: Type) -> bool:
+    return not t.ptr and not t.dims and t.base == "str"
+
+
+def is_heap_ptr(t: Type) -> bool:
+    """The type `alloc` returns: a pointer to elements, not to an array."""
+    return t.ptr and t.base == "u8" and not t.dims
 
 
 def is_float(t: Type) -> bool:
@@ -737,6 +769,39 @@ def num_is_float(raw: str) -> bool:
     if r.startswith(("0x", "0b", "0o")):
         return False
     return "." in r or "e" in r
+
+
+ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"'}
+
+
+def unescape(raw: str, line: int, col: int) -> str:
+    out, i = [], 0
+    while i < len(raw):
+        c = raw[i]
+        if c == "\\":
+            if i + 1 >= len(raw) or raw[i + 1] not in ESCAPES:
+                raise XLError(f"unknown escape \\{raw[i + 1:i + 2]}", line, col)
+            out.append(ESCAPES[raw[i + 1]])
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def c_string(s: str) -> str:
+    """Emit a byte string as a C literal, escaping what C would reinterpret."""
+    out = ['"']
+    for b in s.encode("utf-8"):
+        c = chr(b)
+        if c in ('"', "\\"):
+            out.append("\\" + c)
+        elif 32 <= b < 127:
+            out.append(c)
+        else:
+            out.append(f"\\{b:03o}")
+    out.append('"')
+    return "".join(out)
 
 
 def cval(v: Any) -> str:
@@ -778,6 +843,7 @@ class Checker:
         self.current_ret = Type("void")
         self.loop_depth = 0
         self.loop_vars: list[str] = []
+        self.dead: list[set[str]] = []
         self.cur_decl: Any = None
 
     def const_value(self, name: str, stack: tuple[str, ...] = ()) -> Any:
@@ -947,8 +1013,14 @@ class Checker:
         return False
 
     def check_block(self, b: Block, env: dict[str, Type]) -> None:
-        for s in b.stmts:
-            self.check_stmt(s, env)
+        # `free(x)` makes x dead for the rest of this block: a cheap,
+        # flow-sensitive use-after-free check (no lifetimes, no branches)
+        self.dead.append(set())
+        try:
+            for s in b.stmts:
+                self.check_stmt(s, env)
+        finally:
+            self.dead.pop()
 
     def check_stmt(self, s: Node, env: dict[str, Type]) -> None:
         try:
@@ -962,6 +1034,10 @@ class Checker:
         if isinstance(s, Let):
             if s.name in env:
                 raise XLError(f"let {s.name}: already declared in this scope")
+            # a fresh binding makes the name live again in this block (a let
+            # shadows, so an outer freed variable stays dead)
+            if self.dead:
+                self.dead[-1].discard(s.name)
             self.check_var_name(s.name)
             if s.type_ref is not None:
                 t = self.resolve(s.type_ref)
@@ -1012,8 +1088,16 @@ class Checker:
                     raise XLError(f"cannot assign to {s.target.name!r}")
             elif not isinstance(s.target, (Index, Field)):
                 raise XLError("assignment target is not an lvalue")
-            tt = self.infer(s.target, env)
-            et = self.infer(s.expr, env)
+            if isinstance(s.target, Ident) and s.op == "=":
+                # `p = ...` writes p: the right side is checked while p is
+                # dead, then the assignment makes it live again
+                et = self.infer(s.expr, env)
+                if self.dead:
+                    self.dead[-1].discard(s.target.name)
+                tt = self.infer(s.target, env)
+            else:
+                tt = self.infer(s.target, env)
+                et = self.infer(s.expr, env)
             if tt.is_array:
                 raise XLError("cannot assign to a whole array")
             if s.op != "=" and not (is_num(tt) and is_num(et)):
@@ -1037,7 +1121,7 @@ class Checker:
             return
         if isinstance(s, While):
             c = self.infer(s.cond, env)
-            if c.is_array:
+            if c.is_array or is_str(c):
                 raise XLError("while condition must be a scalar")
             self.loop_depth += 1
             self.check_block(s.body, dict(env))
@@ -1045,7 +1129,7 @@ class Checker:
             return
         if isinstance(s, If):
             c = self.infer(s.cond, env)
-            if c.is_array:
+            if c.is_array or is_str(c):
                 raise XLError("if condition must be a scalar")
             self.check_block(s.then, dict(env))
             if s.otherwise is not None:
@@ -1088,9 +1172,13 @@ class Checker:
     def _infer(self, e: Node, env: dict[str, Type]) -> Type:
         if isinstance(e, Num):
             t = Type("f32") if num_is_float(e.raw) else Type("i32")
+        elif isinstance(e, StrLit):
+            t = Type("str")
         elif isinstance(e, BoolLit):
             t = Type("bool")
         elif isinstance(e, Ident):
+            if any(e.name in d for d in self.dead):
+                raise XLError(f"use of freed variable {e.name!r}")
             if e.name in env:
                 t = env[e.name]
             elif e.name in self.consts:
@@ -1104,9 +1192,11 @@ class Checker:
                 raise XLError("cast to array type")
             if t.ptr or t.base in self.structs or src.ptr or src.base in self.structs or src.is_array:
                 raise XLError(f"cannot cast {src} to {t}")
+            if is_str(t) or is_str(src):
+                raise XLError(f"cannot cast {src} to {t}")
         elif isinstance(e, Un):
             a = self.infer(e.expr, env)
-            if a.is_array or (a.base in self.structs and not a.ptr) or (a.ptr and e.op != "!"):
+            if a.is_array or (a.base in self.structs and not a.ptr) or (a.ptr and e.op != "!") or is_str(a):
                 raise XLError(f"operator {e.op!r} cannot apply to {a}")
             t = Type("bool") if e.op == "!" else a
         elif isinstance(e, Bin):
@@ -1116,13 +1206,16 @@ class Checker:
                 raise XLError("arrays cannot be used directly in arithmetic; index them")
             op = e.op
             if op in ("&&", "||"):
-                if (a.base in self.structs and not a.ptr) or (b.base in self.structs and not b.ptr):
+                if (a.base in self.structs and not a.ptr) or (b.base in self.structs and not b.ptr) or is_str(a) or is_str(b):
                     raise XLError(f"'{op}' needs scalar operands, got {a} and {b}")
                 t = Type("bool")
             elif op in ("==", "!="):
                 if (a.base in self.structs and not a.ptr) or (b.base in self.structs and not b.ptr):
                     raise XLError(f"cannot compare {a} with {b}: records have no equality")
-                if (a.base != b.base or a.ptr != b.ptr) and not (is_num(a) and is_num(b)):
+                if is_str(a) or is_str(b):
+                    if not (is_str(a) and is_str(b)):
+                        raise XLError(f"cannot compare {a} with {b}")
+                elif (a.base != b.base or a.ptr != b.ptr) and not (is_num(a) and is_num(b)):
                     raise XLError(f"cannot compare {a} with {b}")
                 t = Type("bool")
             elif op in ("<", "<=", ">", ">="):
@@ -1150,6 +1243,8 @@ class Checker:
                 raise XLError("ternary on arrays is not supported")
             if (a.base in self.structs and not a.ptr) or (b.base in self.structs and not b.ptr):
                 raise XLError("ternary on structs is not supported")
+            if is_str(a) or is_str(b):
+                raise XLError("ternary on str is not supported")
             t = Type("f64") if "f64" in (a.base, b.base) else a
         elif isinstance(e, Call):
             t = self.infer_call(e, env)
@@ -1161,6 +1256,8 @@ class Checker:
                 raise XLError("pointer to a pointer is not supported")
             if not isinstance(e.expr, (Ident, Index, Field)):
                 raise XLError("address-of needs an lvalue")
+            if is_str(a):
+                raise XLError("cannot take the address of a str")
             t = Type(a.base, a.dims, True)
         elif isinstance(e, Field):
             bt = self.infer(e.base, env)
@@ -1174,6 +1271,18 @@ class Checker:
             t = fields[e.name]
         elif isinstance(e, Index):
             bt = self.infer(e.base, env)
+            if is_str(bt):
+                raise XLError("a str is not indexable")
+            if bt.ptr and not bt.dims:
+                # a heap pointer is a single-element array: p[i] is *(p + i)
+                if len(e.indices) != 1:
+                    raise XLError(f"too many indices for {bt}")
+                it = self.infer(e.indices[0], env)
+                if it.is_array or not is_int(it):
+                    raise XLError("index must be an integer")
+                t = Type(bt.base)
+                e.ty = t
+                return t
             if not bt.is_array:
                 raise XLError("indexing a non-array")
             if len(e.indices) > len(bt.dims):
@@ -1223,7 +1332,7 @@ class Checker:
         if e.name in MATH1 or e.name in MATH2 or e.name in MATH3 or e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1:
             for a in e.args:
                 at = self.infer(a, env)
-                if at.is_array or at.ptr or at.base in self.structs:
+                if at.is_array or at.ptr or at.base in self.structs or is_str(at):
                     raise XLError(f"{e.name}: expected a numeric scalar, got {at}")
             if e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1:
                 for a in e.args:
@@ -1280,11 +1389,44 @@ class Checker:
                 raise XLError("popcount: expected 1 arg")
             self.scalar(e.args[0], env, "popcount")
             return Type("i32")
+        if e.name == "alloc":
+            if n != 1:
+                raise XLError("alloc: expected 1 arg")
+            t = self.scalar(e.args[0], env, "alloc")
+            if not is_int(t):
+                raise XLError(f"alloc: expected an integer element count, got {t}")
+            return Type("u8", (), True)
+        if e.name == "free":
+            if n != 1:
+                raise XLError("free: expected 1 arg")
+            t = self.infer(e.args[0], env)
+            if not is_heap_ptr(t):
+                raise XLError(f"free: expected a heap pointer from alloc, got {t}")
+            if isinstance(e.args[0], Ident):
+                self.dead[-1].add(e.args[0].name)
+            return Type("void")
+        if e.name in STR_FNS:
+            want = 2 if e.name in ("str_eq", "str_cmp", "str_concat") else 1
+            if n != want:
+                raise XLError(f"{e.name}: expected {want} arg{'s' if want != 1 else ''}")
+            for a in e.args:
+                at = self.infer(a, env)
+                if not is_str(at):
+                    raise XLError(f"{e.name}: expected str, got {at}")
+            if e.name == "str_len":
+                return Type("usize")
+            if e.name == "str_eq":
+                return Type("bool")
+            if e.name == "str_cmp":
+                return Type("i32")
+            if e.name == "str_free":
+                return Type("void")
+            return Type("str")
         raise XLError(f"unknown function {e.name!r}")
 
     def scalar(self, e: Node, env: dict[str, Type], what: str) -> Type:
         t = self.infer(e, env)
-        if t.is_array or t.ptr or t.base in self.structs:
+        if t.is_array or t.ptr or t.base in self.structs or is_str(t):
             raise XLError(f"{what}: expected a numeric scalar, got {t}")
         return t
 
@@ -1439,7 +1581,7 @@ class Codegen:
                     self.emit(f"{self.ctype(t)} {s.name}[{t.flat}] = {{0}};")
             else:
                 if s.expr is None:
-                    init = "{0}" if self.is_struct_value(t) else "0"
+                    init = "{0}" if self.is_struct_value(t) or is_str(t) else "0"
                     self.emit(f"{self.ctype(t)} {s.name} = {init};")
                 else:
                     self.emit(f"{self.ctype(t)} {s.name} = {self.expr(s.expr)};")
@@ -1529,6 +1671,9 @@ class Codegen:
             return e.raw
         if isinstance(e, BoolLit):
             return "true" if e.value else "false"
+        if isinstance(e, StrLit):
+            data = c_string(e.value)
+            return f"xl_str_lit((const uint8_t *){data}, {len(e.value.encode('utf-8'))})"
         if isinstance(e, Ident):
             if e.name in self.ck.consts:
                 return cval(self.ck.consts[e.name])
@@ -1540,10 +1685,9 @@ class Codegen:
             return f"({e.op}{self.expr(e.expr)})"
         if isinstance(e, Bin):
             op = e.op
-            if op == "&&":
-                op = "&&"
-            elif op == "||":
-                op = "||"
+            if op in ("==", "!=") and e.left.ty is not None and is_str(e.left.ty):
+                eq = f"xl_str_eq({self.expr(e.left)}, {self.expr(e.right)})"
+                return eq if op == "==" else f"(!{eq})"
             return f"({self.expr(e.left)} {op} {self.expr(e.right)})"
         if isinstance(e, Ternary):
             return f"({self.expr(e.cond)} ? {self.expr(e.a)} : {self.expr(e.b)})"
@@ -1571,6 +1715,9 @@ class Codegen:
         if isinstance(e.base, Ident):
             ptr = e.base.name
         elif isinstance(e.base, Index):
+            ptr = self.expr(e.base)
+        elif base_ty.ptr and not base_ty.dims:
+            # a heap pointer is a single-element array: p[i] is *(p + i)
             ptr = self.expr(e.base)
         terms = []
         for k, ix in enumerate(e.indices):
@@ -1635,6 +1782,12 @@ class Codegen:
             return f"xl_lcg_next({args[0]})"
         if n == "popcount":
             return f"xl_popcount({args[0]})"
+        if n == "alloc":
+            return f"((uint8_t *)malloc((size_t)({args[0]})))"
+        if n == "free":
+            return f"free((void *)({args[0]}))"
+        if n in STR_FNS:
+            return f"xl_{n}({', '.join(args)})"
         raise XLError(f"codegen: unknown call {n!r}")
 
 

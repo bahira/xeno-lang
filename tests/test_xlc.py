@@ -475,6 +475,151 @@ int main(void) {
             run = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_heap_alloc_free_codegen(self):
+        code, _ = compile_src("""
+@export
+fn f(n: usize) -> u8 {
+  let p: &u8 = alloc(n)
+  for i in 0..n { p[i] = u8(i) }
+  let last: u8 = p[n - 1]
+  free(p)
+  return last
+}
+""")
+        self.assertIn("uint8_t * p = ((uint8_t *)malloc((size_t)(n)));", code)
+        self.assertIn("(p)[i] = ((uint8_t)(i));", code)
+        self.assertIn("free((void *)(p));", code)
+        # reassigning a freed pointer makes it live again
+        compile_src("fn f() { let p: &u8 = alloc(4) free(p) p = alloc(4) p[0] = 1 free(p) }")
+
+    def test_heap_errors(self):
+        for src in (
+                # free of a non-pointer
+                "fn f() { let x: i32 = 1 free(x) }",
+                # free of a pointer that did not come from alloc
+                "struct S { x: f32 }\nfn f(s: S) { free(&s) }",
+                # use after free
+                "fn f() { let p: &u8 = alloc(4) free(p) let y: u8 = p[0] }",
+                # double free is a use after free
+                "fn f() { let p: &u8 = alloc(4) free(p) free(p) }",
+                # a heap pointer is not a number
+                "fn f(p: &u8, q: &u8) -> &u8 { return p + q }",
+                # alloc needs an integer count
+                "fn f() { let p: &u8 = alloc(1.5) }",
+                # no pointer casts
+                "fn f(p: &u8) -> u32 { return u32(p) }",
+                # a heap pointer does not match a typed pointer
+                "fn f() { let p: &f32 = alloc(4) }",
+        ):
+            with self.assertRaises(xlc.XLError, msg=src):
+                compile_src(src)
+
+    def test_str_codegen(self):
+        code, _ = compile_src("""
+@export
+fn f(a: str, b: str) -> bool {
+  let c: str = str_concat(a, b)
+  let n: usize = str_len(c)
+  let same: bool = c == "ab"
+  let ord: i32 = str_cmp(a, b)
+  str_free(c)
+  return same && n == 2 && ord != 0
+}
+""")
+        self.assertIn('xl_str c = xl_str_concat(a, b);', code)
+        self.assertIn('xl_str_eq(c, xl_str_lit((const uint8_t *)"ab", 2))', code)
+        self.assertIn('xl_str_lit((const uint8_t *)"ab", 2)', code)
+        self.assertIn("xl_str_len(c)", code)
+        self.assertIn("xl_str_cmp(a, b)", code)
+        self.assertIn("xl_str_free(c);", code)
+
+    def test_str_literal_escapes(self):
+        code, _ = compile_src(r'fn f() -> str { return "a\nb\t\"q\"\\" }')
+        self.assertIn(r'xl_str_lit((const uint8_t *)"a\012b\011\"q\"\\", 8)', code)
+        with self.assertRaises(xlc.XLError):
+            compile_src(r'fn f() -> str { return "\q" }')
+        with self.assertRaises(xlc.XLError):
+            compile_src('fn f() -> str { return "abc }')
+
+    def test_str_errors(self):
+        for src in (
+                # a str is not a number
+                "fn f(s: str) -> f32 { return s + 1.0 }",
+                # a str is not indexable
+                "fn f(s: str) -> i32 { return s[0] }",
+                # str builtins take str
+                "fn f(s: str) -> usize { return str_len(1) }",
+                # wrong arity
+                "fn f(s: str) -> usize { return str_len(s, s) }",
+                # no ordering on str
+                "fn f(a: str, b: str) -> bool { return a < b }",
+                # a str is not a heap pointer
+                "fn f(s: str) { free(s) }",
+                # cannot take the address of a str
+                "fn f(s: str) -> &str { return &s }",
+                # str is not a numeric cast target
+                "fn f(x: i32) -> str { return str(x) }",
+                # a str is not a condition
+                "fn f(s: str) { if s { } }",
+                # no ternary on str
+                "fn f(s: str) -> str { return s ? s : s }",
+                # no unary operators on str
+                "fn f(s: str) -> bool { return !s }",
+                # no math builtins on str
+                "fn f(s: str) -> str { return min(s, s) }",
+        ):
+            with self.assertRaises(xlc.XLError, msg=src):
+                compile_src(src)
+
+    def test_heap_strings_end_to_end_gcc(self):
+        src = """
+@export
+fn run(n: usize) -> i32 {
+  let p: &u8 = alloc(n)
+  for i in 0..n { p[i] = u8(i) }
+  let total: usize = 0
+  for i in 0..n { total += usize(p[i]) }
+  free(p)
+  let a: str = "xeno"
+  let b: str = " lang"
+  let c: str = str_concat(a, b)
+  let r: i32 = 0
+  if c == "xeno lang" { r += 1 }
+  if str_len(c) == 9 { r += 10 }
+  if str_cmp(a, b) > 0 { r += 100 }
+  if total == n * (n - 1) / 2 { r += 1000 }
+  str_free(c)
+  return r
+}
+"""
+        driver = """
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+int32_t xl_run(size_t n);
+int main(void) {
+    int32_t r = xl_run(10);
+    printf("%d\\n", r);
+    return r == 1111 ? 0 : 1; /* 1 + 10 + 100 + 1000 */
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            c = os.path.join(d, "h.c")
+            drv = os.path.join(d, "main.c")
+            exe = os.path.join(d, "h.exe" if os.name == "nt" else "h")
+            code, _ = compile_src(src)
+            with open(c, "w") as f:
+                f.write(code)
+            with open(drv, "w") as f:
+                f.write(driver)
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"), c, drv, "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32
