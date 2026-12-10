@@ -228,6 +228,28 @@ fn f() -> f32 { let t: f32[A] = 0.0 if FLAG { return t[0] + PI } return t[0] }
         with self.assertRaises(xlc.XLError):
             compile_src("const X: usize = 1.5\nfn f(a: f32[X]) -> f32 { return a[0] }")
 
+    def test_array_literal(self):
+        code, _ = compile_src("""
+@export
+fn f(x: f32[4]) -> f32 {
+  let a: f32[4] = [1.0, 2.0, 3.0, 4.0]
+  return a[0] + x[0]
+}
+""")
+        self.assertIn("{1.0f, 2.0f, 3.0f, 4.0f}", code)
+        with self.assertRaises(xlc.XLError):
+            compile_src("@export fn f() -> f32 { let a: f32[4] = [1.0, 2.0] return a[0] }")
+
+    def test_extern_fn(self):
+        code, _ = compile_src("""
+extern fn sqrtf(x: f32) -> f32
+@export
+fn f(x: f32) -> f32 { return sqrtf(x) }
+""")
+        self.assertIn("extern float sqrtf(float x);", code)
+        self.assertIn("return sqrtf(x);", code)
+        self.assertNotIn("xl_sqrtf", code)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32

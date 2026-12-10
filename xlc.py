@@ -221,6 +221,11 @@ class Index(Node):
 
 
 @dataclass
+class ArrayLit(Node):
+    elems: list[Node]
+
+
+@dataclass
 class Let(Node):
     name: str
     type_ref: Optional[TypeRef]
@@ -300,6 +305,7 @@ class Fn:
     params: list[Param]
     ret: Optional[TypeRef]
     body: Block
+    extern: bool = False
 
 
 @dataclass
@@ -355,9 +361,30 @@ class Parser:
         while self.peek().kind != "eof":
             if self.at("const"):
                 decls.append(self.parse_const())
+            elif self.at("extern"):
+                decls.append(self.parse_extern())
             else:
                 decls.append(self.parse_fn())
         return Program(decls)
+
+    def parse_extern(self) -> Fn:
+        """`extern fn name(params) -> ret`: a C function declared elsewhere."""
+        self.expect("extern")
+        self.expect("fn")
+        name = self.expect_id()
+        self.expect("(")
+        params: list[Param] = []
+        while not self.at(")"):
+            pname = self.expect_id()
+            self.expect(":")
+            params.append(Param(pname, self.parse_type()))
+            if not self.eat(","):
+                break
+        self.expect(")")
+        ret = None
+        if self.eat("->"):
+            ret = self.parse_type()
+        return Fn(name, {}, params, ret, Block([]), extern=True)
 
     def parse_const(self) -> ConstDecl:
         self.expect("const")
@@ -583,6 +610,15 @@ class Parser:
             e = self.parse_expr()
             self.expect(")")
             return e
+        if tok.val == "[":
+            self.i += 1
+            elems = []
+            while not self.at("]"):
+                elems.append(self.parse_expr())
+                if not self.eat(","):
+                    break
+            self.expect("]")
+            return ArrayLit(elems)
         raise XLError(f"line {tok.line}: unexpected token {tok.val!r}")
 
 
@@ -656,6 +692,7 @@ class Checker:
         self.const_exprs: dict[str, ConstDecl] = {}
         self.const_types: dict[str, Type] = {}
         self.fns: dict[str, tuple[list[tuple[str, Type]], Type]] = {}
+        self.externs: set[str] = set()
         self.current_ret = Type("void")
         self.loop_depth = 0
         self.loop_vars: list[str] = []
@@ -728,18 +765,24 @@ class Checker:
                 self.const_types[d.name] = self.resolve(d.type_ref)
         for d in self.prog.decls:
             if isinstance(d, Fn):
-                if d.name in RESERVED_FNS:
+                if not d.extern and d.name in RESERVED_FNS:
                     raise XLError(f"function name {d.name!r} is reserved by the runtime")
                 params = [(p.name, self.resolve(p.type_ref)) for p in d.params]
+                seen: set[str] = set()
                 for pname, pt in params:
+                    if pname in seen:
+                        raise XLError(f"{d.name}: duplicate parameter {pname!r}")
+                    seen.add(pname)
                     if pt.base == "void":
                         raise XLError(f"{d.name}: parameter {pname!r} cannot be void")
                 ret = self.resolve(d.ret) if d.ret else Type("void")
                 if d.name in self.fns:
                     raise XLError(f"duplicate function {d.name!r}")
                 self.fns[d.name] = (params, ret)
+                if d.extern:
+                    self.externs.add(d.name)
         for d in self.prog.decls:
-            if isinstance(d, Fn):
+            if isinstance(d, Fn) and not d.extern:
                 self.check_fn(d)
 
     def check_fn(self, fn: Fn) -> None:
@@ -779,6 +822,19 @@ class Checker:
                 if t.base == "void":
                     raise XLError(f"let {s.name}: cannot declare a void value")
                 if s.expr is not None:
+                    if isinstance(s.expr, ArrayLit):
+                        if not t.is_array:
+                            raise XLError(f"let {s.name}: an array literal needs an array type")
+                        if len(t.dims) != 1:
+                            raise XLError(f"let {s.name}: array literals are 1-D only")
+                        if len(s.expr.elems) != t.flat:
+                            raise XLError(f"let {s.name}: expected {t.flat} elements, got {len(s.expr.elems)}")
+                        for el in s.expr.elems:
+                            et = self.infer(el, env)
+                            if et.is_array or not ((is_num(et) and is_num(t)) or et.base == t.base):
+                                raise XLError(f"let {s.name}: bad element {et} for {t}")
+                        env[s.name] = t
+                        return
                     et = self.infer(s.expr, env)
                     if t.is_array:
                         if et.is_array:
@@ -917,6 +973,8 @@ class Checker:
                     t = Type("f64") if "f64" in (a.base, b.base) else Type("f32")
                 else:
                     t = a if is_int(a) else b
+        elif isinstance(e, ArrayLit):
+            raise XLError("array literals are only allowed as a let initializer")
         elif isinstance(e, Ternary):
             self.infer(e.cond, env)
             a = self.infer(e.a, env)
@@ -1095,24 +1153,31 @@ class Codegen:
     def ctype(self, t: Type) -> str:
         return CTYPE[t.base]
 
-    def param_decl(self, name: str, t: Type) -> str:
+    def param_decl(self, name: str, t: Type, restrict: bool = True) -> str:
         if t.is_array:
-            return f"{self.ctype(t)} *restrict {name}"
+            return f"{self.ctype(t)} *{'restrict ' if restrict else ''}{name}"
         return f"{self.ctype(t)} {name}"
 
     def generate(self) -> str:
         out = ["/* generated by xlc - do not edit */",
                '#include "xl_runtime.h"', ""]
+        # extern declarations are emitted verbatim: they name C symbols
+        for d in self.prog.decls:
+            if isinstance(d, Fn) and d.extern:
+                params, ret = self.ck.fns[d.name]
+                sig = ", ".join(
+                    self.param_decl(n, t, restrict=False) for n, t in params) or "void"
+                out.append(f"extern {self.ctype(ret)} {d.name}({sig});")
         # forward declarations
         for d in self.prog.decls:
-            if isinstance(d, Fn):
+            if isinstance(d, Fn) and not d.extern:
                 params, ret = self.ck.fns[d.name]
                 sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
                 quals = "XL_EXPORT " if "export" in d.attrs else "static inline "
                 out.append(f"{quals}{self.ctype(ret)} xl_{d.name}({sig});")
         out.append("")
         for d in self.prog.decls:
-            if isinstance(d, Fn):
+            if isinstance(d, Fn) and not d.extern:
                 out.extend(self.gen_fn(d))
                 out.append("")
         return "\n".join(out) + "\n"
@@ -1141,7 +1206,10 @@ class Codegen:
             t = self.ck.resolve(s.type_ref) if s.type_ref is not None else s.expr.ty  # type: ignore[union-attr]
             env[s.name] = t
             if t.is_array:
-                if s.expr is not None and s.expr.ty is not None and s.expr.ty.is_array:
+                if isinstance(s.expr, ArrayLit):
+                    vals = ", ".join(self.expr(el) for el in s.expr.elems)
+                    self.emit(f"{self.ctype(t)} {s.name}[{t.flat}] = {{{vals}}};")
+                elif s.expr is not None and s.expr.ty is not None and s.expr.ty.is_array:
                     self.emit(f"{self.ctype(t)} {s.name}[{t.flat}];")
                     self.emit(f"memcpy({s.name}, {self.expr(s.expr)}, sizeof({s.name}));")
                 elif s.expr is not None and not self.is_zero(s.expr):
@@ -1301,7 +1369,8 @@ class Codegen:
         n = e.name
         args = [self.expr(a) for a in e.args]
         if n in self.ck.fns:
-            return f"xl_{n}({', '.join(args)})"
+            pre = "" if n in self.ck.externs else "xl_"
+            return f"{pre}{n}({', '.join(args)})"
         # the C suffix follows the promoted argument type, not args[0]
         f64 = any(a.ty and a.ty.base == "f64" for a in e.args)
         f32 = any(a.ty and a.ty.base == "f32" for a in e.args)
