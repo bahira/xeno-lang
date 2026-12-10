@@ -152,7 +152,13 @@ class TestXpv4(unittest.TestCase):
             with open(drv, "w", encoding="utf-8") as f:
                 f.write(DRIVER)
             r = subprocess.run(
-                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                # no FMA contraction and no auto-vectorization: both dots then
+                # sum in the same order, so the bitwise score parity is a fair
+                # contract (gcc 12+ vectorizes at -O2 and contracts by default,
+                # and the vector width depends on the machine's ISA)
+                ["gcc", "-std=c11", "-O2", "-ffp-contract=off",
+                 "-fno-tree-vectorize", "-fno-tree-slp-vectorize",
+                 "-Wall", "-Wextra", "-Werror",
                  "-I", os.path.join(ROOT, "runtime"), c, drv,
                  os.path.join(ROOT, "bench", "cref.c"), "-lm", "-o", exe],
                 capture_output=True, text=True)
