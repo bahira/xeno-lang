@@ -623,6 +623,21 @@ def num_is_float(raw: str) -> bool:
     return "." in r or "e" in r
 
 
+def lvalue_key(e: Node) -> Any:
+    """A hashable key when `e` names a memory location, else None.
+
+    Two expressions with the same key definitely refer to the same object."""
+    if isinstance(e, Ident):
+        return ("id", e.name)
+    if isinstance(e, Index):
+        k = lvalue_key(e.base)
+        ks = [lvalue_key(i) for i in e.indices]
+        if k is None or any(x is None for x in ks):
+            return None
+        return ("ix", k, tuple(ks))
+    return None
+
+
 class Checker:
     def __init__(self, prog: Program):
         self.prog = prog
@@ -877,13 +892,25 @@ class Checker:
             params, ret = self.fns[e.name]
             if n != len(params):
                 raise XLError(f"{e.name}: expected {len(params)} args, got {n}")
+            arrays: list[tuple[str, Node]] = []
             for arg, (pname, pt) in zip(e.args, params):
                 at = self.infer(arg, env)
                 if pt.is_array:
                     if not at.is_array or at.dims != pt.dims or at.base != pt.base:
                         raise XLError(f"{e.name}({pname}): expected {pt}, got {at}")
+                    arrays.append((pname, arg))
                 elif at.is_array:
                     raise XLError(f"{e.name}({pname}): expected scalar, got {at}")
+            # every array parameter is `restrict`: two arguments aliasing the
+            # same memory would be undefined behaviour
+            for i in range(len(arrays)):
+                for j in range(i + 1, len(arrays)):
+                    ka, kb = lvalue_key(arrays[i][1]), lvalue_key(arrays[j][1])
+                    if ka is not None and ka == kb:
+                        raise XLError(
+                            f"{e.name}: {arrays[i][0]} and {arrays[j][0]} are "
+                            "restrict parameters but the same array is passed "
+                            "for both")
             return ret
         if e.name in MATH1 or e.name in MATH2 or e.name in MATH3 or e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1:
             for a in e.args:

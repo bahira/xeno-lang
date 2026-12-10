@@ -156,6 +156,17 @@ fn f(n: usize) -> usize {
         with self.assertRaises(xlc.XLError):
             compile_src("@exprot fn f() -> i32 { return 1 }")
 
+    def test_restrict_alias(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("""
+fn g(a: f32[4], b: f32[4]) -> f32 { return a[0] + b[0] }
+fn h(x: f32[4]) -> f32 { return g(x, x) }
+""")
+        compile_src("""
+fn g(a: f32[4], b: f32[4]) -> f32 { return a[0] + b[0] }
+fn h(x: f32[4], y: f32[4]) -> f32 { return g(x, y) }
+""")
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32
