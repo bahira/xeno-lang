@@ -1028,3 +1028,116 @@ void cref_stream_add_f32(float *out, float *a, float *b) {
 void cref_stream_relu_f32(float *out, float *in) {
     for (int i = 0; i < STREAM_N; i++) out[i] = in[i] > 0.0f ? in[i] : 0.0f;
 }
+
+/* --------------------------------------- numeric kernels (codex ports) */
+
+/* Kulisch exact accumulator: a[i] is bit i of a 352-bit unsigned integer in
+ * units of the smallest subnormal 2^-149 (11 x 32 = 352 > 149 + 128 + 32). */
+static void acc_add(uint32_t *a, float x) {
+    uint32_t u = f32_bits(x);
+    if (u >> 31) return; /* the kernel takes finite values >= 0 */
+    uint32_t m = (u & 0x007FFFFFu) | 0x00800000u;
+    int e = (int)(u >> 23) - 127;
+    int p = e + 149;
+    if (p < 0) return;
+    int wi = p >> 5, bi = p & 31;
+    uint64_t lo = (uint64_t)m << bi;
+    uint64_t carry = ((uint64_t)a[wi] + (lo & 0xFFFFFFFFu)) >> 32;
+    a[wi] = (uint32_t)((uint64_t)a[wi] + (lo & 0xFFFFFFFFu));
+    uint32_t hi = (uint32_t)(lo >> 32) + (uint32_t)carry;
+    int q = wi + 1;
+    while (hi) {
+        uint32_t c = a[q] + hi;
+        hi = c < hi ? 1u : 0u;
+        a[q] = c;
+        q++;
+    }
+}
+
+float cref_kulisch_sum_f32(float *in) {
+    uint32_t acc[11] = {0};
+    for (int i = 0; i < 32768; i++) acc_add(acc, in[i]);
+    int wi = -1;
+    for (int j = 10; j >= 0; j--) if (acc[j]) { wi = j; break; }
+    if (wi < 0) return 0.0f;
+    uint64_t val = ((uint64_t)acc[wi] << 32) | (uint64_t)acc[wi - 1];
+    int lead = 63;
+    while (!((val >> lead) & 1)) lead--;
+    int ex = lead + 32 * (wi - 1) - 149;
+    float mant = (float)(val >> (lead - 23));
+    return ldexpf(mant, ex - 23);
+}
+
+/* Float radix sort: LSD radix over the order-preserving phi32 key,
+ * 11 + 11 + 10 bits, three stable passes of a 2048-entry histogram. */
+static uint32_t phi32(float x) {
+    uint32_t u = f32_bits(x);
+    return (u >> 31) ? ~u : (u | 0x80000000u);
+}
+
+void cref_radix_sort_f32(float *out, float *in) {
+    static uint32_t key[32768];
+    static uint32_t tmp[32768];
+    static uint32_t cnt[2048];
+    for (int i = 0; i < 32768; i++) key[i] = phi32(in[i]);
+    for (int pass = 0; pass < 3; pass++) {
+        int shift = pass * 11;
+        int nb = pass == 2 ? 1024 : 2048;
+        uint32_t msk = (uint32_t)(nb - 1);
+        for (int b = 0; b < nb; b++) cnt[b] = 0;
+        for (int i = 0; i < 32768; i++) cnt[(key[i] >> shift) & msk]++;
+        uint32_t sum = 0;
+        for (int b = 0; b < nb; b++) { uint32_t c0 = cnt[b]; cnt[b] = sum; sum += c0; }
+        for (int i = 0; i < 32768; i++) tmp[cnt[(key[i] >> shift) & msk]++] = key[i];
+        for (int i = 0; i < 32768; i++) key[i] = tmp[i];
+    }
+    for (int i = 0; i < 32768; i++) out[i] = bits_f32(key[i]);
+}
+
+/* Hamming sketch: sign bits of 64 inputs per u64 word, total popcount. */
+uint32_t cref_hamming64_sketch_f32(uint64_t *out, float *in) {
+    uint32_t total = 0;
+    for (int w = 0; w < 512; w++) {
+        uint64_t word = 0;
+        for (int b = 0; b < 64; b++) word |= (uint64_t)(f32_bits(in[w * 64 + b]) >> 31) << b;
+        out[w] = word;
+        total += (uint32_t)__builtin_popcountll(word);
+    }
+    return total;
+}
+
+/* E8 quantizer: E8 = D8 (even-sum integers) union (D8 + 1/2). */
+static void d8_round(const float *x, int *u) {
+    int s = 0;
+    for (int d = 0; d < 8; d++) { u[d] = (int)roundf(x[d]); s += u[d]; }
+    if (s & 1) {
+        int best = 0;
+        float berr = -1.0f;
+        for (int d = 0; d < 8; d++) {
+            float e = fabsf(x[d] - (float)u[d]);
+            if (e > berr) { berr = e; best = d; }
+        }
+        float down = fabsf(x[best] - (float)(u[best] - 1));
+        float up = fabsf(x[best] - (float)(u[best] + 1));
+        u[best] = down < up ? u[best] - 1 : u[best] + 1;
+    }
+}
+
+float cref_e8_quantize_f32(float *out, float *in) {
+    int u[8];
+    d8_round(in, u);
+    float dd = 0.0f;
+    for (int d = 0; d < 8; d++) { float t = in[d] - (float)u[d]; dd += t * t; }
+    float y[8];
+    for (int d = 0; d < 8; d++) y[d] = in[d] - 0.5f;
+    d8_round(y, u);
+    float dh = 0.0f;
+    for (int d = 0; d < 8; d++) { float t = in[d] - ((float)u[d] + 0.5f); dh += t * t; }
+    if (dh < dd) {
+        for (int d = 0; d < 8; d++) out[d] = (float)u[d] + 0.5f;
+        return dh;
+    }
+    d8_round(in, u);
+    for (int d = 0; d < 8; d++) out[d] = (float)u[d];
+    return dd;
+}

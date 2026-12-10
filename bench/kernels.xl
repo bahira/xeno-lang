@@ -1143,3 +1143,171 @@ fn stream_add_f32(out: f32[STREAM_N], a: f32[STREAM_N], b: f32[STREAM_N]) -> voi
 fn stream_relu_f32(out: f32[STREAM_N], in: f32[STREAM_N]) -> void {
   for i in 0..STREAM_N { out[i] = in[i] > 0.0 ? in[i] : 0.0 }
 }
+
+// ------------------------------------------- numeric kernels (codex ports)
+// Kulisch exact accumulator: every positive finite f32 becomes an integer
+// multiple of the smallest subnormal (2^-149) placed at bit
+// (exponent + 149) of a 326-bit unsigned integer (11 x u32), so the sum is
+// exact and order-independent. Inputs are >= 0 (the C reference says so too):
+// the sum after the fixed point is 149 + log2(N) ~= 164 bits at most.
+
+fn acc_add(a: u32[11], x: f32) -> void {
+  let u: u32 = bits_f32(x)
+  if u >> 31 != 0 { return }
+  let m: u32 = (u & 0x007FFFFF) | 0x00800000
+  let e: i32 = i32(u >> 23) - 127
+  let p: i32 = e + 149
+  if p < 0 { return }
+  let wi: usize = usize(p >> 5)
+  let bi: usize = usize(p & 31)
+  let lo: u64 = u64(m) << bi
+  let carry: u64 = (u64(a[wi]) + (lo & 0xFFFFFFFF)) >> 32
+  a[wi] = a[wi] + u32(lo & 0xFFFFFFFF)
+  let hi: u32 = u32(lo >> 32) + u32(carry)
+  let q: usize = wi + 1
+  while hi != 0 {
+    let c: u32 = a[q] + hi
+    hi = c < hi ? 1 : 0
+    a[q] = c
+    q += 1
+  }
+}
+
+@export
+fn kulisch_sum_f32(in: f32[N]) -> f32 {
+  let acc: u32[11]
+  for i in 0..N { acc_add(acc, in[i]) }
+  // find the top nonzero word, then normalize the 64-bit window to 1.xxx
+  let wi: usize = 11
+  for jj in 0..11 {
+    let j: usize = 10 - jj
+    if wi == 11 && acc[j] != 0 { wi = j }
+  }
+  if wi == 11 { return 0.0 }
+  let val: u64 = (u64(acc[wi]) << 32) | u64(acc[wi - 1])
+  let lead: i32 = 63
+  while ((val >> u64(lead)) & 1) == 0 { lead -= 1 }
+  // value = val * 2^(32*(wi-1) - 149) = 1.xxx * 2^(lead + 32*(wi-1) - 149)
+  let ex: i32 = lead + 32 * i32(wi - 1) - 149
+  let mant: f32 = f32(val >> u64(lead - 23))
+  return ldexp_f32(mant, ex - 23)
+}
+
+// x * 2^n for a normal f32 x: the exponent field of 1.0 is 127.
+fn ldexp_f32(x: f32, n: i32) -> f32 {
+  if n < -126 {
+    return x * 1.17549435e-38 * pow(2.0, f32(n + 126))
+  }
+  if n > 127 {
+    return x * 3.4028235e38 * pow(2.0, f32(n - 127))
+  }
+  return x * from_bits_f32(u32(n + 127) << 23)
+}
+
+// Float radix sort: LSD radix over the order-preserving phi_32 key,
+// 11 + 11 + 10 bits, three stable passes of a 2048-entry histogram.
+
+fn phi32(x: f32) -> u32 {
+  let u: u32 = bits_f32(x)
+  return u >> 31 != 0 ? ~u : (u | 0x80000000)
+}
+
+@export
+fn radix_sort_f32(out: f32[N], in: f32[N]) -> void {
+  let key: u32[N]
+  let tmp: u32[N]
+  let cnt: u32[2048]
+  for i in 0..N { key[i] = phi32(in[i]) }
+  for pass in 0..3 {
+    let shift: usize = pass * 11
+    let nb: usize = pass == 2 ? 1024 : 2048
+    let msk: u32 = u32(nb - 1)
+    for b in 0..nb { cnt[b] = 0 }
+    for i in 0..N { cnt[usize((key[i] >> shift) & msk)] += 1 }
+    let sum: u32 = 0
+    for b in 0..nb {
+      let c0: u32 = cnt[b]
+      cnt[b] = sum
+      sum += c0
+    }
+    for i in 0..N {
+      let b: usize = usize((key[i] >> shift) & msk)
+      tmp[cnt[b]] = key[i]
+      cnt[b] += 1
+    }
+    // the just-sorted keys are the stable input of the next pass
+    for i in 0..N { key[i] = tmp[i] }
+  }
+  for i in 0..N { out[i] = from_bits_f32(key[i]) }
+}
+
+// Hamming sketch: the sign bits of 64 inputs packed into one u64 word; the
+// returned total is the popcount of the whole sketch.
+
+@export
+fn hamming64_sketch_f32(out: u64[N / 64], in: f32[N]) -> u32 {
+  let total: u32 = 0
+  for w in 0..(N / 64) {
+    let word: u64 = 0
+    for b in 0..64 {
+      word |= u64(bits_f32(in[w * 64 + b]) >> 31) << b
+    }
+    out[w] = word
+    total += u32(popcount(word))
+  }
+  return total
+}
+
+// E8 quantizer: E8 = D8 (even-sum integers) union (D8 + 1/2). The nearest E8
+// point is the closer of the two cosets; out gets it, the squared distance is
+// returned.
+
+fn d8_round(x: f32[8], u: i32[8]) -> void {
+  let s: i32 = 0
+  for d in 0..8 {
+    u[d] = i32(round(x[d]))
+    s += u[d]
+  }
+  if (s & 1) != 0 {
+    // odd sum: move the worst-rounded coordinate one step, the nearer way
+    let best: usize = 0
+    let berr: f32 = -1.0
+    for d in 0..8 {
+      let e: f32 = fabs(x[d] - f32(u[d]))
+      if e > berr {
+        berr = e
+        best = d
+      }
+    }
+    let down: f32 = fabs(x[best] - f32(u[best] - 1))
+    let up: f32 = fabs(x[best] - f32(u[best] + 1))
+    u[best] = down < up ? u[best] - 1 : u[best] + 1
+  }
+}
+
+@export
+fn e8_quantize_f32(out: f32[8], in: f32[8]) -> f32 {
+  let u: i32[8]
+  d8_round(in, u)
+  let dd: f32 = 0.0
+  for d in 0..8 {
+    let t: f32 = in[d] - f32(u[d])
+    dd += t * t
+  }
+  // the half-integer coset: round x - 1/2 to D8, then shift back by 1/2
+  let y: f32[8]
+  for d in 0..8 { y[d] = in[d] - 0.5 }
+  d8_round(y, u)
+  let dh: f32 = 0.0
+  for d in 0..8 {
+    let t: f32 = in[d] - (f32(u[d]) + 0.5)
+    dh += t * t
+  }
+  if dh < dd {
+    for d in 0..8 { out[d] = f32(u[d]) + 0.5 }
+    return dh
+  }
+  d8_round(in, u)
+  for d in 0..8 { out[d] = f32(u[d]) }
+  return dd
+}
