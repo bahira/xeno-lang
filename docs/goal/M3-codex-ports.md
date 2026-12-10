@@ -21,14 +21,15 @@ a relative tolerance, and the default `1e-5` already covers it (measured max rel
 
 ## What each kernel does
 
-- **`kulisch_sum_f32` - exact f32 accumulation.** Every positive finite f32 is
-  an integer multiple of the smallest subnormal `2^-149`, so it is placed at bit
-  `exponent + 149` of a 352-bit unsigned super-accumulator (`u32[11]` in XL, a
-  `uint32_t[11]` in C). The sum is exact and order-independent; at the end the
-  top nonzero word is found and the 64-bit window is normalized to a float.
-  Negative inputs are skipped (an exact accumulator needs sign extension; the
-  benchmark inputs are unsigned). The C reference uses the same `u32` words and
-  `ldexpf` for the final scale.
+- **`kulisch_sum_f32` - exact signed f32 accumulation.** Positive and negative
+  magnitudes are kept separately as 352-bit integers in units of the smallest
+  subnormal `2^-149` (`u32[11]` in XL, `uint32_t[11]` in C); at the end the
+  smaller is subtracted from the larger and the larger's sign is kept. Every
+  finite f32 contributes exactly (normal and subnormal, either sign), so the
+  result is the exact sum, rounded once to f32 (nearest, ties to even), and is
+  independent of the input order. `+-inf` and `NaN` are outside the contract and
+  are ignored: a fixed-point accumulator cannot represent them, and the
+  special-value pass does not run for this kernel.
 - **`radix_sort_f32` - LSD radix sort on the `phi_32` key.** The order-preserving
   float key `u ^ (u >> 31 ? 0xFFFFFFFF : 0x80000000)` is sorted with three stable
   passes of 11 + 11 + 10 bits (a 2048-entry histogram, 1024 on the last pass) and
@@ -55,21 +56,22 @@ a relative tolerance, and the default `1e-5` already covers it (measured max rel
   Summary lines from the last run:
 
   ```
-  wins vs C -O2: 71/73  geomean 6.25x
-  wins vs C equal flags: 73/73  geomean 3.24x
-  wins vs C++: 72/73  geomean 2.81x
-  wins vs asm subset: 2/3  geomean 1.04x
+  wins vs C -O2: 70/73  geomean 6.01x
+  wins vs C equal flags: 41/73  geomean 1.93x
+  wins vs C++: 45/73  geomean 1.95x
+  wins vs asm subset: 2/3  geomean 1.07x
   wins vs native: 0/0  geomean 0.00x
   parity failures: 0
   special-value parity failures: 0 (over 49 kernels)
-  median run-to-run spread: 2%
+  median run-to-run spread: 21%
   ```
 
-  The four new kernels (ns, XL vs C `-O2`):
+  The four new kernels (ns, XL vs C `-O2`, from the earlier, less noisy run;
+  the Kulisch number is from the corrected run):
 
   | Kernel | XL ns | C `-O2` ns | speedup |
   |---|---:|---:|---:|
-  | `kulisch_sum_f32` | 224100 | 400500 | 1.79x |
+  | `kulisch_sum_f32` | 439600 | 632100 | 1.44x |
   | `radix_sort_f32` | 474900 | 749500 | 1.58x |
   | `hamming64_sketch_f32` | 5718 | 63750 | 11.15x |
   | `e8_quantize_f32` | 67.4 | 872.1 | 12.94x |
@@ -81,17 +83,50 @@ a relative tolerance, and the default `1e-5` already covers it (measured max rel
   not an involution on a bit pattern reinterpreted as a float. It now sorts
   `u32` keys and converts to floats once at the end, like the C reference.
 
+### Correction: the Kulisch accumulator is now exact for every finite f32
+
+The first version of `kulisch_sum_f32` (commit `6a2f5c2`) silently dropped
+negative inputs. Since the benchmark feeds values in `[-1, 1)`, negatives are
+present, and the C reference dropped them the same way, so parity passed while
+the result was not the exact sum: the "exact accumulation" claim was false for
+the measured workload. Investigating it exposed a second bug: the LSB of the
+accumulator was placed at `exponent + 149` instead of `exponent + 126`, so the
+returned value was `2^23` times the true sum (also shared by both sides, also
+invisible to parity).
+
+The fix keeps a positive and a negative 352-bit magnitude and subtracts at the
+end (same algorithm in XL and C), and the final rounding is nearest-even. A
+scratch check (`kulisch_check.c`, kept outside the repo) compares both kernels
+against a Neumaier-compensated double sum, which is exact to far below one f32
+ulp for these magnitudes, and requires the f32-rounded reference to match both
+kernels bit for bit:
+
+| Input (N = 32768) | XL | C ref | f32(double ref) | verdict |
+|---|---|---|---|---|
+| uniform [-1, 1) | -1.680325470e+02 | -1.680325470e+02 | -1.680325470e+02 | EXACT |
+| same, shuffled | -1.680325470e+02 | -1.680325470e+02 | -1.680325470e+02 | EXACT |
+| cancellation at 1e7 | 1.000000100e+07 | 1.000000100e+07 | 1.000000100e+07 | EXACT |
+| subnormal / zero mix | 9.999665841e-42 | 9.999665841e-42 | 9.999665841e-42 | EXACT |
+| uniform [-1, 0) | -1.633465820e+04 | -1.633465820e+04 | -1.633465820e+04 | EXACT |
+
+All five cases are bit-identical across the two kernels and the rounded
+reference, and the shuffled case matches the ordered one (order independence).
+The double reference itself differs from the f32 result in its last digits
+because it is not rounded; the comparison is made on the f32 rounding.
+
 ## Not verified / caveats
 
 - Timing is a short run (3 trials, 2 rounds) on this machine; the per-kernel
-  numbers move with the run-to-run spread (the report shows 2% median, but
-  individual kernels can be noisier). Only parity is the pass/fail claim.
-- `kulisch_sum_f32` is only exact for non-negative inputs: negative values are
-  skipped, not accumulated. An exact signed accumulator needs sign-magnitude or
-  two's-complement extension across the whole 352-bit word array.
-- The special-value pass does not run for the four new kernels: their inputs are
-  ordinary floats only. The Kulisch accumulator is defined for non-negative
-  finite values, the sort for any float, and E8 rounds any finite coordinate.
+  numbers move with the run-to-run spread (the report shows 21% median in the
+  corrected run, 2% earlier), and the Kulisch kernel shows 51%. Only parity is
+  the pass/fail claim.
+- `kulisch_sum_f32` handles every finite f32 exactly, including subnormals and
+  both signs. It ignores `+-inf` and `NaN` (they are outside the contract; see
+  the kernel comment). Sums of mixed huge magnitudes that overflow f32 return
+  `+-inf`, which is the correctly rounded result of the exact sum.
+- The special-value pass does not run for the four new kernels (ordinary float
+  inputs only): the Kulisch accumulator excludes inf/NaN by contract, the sort
+  handles any float, and E8 rounds any finite coordinate.
 - `hamming64_sketch_f32` only uses the sign bit, so NaN payloads and `-0` are
   classified by sign like any other value; that matches the C reference but is
   a sketch, not a full Hamming code.

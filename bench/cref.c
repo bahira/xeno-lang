@@ -1031,15 +1031,20 @@ void cref_stream_relu_f32(float *out, float *in) {
 
 /* --------------------------------------- numeric kernels (codex ports) */
 
-/* Kulisch exact accumulator: a[i] is bit i of a 352-bit unsigned integer in
- * units of the smallest subnormal 2^-149 (11 x 32 = 352 > 149 + 128 + 32). */
-static void acc_add(uint32_t *a, float x) {
-    uint32_t u = f32_bits(x);
-    if (u >> 31) return; /* the kernel takes finite values >= 0 */
-    uint32_t m = (u & 0x007FFFFFu) | 0x00800000u;
-    int e = (int)(u >> 23) - 127;
-    int p = e + 149;
-    if (p < 0) return;
+/* Kulisch exact accumulator, signed: positive and negative magnitudes as
+ * 352-bit integers in units of 2^-149 (11 x u32), subtract the smaller from
+ * the larger at the end. Every finite f32 contributes exactly; the result is
+ * rounded once to f32 (nearest even). +-inf/NaN are outside the contract. */
+static uint32_t acc_bit(const uint32_t *a, int i) {
+    if (i < 0) return 0;
+    return (a[i >> 5] >> (i & 31)) & 1u;
+}
+
+static void acc_add(uint32_t *a, uint32_t u) {
+    uint32_t ef = u >> 23, fr = u & 0x007FFFFFu;
+    uint32_t m = fr;
+    int p = 0;
+    if (ef) { m = fr | 0x00800000u; p = (int)ef - 1; } /* value = m * 2^(p-149) */
     int wi = p >> 5, bi = p & 31;
     uint64_t lo = (uint64_t)m << bi;
     uint64_t carry = ((uint64_t)a[wi] + (lo & 0xFFFFFFFFu)) >> 32;
@@ -1054,18 +1059,56 @@ static void acc_add(uint32_t *a, float x) {
     }
 }
 
+static int acc_cmp(const uint32_t *a, const uint32_t *b) {
+    for (int j = 10; j >= 0; j--)
+        if (a[j] != b[j]) return a[j] > b[j] ? 1 : -1;
+    return 0;
+}
+
+static void acc_sub(uint32_t *a, const uint32_t *b) {
+    uint32_t borrow = 0;
+    for (int w = 0; w < 11; w++) {
+        uint64_t t = (uint64_t)a[w] - (uint64_t)b[w] - (uint64_t)borrow;
+        a[w] = (uint32_t)(t & 0xFFFFFFFFu);
+        borrow = (uint32_t)((t >> 32) & 1u);
+    }
+}
+
+static float acc_round(const uint32_t *a, int up) {
+    int L = -1;
+    for (int j = 10; j >= 0 && L < 0; j--)
+        if (a[j]) {
+            int b = 31;
+            while (!((a[j] >> b) & 1u)) b--;
+            L = 32 * j + b;
+        }
+    if (L < 0) return 0.0f;
+    uint32_t sb = up ? 0x80000000u : 0u;
+    if (L < 23) return bits_f32(a[0] | sb); /* exact subnormal */
+    uint32_t mant = 0;
+    for (int k = 0; k < 24; k++) mant = (mant << 1) | acc_bit(a, L - k);
+    uint32_t guard = acc_bit(a, L - 24);
+    uint32_t sticky = 0;
+    for (int i = 0; i < L - 24; i++) sticky |= acc_bit(a, i);
+    if (guard && (sticky || (mant & 1u))) mant++;
+    int n = L - 149;
+    if (mant == 0x01000000u) { mant = 0x00800000u; n++; }
+    if (n > 127) return bits_f32(0x7F800000u | sb); /* overflow to +-inf */
+    return bits_f32(((uint32_t)(n + 127) << 23) | (mant & 0x007FFFFFu) | sb);
+}
+
 float cref_kulisch_sum_f32(float *in) {
-    uint32_t acc[11] = {0};
-    for (int i = 0; i < 32768; i++) acc_add(acc, in[i]);
-    int wi = -1;
-    for (int j = 10; j >= 0; j--) if (acc[j]) { wi = j; break; }
-    if (wi < 0) return 0.0f;
-    uint64_t val = ((uint64_t)acc[wi] << 32) | (uint64_t)acc[wi - 1];
-    int lead = 63;
-    while (!((val >> lead) & 1)) lead--;
-    int ex = lead + 32 * (wi - 1) - 149;
-    float mant = (float)(val >> (lead - 23));
-    return ldexpf(mant, ex - 23);
+    uint32_t pos[11] = {0}, neg[11] = {0};
+    for (int i = 0; i < 32768; i++) {
+        uint32_t u = f32_bits(in[i]);
+        if ((u & 0x7FFFFFFFu) == 0) continue;
+        if ((u & 0x7F800000u) == 0x7F800000u) continue;
+        if (u >> 31) acc_add(neg, u & 0x7FFFFFFFu); else acc_add(pos, u);
+    }
+    int c = acc_cmp(pos, neg);
+    if (c > 0) { acc_sub(pos, neg); return acc_round(pos, 0); }
+    if (c < 0) { acc_sub(neg, pos); return acc_round(neg, 1); }
+    return 0.0f;
 }
 
 /* Float radix sort: LSD radix over the order-preserving phi32 key,
