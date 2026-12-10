@@ -44,6 +44,8 @@ TOL = {
     "online_softmax_f32": 1e-4, "softmax_backward_f32": 1e-4,
     "cross_entropy_f32": 1e-4, "adamw_step_f32": 1e-4,
     "histogram_softmax_f32": 1e-4, "sinkhorn_4x4_f32": 1e-4,
+    "gqa_attention_f32": 1e-3, "fused_attn_kv_cache_f32": 1e-3,
+    "rope_backward_f32": 1e-3, "int4_dequant_gemm_f32": 1e-4,
 }
 DEFAULT_TOL = 1e-5  # FUNCTIONS_50.md: elementwise tolerance; overrides below
 # absolute floor for values near zero (relative error is meaningless there)
@@ -54,7 +56,8 @@ POSITIVE = {"p", "prob", "probs", "scale", "mass", "v"}
 KERNEL_POSITIVE = {"sinkhorn_4x4_f32": {"in"}}
 # kernels that mutate their inputs: timed with one call per rep on freshly
 # initialized data (G-B4)
-IN_PLACE = {"sgd_step_f32", "adamw_step_f32", "axpy_f32", "rope_f32"}
+IN_PLACE = {"sgd_step_f32", "adamw_step_f32", "axpy_f32", "rope_f32",
+            "fused_attn_kv_cache_f32", "rope_backward_f32", "fused_residual_rmsnorm_f32"}
 # kernels with a hand-written AVX2 assembly implementation (bench/asm_kernels.c;
 # they are checked against the C reference in tests/test_asm.c)
 ASM_KERNELS = {"dot_f32", "relu_f32", "axpy_f32"}

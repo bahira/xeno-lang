@@ -687,6 +687,202 @@ void cref_xpv4_topk_f32(int *idx, float *score, float *db, float *query) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* 51+  transformer families (issue #18)                              */
+/* ------------------------------------------------------------------ */
+
+void cref_conv2d_f32(float *out, float *in, float *wgt, float *bias) {
+    for (int n = 0; n < 8; n++)
+        for (int o = 0; o < 8; o++)
+            for (int h = 0; h < 14; h++)
+                for (int w = 0; w < 14; w++) {
+                    float acc = bias[o];
+                    for (int c = 0; c < 16; c++)
+                        for (int kh = 0; kh < 3; kh++)
+                            for (int kw = 0; kw < 3; kw++)
+                                acc += in[((n * 16 + c) * 16 + h + kh) * 16 + w + kw] *
+                                       wgt[((o * 16 + c) * 3 + kh) * 3 + kw];
+                    out[((n * 8 + o) * 14 + h) * 14 + w] = acc;
+                }
+}
+
+/* unrolled window: gcc 15.2 miscompiles the loop form at -O3 -mavx2 */
+void cref_maxpool2d_f32(float *out, float *in) {
+    for (int n = 0; n < 8; n++)
+        for (int c = 0; c < 16; c++)
+            for (int h = 0; h < 8; h++)
+                for (int w = 0; w < 8; w++) {
+                    int b = ((n * 16 + c) * 16 + h * 2) * 16 + w * 2;
+                    float m0 = in[b] > in[b + 1] ? in[b] : in[b + 1];
+                    float m1 = in[b + 16] > in[b + 17] ? in[b + 16] : in[b + 17];
+                    out[((n * 16 + c) * 8 + h) * 8 + w] = m0 > m1 ? m0 : m1;
+                }
+}
+
+void cref_batched_gemm_f32(float *C, float *A, float *B) {
+    for (int b = 0; b < 4; b++)
+        for (int i = 0; i < 64; i++) {
+            float acc[64] = {0};
+            for (int k = 0; k < 64; k++) {
+                float aik = A[(b * 64 + i) * 64 + k];
+                for (int j = 0; j < 64; j++) acc[j] += aik * B[(b * 64 + k) * 64 + j];
+            }
+            for (int j = 0; j < 64; j++) C[(b * 64 + i) * 64 + j] = acc[j];
+        }
+}
+
+void cref_gqa_attention_f32(float *O, float *Q, float *K, float *V) {
+    float row[64];
+    for (int h = 0; h < 8; h++) {
+        int kvh = h / 4;
+        for (int i = 0; i < 64; i++) {
+            for (int j = 0; j < 64; j++) {
+                if (j <= i) {
+                    float acc = 0.0f;
+                    for (int d = 0; d < 64; d++)
+                        acc += Q[(h * 64 + i) * 64 + d] * K[(kvh * 64 + j) * 64 + d];
+                    row[j] = acc * 0.125f;
+                } else {
+                    row[j] = -1e30f;
+                }
+            }
+            float m = row[0];
+            for (int j = 1; j < 64; j++) if (row[j] > m) m = row[j];
+            float sum = 0.0f;
+            for (int j = 0; j < 64; j++) {
+                row[j] = expf(row[j] - m);
+                sum += row[j];
+            }
+            for (int d = 0; d < 64; d++) {
+                float acc = 0.0f;
+                for (int j = 0; j < 64; j++) acc += row[j] * V[(kvh * 64 + j) * 64 + d];
+                O[(h * 64 + i) * 64 + d] = acc / sum;
+            }
+        }
+    }
+}
+
+void cref_fused_attn_kv_cache_f32(float *O, float *Q, float *K, float *V,
+                                 float *Kc, float *Vc, int *slot) {
+    float row[128];
+    for (int h = 0; h < 4; h++)
+        for (int t = 0; t < 128; t++) {
+            int p = slot[t];
+            for (int d = 0; d < 64; d++) {
+                Kc[(h * 256 + p) * 64 + d] = K[(h * 128 + t) * 64 + d];
+                Vc[(h * 256 + p) * 64 + d] = V[(h * 128 + t) * 64 + d];
+            }
+            for (int j = 0; j < 128; j++) {
+                if (j <= t) {
+                    int pos = slot[j];
+                    float acc = 0.0f;
+                    for (int d = 0; d < 64; d++)
+                        acc += Q[(h * 128 + t) * 64 + d] * Kc[(h * 256 + pos) * 64 + d];
+                    row[j] = acc * 0.125f;
+                } else {
+                    row[j] = -1e30f;
+                }
+            }
+            float m = row[0];
+            for (int j = 1; j < 128; j++) if (row[j] > m) m = row[j];
+            float sum = 0.0f;
+            for (int j = 0; j < 128; j++) {
+                row[j] = expf(row[j] - m);
+                sum += row[j];
+            }
+            for (int d = 0; d < 64; d++) {
+                float acc = 0.0f;
+                for (int j = 0; j < 128; j++) acc += row[j] * Vc[(h * 256 + slot[j]) * 64 + d];
+                O[(h * 128 + t) * 64 + d] = acc / sum;
+            }
+        }
+}
+
+void cref_int4_dequant_gemm_f32(float *C, float *A, int8_t *Wq, float *scale) {
+    for (int i = 0; i < 64; i++) {
+        float acc[64] = {0};
+        for (int k = 0; k < 128; k++) {
+            float aik = A[i * 128 + k];
+            float sk = scale[k];
+            for (int j = 0; j < 64; j++) {
+                int b = Wq[k * 32 + j / 2];
+                int nib = (j % 2 == 0) ? (b & 15) : ((b >> 4) & 15);
+                acc[j] += aik * ((float)(nib - 8) * sk);
+            }
+        }
+        for (int j = 0; j < 64; j++) C[i * 64 + j] = acc[j];
+    }
+}
+
+void cref_dropout_f32(float *out, float *in, uint32_t *rnd, float p) {
+    float keep = 1.0f - p;
+    for (int i = 0; i < 32768; i++) {
+        float u = (float)(rnd[i] >> 8) * (1.0f / 16777216.0f);
+        out[i] = u >= p ? in[i] / keep : 0.0f;
+    }
+}
+
+void cref_embedding_backward_f32(float *dtable, float *dy, int *tokens) {
+    for (int r = 0; r < 1024; r++)
+        for (int d = 0; d < 64; d++) dtable[r * 64 + d] = 0.0f;
+    for (int t = 0; t < 128; t++) {
+        int tok = tokens[t];
+        for (int d = 0; d < 64; d++) dtable[tok * 64 + d] += dy[t * 64 + d];
+    }
+}
+
+void cref_rope_backward_f32(float *dq, float *dk) {
+    for (int h = 0; h < 4; h++)
+        for (int pos = 0; pos < 128; pos++)
+            for (int d = 0; d < 32; d++) {
+                float ang = (float)pos * powf(10000.0f, -2.0f * (float)d / 64.0f);
+                float c = cosf(ang);
+                float s = sinf(ang);
+                int base = (h * 128 + pos) * 64;
+                float ax = dq[base + d];
+                float ay = dq[base + d + 32];
+                dq[base + d] = ax * c + ay * s;
+                dq[base + d + 32] = -ax * s + ay * c;
+                float kx = dk[base + d];
+                float ky = dk[base + d + 32];
+                dk[base + d] = kx * c + ky * s;
+                dk[base + d + 32] = -kx * s + ky * c;
+            }
+}
+
+void cref_fused_residual_rmsnorm_f32(float *out, float *res, float *x, float *gamma) {
+    for (int r = 0; r < 256; r++) {
+        float *rr = res + r * 128;
+        float *xr = x + r * 128;
+        float *o = out + r * 128;
+        for (int c = 0; c < 128; c++) rr[c] += xr[c];
+        float s = 0.0f;
+        for (int c = 0; c < 128; c++) s += rr[c] * rr[c];
+        float inv = 1.0f / sqrtf(s / 128.0f + 1e-6f);
+        for (int c = 0; c < 128; c++) o[c] = rr[c] * inv * gamma[c];
+    }
+}
+
+static void top16_insert(int *idx, float *val, float v, int i) {
+    if (!(v > val[15])) return;
+    int j = 15;
+    while (j > 0 && val[j - 1] < v) {
+        val[j] = val[j - 1];
+        idx[j] = idx[j - 1];
+        j--;
+    }
+    val[j] = v;
+    idx[j] = i;
+}
+
+void cref_top_k16_f32(int *idx, float *val, float *in) {
+    for (int t = 0; t < 16; t++) {
+        val[t] = -INFINITY;
+        idx[t] = -1;
+    }
+    for (int i = 0; i < 32768; i++) top16_insert(idx, val, in[i], i);
+}
+
 void cref_histogram_softmax_f32(float *out, float *in) {
     float lo = in[0];
     float hi = in[0];
