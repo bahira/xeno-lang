@@ -599,6 +599,10 @@ MATH3 = {"fma", "clamp"}
 SPEAR1 = {"softplus", "mish", "normcdf", "huber", "smoothstep", "smootherstep", "lorentz"}
 SPEAR2 = {"swiglu"}
 FAST1 = {"exp_fast", "tanh_fast", "silu_fast", "gelu_fast", "sigmoid_fast"}
+# Names a user function cannot take: they would collide with runtime symbols.
+RESERVED_FNS = MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | {
+    "min", "max", "select", "bits_f32", "from_bits_f32", "lcg_next", "popcount",
+}
 
 
 def is_float(t: Type) -> bool:
@@ -689,7 +693,12 @@ class Checker:
                 self.consts[d.name] = self.eval_const(d.expr)
         for d in self.prog.decls:
             if isinstance(d, Fn):
+                if d.name in RESERVED_FNS:
+                    raise XLError(f"function name {d.name!r} is reserved by the runtime")
                 params = [(p.name, self.resolve(p.type_ref)) for p in d.params]
+                for pname, pt in params:
+                    if pt.base == "void":
+                        raise XLError(f"{d.name}: parameter {pname!r} cannot be void")
                 ret = self.resolve(d.ret) if d.ret else Type("void")
                 if d.name in self.fns:
                     raise XLError(f"duplicate function {d.name!r}")
@@ -851,12 +860,28 @@ class Checker:
             b = self.infer(e.right, env)
             if a.is_array or b.is_array:
                 raise XLError("arrays cannot be used directly in arithmetic; index them")
-            if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+            op = e.op
+            if op in ("&&", "||"):
                 t = Type("bool")
-            elif is_float(a) or is_float(b):
-                t = Type("f64") if "f64" in (a.base, b.base) else Type("f32")
-            else:
+            elif op in ("==", "!="):
+                if a.base != b.base and not (is_num(a) and is_num(b)):
+                    raise XLError(f"cannot compare {a} with {b}")
+                t = Type("bool")
+            elif op in ("<", "<=", ">", ">="):
+                if not (is_num(a) and is_num(b)):
+                    raise XLError(f"cannot compare {a} with {b}")
+                t = Type("bool")
+            elif op == "%" or op in ("&", "|", "^", "<<", ">>"):
+                if not (is_int(a) and is_int(b)):
+                    raise XLError(f"'{op}' needs integers, got {a} and {b}")
                 t = a if is_int(a) else b
+            else:  # + - * /
+                if not (is_num(a) and is_num(b)):
+                    raise XLError(f"'{op}' needs numbers, got {a} and {b}")
+                if is_float(a) or is_float(b):
+                    t = Type("f64") if "f64" in (a.base, b.base) else Type("f32")
+                else:
+                    t = a if is_int(a) else b
         elif isinstance(e, Ternary):
             self.infer(e.cond, env)
             a = self.infer(e.a, env)
@@ -901,6 +926,8 @@ class Checker:
                     arrays.append((pname, arg))
                 elif at.is_array:
                     raise XLError(f"{e.name}({pname}): expected scalar, got {at}")
+                elif not ((is_num(at) and is_num(pt)) or at.base == pt.base):
+                    raise XLError(f"{e.name}({pname}): expected {pt}, got {at}")
             # every array parameter is `restrict`: two arguments aliasing the
             # same memory would be undefined behaviour
             for i in range(len(arrays)):
@@ -934,39 +961,45 @@ class Checker:
         if e.name in ("min", "max"):
             if n != 2:
                 raise XLError(f"{e.name}: expected 2 args")
-            a = self.infer(e.args[0], env)
-            b = self.infer(e.args[1], env)
+            a = self.scalar(e.args[0], env, e.name)
+            b = self.scalar(e.args[1], env, e.name)
             if is_float(a) or is_float(b):
                 return Type("f64") if "f64" in (a.base, b.base) else Type("f32")
             return a
         if e.name == "select":
             if n != 3:
                 raise XLError("select: expected 3 args")
-            self.infer(e.args[0], env)
-            a = self.infer(e.args[1], env)
-            self.infer(e.args[2], env)
+            self.scalar(e.args[0], env, "select")
+            a = self.scalar(e.args[1], env, "select")
+            self.scalar(e.args[2], env, "select")
             return a
         if e.name == "bits_f32":
             if n != 1:
                 raise XLError("bits_f32: expected 1 arg")
-            self.infer(e.args[0], env)
+            self.scalar(e.args[0], env, "bits_f32")
             return Type("u32")
         if e.name == "from_bits_f32":
             if n != 1:
                 raise XLError("from_bits_f32: expected 1 arg")
-            self.infer(e.args[0], env)
+            self.scalar(e.args[0], env, "from_bits_f32")
             return Type("f32")
         if e.name == "lcg_next":
             if n != 1:
                 raise XLError("lcg_next: expected 1 arg")
-            self.infer(e.args[0], env)
+            self.scalar(e.args[0], env, "lcg_next")
             return Type("u32")
         if e.name == "popcount":
             if n != 1:
                 raise XLError("popcount: expected 1 arg")
-            self.infer(e.args[0], env)
+            self.scalar(e.args[0], env, "popcount")
             return Type("i32")
         raise XLError(f"unknown function {e.name!r}")
+
+    def scalar(self, e: Node, env: dict[str, Type], what: str) -> Type:
+        t = self.infer(e, env)
+        if t.is_array:
+            raise XLError(f"{what}: expected a scalar, got {t}")
+        return t
 
 
 def collect_names(node: Any) -> set[str]:
@@ -1215,6 +1248,10 @@ class Codegen:
             for d in base_ty.dims[k + 1:]:
                 stride *= d
             idx = self.expr(ix)
+            # normalize to size_t: a signed index would otherwise do signed
+            # pointer arithmetic (constant indices are checked non-negative)
+            if not isinstance(ix, Num) and not (ix.ty and ix.ty.base == "usize"):
+                idx = f"(size_t)({idx})"
             terms.append(idx if stride == 1 else f"({idx})*{stride}")
         off = " + ".join(terms) if terms else "0"
         return ptr, off, base_ty.dims[len(e.indices):]

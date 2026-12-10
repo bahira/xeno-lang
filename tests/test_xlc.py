@@ -167,6 +167,33 @@ fn g(a: f32[4], b: f32[4]) -> f32 { return a[0] + b[0] }
 fn h(x: f32[4], y: f32[4]) -> f32 { return g(x, y) }
 """)
 
+    def test_operator_operand_types(self):
+        for src in ("fn f(a: f32, b: f32) -> f32 { return a % b }",
+                    "fn f(a: f32, b: f32) -> f32 { return a & b }",
+                    "fn f(a: bool, b: bool) -> bool { return a + b }"):
+            with self.assertRaises(xlc.XLError):
+                compile_src(src)
+
+    def test_scalar_only_builtins(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("fn f(a: f32[4]) -> f32 { return min(a, a) }")
+
+    def test_reserved_function_name(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("fn sqrt(x: f32) -> f32 { return x }")
+
+    def test_void_param(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("fn f(x: void) { }")
+
+    def test_call_argument_type(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("fn g(x: i32) -> i32 { return x }\nfn f(b: bool) -> i32 { return g(b) }")
+
+    def test_index_normalized_to_usize(self):
+        code, _ = compile_src("fn f(a: f32[4], i: i32) -> f32 { return a[i] }")
+        self.assertIn("(size_t)(i)", code)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32
