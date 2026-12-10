@@ -1,8 +1,8 @@
 # XL v0.1 - Xeno-AI Language reference
 
 XL is a statically shaped, fast-math array language that compiles to C99.
-Everything is a scalar or a flat row-major array. There is no heap, no struct,
-no string, no closure, no exception.
+Everything is a scalar, a flat row-major array, or a fixed-size record. There
+is no heap, no string, no closure, no exception.
 
 ## 1. Source shape
 
@@ -22,8 +22,8 @@ fn helper(a: f32[N], b: f32[N]) -> f32 { ... }   // internal, static inline
 
 - Statements are separated by whitespace; `;` is accepted and ignored.
 - `//` and `/* */` comments.
-- Declarations: `const name: type = const_expr`, `fn`, and `extern fn` (a C
-  function declared elsewhere: emitted verbatim and callable directly).
+- Declarations: `const name: type = const_expr`, `struct`, `fn`, and `extern fn`
+  (a C function declared elsewhere: emitted verbatim and callable directly).
 - Attributes: `@export` (emits `xl_<name>` with external linkage and adds the
   function to the manifest), `@inline` (accepted, ignored). Any other
   attribute is a compile error.
@@ -45,18 +45,72 @@ fn gemv(y: f32[256], A: f32[256][256], x: f32[256]) -> void {
 }
 ```
 
-- Parameters: arrays become `T *restrict`, scalars become `T`.
-- `let` locals: scalars or fixed-size arrays. Locals are zero-initialized
-  (`let t: f32[64]` gives sixty-four zeros; `let t: f32[64] = 1.0` fills 1.0;
-  `let t: f32[4] = [1.0, 2.0, 3.0, 4.0]` initializes element by element).
-- No array return. Mutate an out parameter instead.
+- Parameters: arrays become `T *restrict`, scalars and records become `T`,
+  `&T` becomes `T *`.
+- `let` locals: scalars, fixed-size arrays or records. Locals are
+  zero-initialized (`let t: f32[64]` gives sixty-four zeros; `let t: f32[64] = 1.0`
+  fills 1.0; `let t: f32[4] = [1.0, 2.0, 3.0, 4.0]` initializes element by
+  element; `let p: Vec2` gives an all-zero record).
+- No array return. Mutate an out parameter instead. Records may be returned by
+  value.
 - No global mutable state.
+
+### Structs (record types)
+
+```xl
+struct Vec2 { x: f32 y: f32 }
+
+struct Particle {
+  pos: Vec2        // nested record
+  vel: Vec2
+  mass: f32
+  history: f32[4]  // an array field
+}
+```
+
+- A `struct` is a named, fixed-size record. Fields are `name: type`, separated
+  by whitespace, `,` or `;`.
+- A struct may only name a struct declared **earlier** in the file. Every
+  record is therefore a complete C type, and recursive records are impossible
+  (a struct cannot contain itself, directly or through another struct).
+- `T` is a value: parameters and returns pass it by value, `let p: T` copies,
+  `p = q` copies, `ps[i] = p` copies into an array element, and C struct
+  assignment copies array fields too.
+- `&T` is a pointer to `T`. It is created with `&lvalue` (`&p`, `&a[i]`,
+  `&p.pos`) and is meant for mutation:
+  `fn bump(p: &Vec2) { p.x += 1.0 }` then `bump(&v)`. Field access through a
+  pointer auto-dereferences (`p.x` emits `p->x`).
+- Arrays of records work like any other array: `Particle[4]` is a parameter of
+  type `Particle *restrict`, and `let ps: Particle[4]` is zero-initialized.
+- There are no struct literals: build a record with `let p: T` (all zero) plus
+  field assignments, or return it from a function. There are no methods,
+  generics, unions or inheritance.
+- Codegen: each declaration becomes `typedef struct T { ... } T;`, so the
+  generated C uses plain C structs.
+
+Struct checking rules:
+
+- Field access requires a record. `x.field` on a scalar, on a whole array
+  (index it first: `a[i].field`) or an unknown field is a compile error.
+- Records are not numbers: arithmetic, bitwise, ordering, logical operators,
+  ternary, math builtins and compound assignment reject them. `==`/`!=` is
+  only allowed on pointers to records, not on record values (C has no struct
+  equality).
+- `&` needs an lvalue and cannot take a whole array; pointer-to-pointer and
+  pointer-to-array types are not supported. A pointer local is declared like
+  any other: `let q: &Vec2 = &v` (emits `Vec2 *q = &(v);`).
+- Casts of records or pointers are rejected (only numeric casts exist).
+- A variable may not have the same name as a struct type (the C typedef would
+  be hidden), and a struct needs at least one field.
+- A record argument matches a record parameter exactly (same name, no pointer
+  mismatch); an array of records matches an array parameter of the same shape.
 
 ## 3. Statements
 
 `let`, assignment (`= += -= *= /= %= &= |= ^= <<= >>=`), `for i in a..b`,
 `while`, `if`/`else if`/`else`, `return`, `break`, `continue`, expression
-statements.
+statements. Assignment targets are variables, array elements and record fields
+(`p.x = ...`, `a[i].field += ...`); compound assignment is numeric only.
 
 `for i in a..b` is `i: usize`, ascending by one, `a` inclusive, `b` exclusive.
 The bounds must be integers, the end bound is evaluated once, and the loop
@@ -69,6 +123,9 @@ variable is read-only.
 - Calls to user functions and to builtins.
 - Indexing `a[i]`, `m[i, j]`, `t[i, j, k]` (a prefix of the dimensions yields a
   sub-array pointer, which can be passed to a function).
+- Field access `p.x`, `p.pos.x` (nested). Through a pointer the access
+  auto-dereferences: `p.x` with `p: &Vec2` is `p->x` in C.
+- Address-of `&p`, `&a[i]`, `&p.pos` (lvalues only, no whole array).
 - Casts: `f32(x)`, `i32(x)`, `u32(x)`, `u64(x)`, `u16(x)`, `i8(x)`, `usize(x)`,
   `bool(x)`, ... (C numeric conversion, not a bit reinterpretation).
 - Literals: decimal, float (`1.0`, `1e-3`), hexadecimal (`0x7F800000`),
