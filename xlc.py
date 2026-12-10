@@ -32,6 +32,15 @@ KEYWORDS = {
     "continue", "const", "true", "false",
 }
 
+# Names XL would emit verbatim into C, so they cannot be identifiers.
+C_KEYWORDS = {
+    "auto", "bool", "break", "case", "char", "continue", "default", "do",
+    "double", "else", "enum", "extern", "false", "float", "for", "goto", "if",
+    "inline", "int", "long", "register", "restrict", "return", "short", "signed",
+    "sizeof", "static", "struct", "switch", "true", "typedef", "union",
+    "unsigned", "void", "volatile", "while",
+}
+
 BASE_TYPES = {
     "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
     "usize", "bool", "void",
@@ -333,6 +342,8 @@ class Parser:
         tok = self.peek()
         if tok.kind != "id":
             raise XLError(f"line {tok.line}: expected identifier, got {tok.val!r}")
+        if tok.val in C_KEYWORDS and tok.val not in BASE_TYPES:
+            raise XLError(f"line {tok.line}: {tok.val!r} is a C keyword")
         self.i += 1
         return tok.val
 
@@ -594,29 +605,45 @@ def is_num(t: Type) -> bool:
     return is_float(t) or is_int(t)
 
 
+def num_is_float(raw: str) -> bool:
+    """A numeric literal is a float only if it is decimal with a dot or exponent.
+
+    Hex/binary/octal literals can contain 'e' (0x1e, 0xFE): they are integers."""
+    r = raw.lower()
+    if r.startswith(("0x", "0b", "0o")):
+        return False
+    return "." in r or "e" in r
+
+
 class Checker:
     def __init__(self, prog: Program):
         self.prog = prog
         self.consts: dict[str, int] = {}
         self.fns: dict[str, tuple[list[tuple[str, Type]], Type]] = {}
         self.current_ret = Type("void")
+        self.loop_depth = 0
 
     def eval_const(self, e: Node) -> int:
         if isinstance(e, Num):
-            return int(float(e.raw)) if ("." in e.raw or "e" in e.raw.lower()) else int(e.raw, 0)
+            return int(float(e.raw)) if num_is_float(e.raw) else int(e.raw, 0)
         if isinstance(e, Ident):
             if e.name not in self.consts:
                 raise XLError(f"unknown constant {e.name!r}")
             return self.consts[e.name]
         if isinstance(e, Un):
             v = self.eval_const(e.expr)
-            return -v if e.op == "-" else v
+            return {"-": -v, "~": ~v, "!": int(not v)}.get(e.op, v)
         if isinstance(e, Bin):
             a, b = self.eval_const(e.left), self.eval_const(e.right)
-            return {
-                "+": a + b, "-": a - b, "*": a * b,
-                "/": a // b if b else 0, "%": a % b if b else 0,
-            }[e.op]
+            if e.op in ("/", "%") and b == 0:
+                raise XLError("division by zero in a constant expression")
+            ops = {
+                "+": a + b, "-": a - b, "*": a * b, "/": a // b, "%": a % b,
+                "<<": a << b, ">>": a >> b, "&": a & b, "|": a | b, "^": a ^ b,
+            }
+            if e.op not in ops:
+                raise XLError(f"operator {e.op!r} is not supported in a constant expression")
+            return ops[e.op]
         if isinstance(e, Cast):
             return self.eval_const(e.expr)
         raise XLError("constant expression required")
@@ -660,16 +687,15 @@ class Checker:
             raise XLError(f"{fn.name}: missing return of {ret}")
 
     def returns(self, b: Block) -> bool:
+        """True only if every path through this block ends in a return."""
         for s in b.stmts:
             if isinstance(s, Return):
                 return True
-            if isinstance(s, If):
-                if s.otherwise is not None:
-                    o = s.otherwise
-                    if isinstance(o, Block) and self.returns(o):
-                        return True
-                    if isinstance(o, If) and self.returns(Block([o])):
-                        return True
+            if isinstance(s, If) and s.otherwise is not None:
+                o = s.otherwise
+                ob = o if isinstance(o, Block) else Block([o])
+                if self.returns(s.then) and self.returns(ob):
+                    return True
         return False
 
     def check_block(self, b: Block, env: dict[str, Type]) -> None:
@@ -678,13 +704,22 @@ class Checker:
 
     def check_stmt(self, s: Node, env: dict[str, Type]) -> None:
         if isinstance(s, Let):
+            if s.name in env:
+                raise XLError(f"let {s.name}: already declared in this scope")
             if s.type_ref is not None:
                 t = self.resolve(s.type_ref)
+                if t.base == "void":
+                    raise XLError(f"let {s.name}: cannot declare a void value")
                 if s.expr is not None:
                     et = self.infer(s.expr, env)
                     if t.is_array:
-                        if not et.is_array and not is_num(et):
+                        if et.is_array:
+                            if et.dims != t.dims or et.base != t.base:
+                                raise XLError(f"let {s.name}: cannot copy {et} into {t}")
+                        elif not is_num(et):
                             raise XLError(f"let {s.name}: expected array or scalar fill")
+                    elif et.is_array:
+                        raise XLError(f"let {s.name}: cannot assign array {et} to scalar {t}")
                     elif et != t and not (is_num(et) and is_num(t)):
                         raise XLError(f"let {s.name}: {et} vs {t}")
                 env[s.name] = t
@@ -694,9 +729,16 @@ class Checker:
             t = self.infer(s.expr, env)
             if t.is_array:
                 raise XLError(f"let {s.name}: array needs an explicit type")
+            if t.base == "void":
+                raise XLError(f"let {s.name}: cannot bind a void value")
             env[s.name] = t
             return
         if isinstance(s, Assign):
+            if isinstance(s.target, Ident):
+                if s.target.name not in env:
+                    raise XLError(f"cannot assign to {s.target.name!r}")
+            elif not isinstance(s.target, Index):
+                raise XLError("assignment target is not an lvalue")
             tt = self.infer(s.target, env)
             et = self.infer(s.expr, env)
             if tt.is_array:
@@ -709,14 +751,22 @@ class Checker:
             self.infer(s.end, env)
             inner = dict(env)
             inner[s.var] = Type("usize")
+            self.loop_depth += 1
             self.check_block(s.body, inner)
+            self.loop_depth -= 1
             return
         if isinstance(s, While):
-            self.infer(s.cond, env)
+            c = self.infer(s.cond, env)
+            if c.is_array:
+                raise XLError("while condition must be a scalar")
+            self.loop_depth += 1
             self.check_block(s.body, dict(env))
+            self.loop_depth -= 1
             return
         if isinstance(s, If):
-            self.infer(s.cond, env)
+            c = self.infer(s.cond, env)
+            if c.is_array:
+                raise XLError("if condition must be a scalar")
             self.check_block(s.then, dict(env))
             if s.otherwise is not None:
                 if isinstance(s.otherwise, If):
@@ -731,10 +781,15 @@ class Checker:
                     raise XLError("return with value in void function")
                 if t.is_array:
                     raise XLError("cannot return an array")
+                if t.base != self.current_ret.base and not (
+                        is_num(t) and is_num(self.current_ret)):
+                    raise XLError(f"return {t} from a function declared {self.current_ret}")
             elif self.current_ret.base != "void":
                 raise XLError(f"return needs {self.current_ret}")
             return
         if isinstance(s, (Break, Continue)):
+            if self.loop_depth == 0:
+                raise XLError(f"{type(s).__name__.lower()} outside a loop")
             return
         if isinstance(s, ExprStmt):
             self.infer(s.expr, env)
@@ -743,7 +798,7 @@ class Checker:
 
     def infer(self, e: Node, env: dict[str, Type]) -> Type:
         if isinstance(e, Num):
-            t = Type("f32") if ("." in e.raw or "e" in e.raw.lower()) else Type("i32")
+            t = Type("f32") if num_is_float(e.raw) else Type("i32")
         elif isinstance(e, BoolLit):
             t = Type("bool")
         elif isinstance(e, Ident):
@@ -787,10 +842,14 @@ class Checker:
                 raise XLError("indexing a non-array")
             if len(e.indices) > len(bt.dims):
                 raise XLError(f"too many indices for {bt}")
-            for ix in e.indices:
+            for k, ix in enumerate(e.indices):
                 it = self.infer(ix, env)
-                if it.is_array or not (is_int(it) or it.base in ("f32", "f64")):
+                if it.is_array or not is_int(it):
                     raise XLError("index must be an integer")
+                if isinstance(ix, Num):
+                    v = int(float(ix.raw)) if num_is_float(ix.raw) else int(ix.raw, 0)
+                    if v < 0 or v >= bt.dims[k]:
+                        raise XLError(f"index {v} out of bounds for dimension {bt.dims[k]}")
             t = Type(bt.base, bt.dims[len(e.indices):])
         else:
             raise XLError(f"unhandled expression {type(e).__name__}")
@@ -1017,11 +1076,16 @@ class Codegen:
         self.ind -= 1
 
     def is_zero(self, e: Node) -> bool:
-        return isinstance(e, Num) and float(e.raw) == 0.0
+        if not isinstance(e, Num):
+            return False
+        try:
+            return (float(e.raw) if num_is_float(e.raw) else int(e.raw, 0)) == 0
+        except ValueError:
+            return False
 
     def expr(self, e: Node) -> str:
         if isinstance(e, Num):
-            if ("." in e.raw or "e" in e.raw.lower()) and e.ty and e.ty.base == "f32":
+            if num_is_float(e.raw) and e.ty and e.ty.base == "f32":
                 return e.raw + "f"
             return e.raw
         if isinstance(e, BoolLit):
@@ -1155,6 +1219,12 @@ def main(argv: list[str]) -> int:
     except XLError as ex:
         print(f"xlc: error: {ex}", file=sys.stderr)
         return 1
+    except OSError as ex:
+        print(f"xlc: error: {ex}", file=sys.stderr)
+        return 1
+    except Exception as ex:  # never leak a traceback on bad input
+        print(f"xlc: internal error: {type(ex).__name__}: {ex}", file=sys.stderr)
+        return 2
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(code)
     if args.manifest:

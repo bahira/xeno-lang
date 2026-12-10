@@ -86,6 +86,46 @@ fn f(a: f32[N]) -> f32 { return a[0] }
 fn g(a: f32[8]) -> f32 { return f(a) }
 """)
 
+    def test_hex_literal_with_e_digit(self):
+        # 0x1e is 30, not a float literal: it must not gain an 'f' suffix
+        code, _ = compile_src("""
+fn f() -> i32 { let a: i32 = 0x1e return a }
+""")
+        self.assertIn("0x1e;", code)
+        self.assertNotIn("0x1ef", code)
+
+    def test_const_eval_bitwise_and_hex(self):
+        code, _ = compile_src("""
+const N: usize = 1 << 4
+const H: usize = 0xE
+fn f(x: f32[N]) -> f32 { let t: f32[H] = 0x0 return t[0] + x[0] }
+""")
+        self.assertIn("float t[14]", code)
+
+    def test_array_copy_shape_mismatch(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("""
+const N: usize = 4
+fn f(x: f32[2]) -> f32 { let t: f32[N] = x return t[0] }
+""")
+
+    def test_returns_requires_both_branches(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("""
+fn f(x: f32) -> f32 {
+  if x > 0.0 { let y: f32 = 1.0 } else { return 2.0 }
+}
+""")
+
+    def test_no_traceback_on_missing_file(self):
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "xlc.py"), "nope_does_not_exist.xl",
+             "-o", os.path.join(tempfile.gettempdir(), "nope.c")],
+            capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("xlc: error:", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32
