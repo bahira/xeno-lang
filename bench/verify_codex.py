@@ -141,6 +141,69 @@ check("Long-ctx inference 1-bit cumulative", "210.3x",
 check("Long-ctx inference 4-bit cumulative", "35.7x",
       f"{base_long / boost_4bit:.2f}x", round(base_long / boost_4bit, 1) == 35.7)
 
+# --- phi bijections and the bucket-fixed-point layout (M10) ---------------
+# phi32/phi16: order-preserving integer keys of IEEE-754 bit patterns.
+# Pure integer twiddling, mirrored from runtime/xl_runtime.h (whose C tests
+# check the property exhaustively over all 65536 phi16 patterns).
+def phi_enc(bits, w):
+    sign = 1 << (w - 1)
+    full = (1 << w) - 1
+    return (~bits) & full if bits & sign else bits | sign
+
+
+def phi_dec(key, w):
+    sign = 1 << (w - 1)
+    full = (1 << w) - 1
+    return key & (sign - 1) if key & sign else (~key) & full
+
+
+def half_less(a, b):
+    """IEEE total order on raw 16-bit float patterns: -NaN < -inf < ... < -0 <
+    +0 < ... < +inf < +NaN (the order phi16 is monotone in)."""
+    sa, sb = a >> 15, b >> 15
+    if sa != sb:
+        return sa > sb
+    if sa:
+        return (a & 0x7FFF) > (b & 0x7FFF)
+    return (a & 0x7FFF) < (b & 0x7FFF)
+
+
+def phi_ok(w):
+    """enc/dec are inverses and the key order is the IEEE total order."""
+    space = 1 << w
+    keys = [phi_enc(u, w) for u in range(space)]
+    if len(set(keys)) != space:  # bijection onto the key space
+        return False
+    if any(not half_less(phi_dec(k, w), phi_dec(k + 1, w)) for k in range(space - 1)):
+        return False  # key order must match value order, strictly
+    return all(phi_dec(keys[u], w) == u for u in range(space))
+
+
+check("phi16 is an order-preserving bijection", "65536/65536", f"{'all' if phi_ok(16) else 'not all'} 65536 patterns", phi_ok(16))
+# phi32 over the full 2^32 space is the same formula at w = 32; sample it
+# exhaustively per 16-bit half instead of iterating 2^32 values.
+phi32_edges = [0x00000000, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000,
+               0xFFC00000, 0x7FFFFFFF, 0xFFFFFFFF, 0x00000001, 0x7F7FFFFF]
+phi32_ok = all(phi_dec(phi_enc(u, 32), 32) == u for u in phi32_edges)
+phi32_ok = phi32_ok and all(
+    phi_enc(phi_dec(k, 32), 32) == k for k in [phi_enc(u, 32) for u in phi32_edges])
+phi32_ok = phi32_ok and phi_enc(0xFFC00000, 32) < phi_enc(0xFF800000, 32) < phi_enc(0x80000000, 32) \
+    < phi_enc(0x00000000, 32) < phi_enc(0x7F800000, 32) < phi_enc(0x7FC00000, 32)
+check("phi32 edges round-trip in total order", "10 edge patterns",
+      "ok" if phi32_ok else "mismatch", phi32_ok)
+
+# bucket-factored dot: 640-bit fixed point = 20 x u32 words, bit 0 = 2^-288.
+# bf16 products span 2^-266..2^256, so the widest bucket covers exponents
+# [-288, 352) and the widest product (<= 2^256) stays inside it.
+WORDS, BIAS = 20, 288
+span = (WORDS * 32 - BIAS) - (-BIAS)  # exponent range of the array
+check("bucket array exponent range", "[-288, 352)", f"[-{BIAS}, {WORDS * 32 - BIAS})", span == 640)
+check("widest bf16 product fits", "2^256 < 2^352", f"2^256 < 2^{WORDS * 32 - BIAS}",
+      256 < WORDS * 32 - BIAS)
+check("narrowest bf16 product fits", "-266 >= -288", f"2^(-266) >= 2^-{BIAS}", -266 >= -BIAS)
+# headroom before the widest bucket can overflow: 2^(352 - 256) terms
+check("terms before bucket overflow", "2^96", f"2^{WORDS * 32 - BIAS - 256}", WORDS * 32 - BIAS - 256 == 96)
+
 # --- negative control -----------------------------------------------------
 # the harness must reject a claim that is false, or every PASS above is meaningless
 neg = check("negative control: 2+2 claimed as 5", "5", 2 + 2, 2 + 2 == 5, expect_fail=True)

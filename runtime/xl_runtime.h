@@ -30,6 +30,26 @@
 static inline uint32_t xl_bits_f32(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 static inline float xl_from_bits_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
 
+/* ---- deterministic IEEE-754 bijections (phi) ----
+ * phi maps a float bit pattern to an order-preserving integer key: key order
+ * is the IEEE total order (-NaN < -inf < finite < -0 < +0 < finite < +inf <
+ * +NaN). Negative patterns are complemented, positive ones keep their bits and
+ * get the top bit set. It is a bijection on the full w-bit pattern space, so
+ * dec(enc(x)) == x and enc(dec(k)) == k. Pure integer twiddling, no FPU.
+ */
+static inline uint32_t xl_phi32_enc(uint32_t bits) {
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+static inline uint32_t xl_phi32_dec(uint32_t key) {
+    return (key & 0x80000000u) ? (key & 0x7FFFFFFFu) : ~key;
+}
+static inline uint16_t xl_phi16_enc(uint16_t bits) {
+    return (uint16_t)((bits & 0x8000u) ? (uint16_t)~bits : (uint16_t)(bits | 0x8000u));
+}
+static inline uint16_t xl_phi16_dec(uint16_t key) {
+    return (uint16_t)((key & 0x8000u) ? (uint16_t)(key & 0x7FFFu) : (uint16_t)~key);
+}
+
 /* ---- deterministic PRNG (Numerical Recipes LCG) ---- */
 static inline uint32_t xl_lcg_next(uint32_t s) { return s * 1664525u + 1013904223u; }
 
@@ -253,6 +273,148 @@ static inline float xl_rt_acc_sum_f32(float *x, size_t n) {
     xl_rt_acc_f32 acc = {0.0};
     for (size_t i = 0; i < n; ++i) xl_rt_acc_add_f32(&acc, x[i]);
     return xl_rt_acc_value_f32(&acc);
+}
+
+/* ---- bucket-factored exact dot (bf16 operands) ----
+ * A bf16 is the top 16 bits of an f32 (1 sign, 8 exponent, 7 mantissa). The
+ * product of two bf16 values is m_a*m_b * 2^(e_a+e_b) with an integer mantissa
+ * of at most 16 bits. Each product is scattered by exponent into a 640-bit
+ * fixed-point accumulator made of 20 32-bit buckets (bit 0 = 2^-288), one
+ * unsigned accumulator per sign. Integer addition is associative and
+ * commutative, so the terms may be split over any number of chunks/threads
+ * and the partial accumulators merged afterwards: the result is bit-identical
+ * for 1 thread or 8 (see xl_bucket_acc_merge). The final value is the exact
+ * sum rounded once to f32 (nearest, ties to even).
+ *
+ * Range: the widest bucket covers exponents [-288, 352); bf16 products span
+ * 2^-266 .. 2^256, so up to 2^96 terms cannot overflow it.
+ * Contract: finite bf16 patterns. inf/NaN patterns (exponent 255) are ignored,
+ * as kulisch_sum_f32 does - a fixed-point accumulator cannot represent them.
+ */
+#define XL_BUCKET_WORDS 20
+#define XL_BUCKET_BIAS 288  /* bit 0 of a bucket word is 2^-288 */
+
+typedef struct {
+    uint32_t pos[XL_BUCKET_WORDS];
+    uint32_t neg[XL_BUCKET_WORDS];
+} xl_bucket_acc;
+
+static inline void xl_bucket_acc_init(xl_bucket_acc *acc) {
+    memset(acc, 0, sizeof *acc);
+}
+
+static inline uint32_t xl_bucket_bit(const uint32_t *w, int i) {
+    if (i < 0) return 0;
+    return (w[i >> 5] >> (uint32_t)(i & 31)) & 1u;
+}
+
+/* w += m * 2^p, m <= 2^16, p within the bucket range */
+static inline void xl_bucket_mag_add(uint32_t *w, uint32_t m, int p) {
+    size_t i = (size_t)(p >> 5);
+    unsigned off = (unsigned)(p & 31);
+    uint64_t v = (uint64_t)m << off;
+    uint64_t t = (uint64_t)w[i] + (uint32_t)v;
+    w[i] = (uint32_t)t;
+    uint32_t add = (uint32_t)(v >> 32) + (uint32_t)(t >> 32);
+    for (size_t j = i + 1; add && j < XL_BUCKET_WORDS; ++j) {
+        uint32_t old = w[j];
+        w[j] = old + add;
+        add = (w[j] < old) ? 1u : 0u;
+    }
+}
+
+/* acc += a * b for bf16 bit patterns a and b */
+static inline void xl_bucket_acc_add_bf16(xl_bucket_acc *acc, uint16_t a, uint16_t b) {
+    uint32_t ea = (a >> 7) & 0xFFu, eb = (b >> 7) & 0xFFu;
+    uint32_t ma = a & 0x7Fu, mb = b & 0x7Fu;
+    if (ea == 0xFFu || eb == 0xFFu) return;  /* inf/NaN: outside the contract */
+    if (ea == 0) { if (ma == 0) return; } else ma |= 0x80u;
+    if (eb == 0) { if (mb == 0) return; } else mb |= 0x80u;
+    /* value = m * 2^(e): subnormals use the exponent-1 slot (2^-133) */
+    int e = (int)(ea ? ea : 1u) + (int)(eb ? eb : 1u) - 268;
+    uint32_t *w = ((a ^ b) & 0x8000u) ? acc->neg : acc->pos;
+    xl_bucket_mag_add(w, ma * mb, e + XL_BUCKET_BIAS);
+}
+
+static inline void xl_bucket_words_add(uint32_t *dst, const uint32_t *src) {
+    uint32_t carry = 0;
+    for (size_t i = 0; i < XL_BUCKET_WORDS; ++i) {
+        uint64_t t = (uint64_t)dst[i] + src[i] + carry;
+        dst[i] = (uint32_t)t;
+        carry = (uint32_t)(t >> 32);
+    }
+}
+
+/* dst += src; associative, so merge order does not matter */
+static inline void xl_bucket_acc_merge(xl_bucket_acc *dst, const xl_bucket_acc *src) {
+    xl_bucket_words_add(dst->pos, src->pos);
+    xl_bucket_words_add(dst->neg, src->neg);
+}
+
+static inline int xl_bucket_words_cmp(const uint32_t *a, const uint32_t *b) {
+    for (size_t j = XL_BUCKET_WORDS; j-- > 0; )
+        if (a[j] != b[j]) return a[j] > b[j] ? 1 : -1;
+    return 0;
+}
+
+/* dst = a - b, requires a >= b */
+static inline void xl_bucket_words_sub(uint32_t *dst, const uint32_t *a, const uint32_t *b) {
+    uint32_t borrow = 0;
+    for (size_t i = 0; i < XL_BUCKET_WORDS; ++i) {
+        uint64_t t = (uint64_t)a[i] - b[i] - borrow;
+        dst[i] = (uint32_t)t;
+        borrow = (uint32_t)((t >> 32) & 1u);
+    }
+}
+
+/* exact accumulator value -> f32, one round to nearest even */
+static inline float xl_bucket_acc_value(const xl_bucket_acc *acc) {
+    int cmp = xl_bucket_words_cmp(acc->pos, acc->neg);
+    if (cmp == 0) return 0.0f;
+    uint32_t mag[XL_BUCKET_WORDS];
+    uint32_t sb;
+    if (cmp > 0) { xl_bucket_words_sub(mag, acc->pos, acc->neg); sb = 0; }
+    else { xl_bucket_words_sub(mag, acc->neg, acc->pos); sb = 0x80000000u; }
+
+    int L = -1;
+    for (size_t j = XL_BUCKET_WORDS; j-- > 0; ) {
+        if (mag[j]) {
+            int b = 31;
+            while (((mag[j] >> (uint32_t)b) & 1u) == 0) --b;
+            L = (int)(32 * j) + b;
+            break;
+        }
+    }
+    if (L < 0) return 0.0f;
+
+    int E = L - XL_BUCKET_BIAS;  /* exponent of the leading bit */
+    if (E >= -126) {            /* normal (or overflow) */
+        uint32_t mant = 0;
+        for (int k = 0; k < 24; ++k) mant = (mant << 1) | xl_bucket_bit(mag, L - k);
+        uint32_t guard = xl_bucket_bit(mag, L - 24);
+        uint32_t sticky = 0;
+        for (int i = 0; i < L - 24; ++i) sticky |= xl_bucket_bit(mag, i);
+        if (guard && (sticky || (mant & 1u))) ++mant;
+        if (mant == 0x01000000u) { mant = 0x00800000u; ++E; }
+        if (E > 127) return xl_from_bits_f32(0x7F800000u | sb);
+        return xl_from_bits_f32(((uint32_t)(E + 127) << 23) | (mant & 0x007FFFFFu) | sb);
+    }
+    /* subnormal: the f32 LSB (2^-149) is bit 139 of the bucket array */
+    uint32_t frac = 0;
+    for (int i = 139; i <= L; ++i) frac |= xl_bucket_bit(mag, i) << (uint32_t)(i - 139);
+    uint32_t guard = xl_bucket_bit(mag, 138);
+    uint32_t sticky = 0;
+    for (int i = 0; i < 138; ++i) sticky |= xl_bucket_bit(mag, i);
+    if (guard && (sticky || (frac & 1u))) ++frac;
+    return xl_from_bits_f32(frac | sb);
+}
+
+/* exact bf16 dot product, independent of the summation order */
+static inline float xl_bucket_dot_bf16(const uint16_t *a, const uint16_t *b, size_t n) {
+    xl_bucket_acc acc;
+    xl_bucket_acc_init(&acc);
+    for (size_t i = 0; i < n; ++i) xl_bucket_acc_add_bf16(&acc, a[i], b[i]);
+    return xl_bucket_acc_value(&acc);
 }
 
 /* ---- tensor data movement (flat row-major f32) ----

@@ -5,6 +5,21 @@
 static int probe_calls = 0;
 static int probe(void) { ++probe_calls; return 5; }
 
+/* IEEE total order on raw 16-bit float patterns, written independently from
+ * the phi16 key: -NaN < -inf < finite < -0 < +0 < finite < +inf < +NaN. */
+static int half_total_less(uint16_t a, uint16_t b) {
+    int sa = (int)(a >> 15), sb = (int)(b >> 15);
+    if (sa != sb) return sa > sb;                  /* negative before positive */
+    if (sa) return (a & 0x7FFFu) > (b & 0x7FFFu);  /* both negative: bigger magnitude is smaller */
+    return (a & 0x7FFFu) < (b & 0x7FFFu);
+}
+
+/* f32 -> bf16, round to nearest even (test-local; the runtime has no bf16 type) */
+static uint16_t to_bf16(float x) {
+    uint32_t u = xl_bits_f32(x);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
 int main(void) {
     /* bit reinterpretation round-trips */
     assert(xl_from_bits_f32(xl_bits_f32(1.5f)) == 1.5f);
@@ -189,6 +204,129 @@ int main(void) {
         }
 #endif
     }
+    /* ---- phi32/phi16 total-order bijections ---- */
+    {
+        static const uint32_t edge32[] = {
+            0x00000000u, 0x80000000u,  /* +0, -0 */
+            0x7F800000u, 0xFF800000u,  /* +inf, -inf */
+            0x7FC00000u, 0xFFC00000u,  /* quiet NaN, + / - */
+            0x7F800001u, 0xFF800001u,  /* signaling NaN payload 1 */
+            0x7FFFFFFFu, 0xFFFFFFFFu,  /* max NaN payloads */
+            0x00000001u, 0x80000001u,  /* min subnormals */
+            0x00800000u, 0x80800000u,  /* min normals */
+            0x7F7FFFFFu, 0xFF7FFFFFu   /* max finite */
+        };
+        for (size_t i = 0; i < sizeof edge32 / sizeof edge32[0]; ++i)
+            assert(xl_phi32_dec(xl_phi32_enc(edge32[i])) == edge32[i]);
+        /* total order: -NaN < -inf < -0 < +0 < +inf < +NaN */
+        assert(xl_phi32_enc(0xFFC00000u) < xl_phi32_enc(0xFF800000u));
+        assert(xl_phi32_enc(0xFF800000u) < xl_phi32_enc(0x80000000u));
+        assert(xl_phi32_enc(0x80000000u) < xl_phi32_enc(0x00000000u));
+        assert(xl_phi32_enc(0x00000000u) < xl_phi32_enc(0x7F800000u));
+        assert(xl_phi32_enc(0x7F800000u) < xl_phi32_enc(0x7FC00000u));
+        /* the key space is the pattern space: enc(dec(k)) == k */
+        uint32_t seed = 1u;
+        for (int i = 0; i < 1024; ++i) {
+            seed = xl_lcg_next(seed);
+            assert(xl_phi32_enc(xl_phi32_dec(seed)) == seed);
+        }
+        /* exhaustive 16-bit: enc/dec are inverses and the key preserves order */
+        for (uint32_t u = 0; u <= 0xFFFFu; ++u) {
+            assert(xl_phi16_dec(xl_phi16_enc((uint16_t)u)) == (uint16_t)u);
+            assert(xl_phi16_enc(xl_phi16_dec((uint16_t)u)) == (uint16_t)u);
+        }
+        for (uint32_t k = 0; k < 0xFFFFu; ++k) {
+            uint16_t a = xl_phi16_dec((uint16_t)k);
+            uint16_t b = xl_phi16_dec((uint16_t)(k + 1));
+            assert(half_total_less(a, b));
+        }
+    }
+
+    /* ---- bucket-factored bf16 dot: order independence ---- */
+    {
+        uint16_t ba[64], bb[64];
+        float prod[64];
+        for (int i = 0; i < 64; ++i) { ba[i] = to_bf16(1.0f); bb[i] = to_bf16(0.0f); prod[i] = 0.0f; }
+        /* products 2^60, 1, 1, 1, 1, -2^60: the exact sum is 4, but a
+         * sequential f32 sum never sees the ones (2^60 absorbs them). */
+        ba[0] = to_bf16(1152921504606846976.0f); bb[0] = to_bf16(1.0f);
+        prod[0] = 1152921504606846976.0f;
+        for (int i = 1; i <= 4; ++i) { ba[i] = to_bf16(1.0f); bb[i] = to_bf16(1.0f); prod[i] = 1.0f; }
+        ba[5] = to_bf16(-1152921504606846976.0f); bb[5] = to_bf16(1.0f);
+        prod[5] = -1152921504606846976.0f;
+
+        float seq = xl_bucket_dot_bf16(ba, bb, 64);
+        assert(seq == 4.0f);
+        volatile float naive = 0.0f;
+        for (int i = 0; i < 64; ++i) naive += prod[i];
+        assert(naive == 0.0f);
+
+        /* 8-way split, merged out of order: bit-identical to the sequential run */
+        xl_bucket_acc chunk[8], total;
+        for (int c = 0; c < 8; ++c) xl_bucket_acc_init(&chunk[c]);
+        for (int i = 0; i < 64; ++i) xl_bucket_acc_add_bf16(&chunk[i & 7], ba[i], bb[i]);
+        static const int order[8] = {5, 2, 7, 0, 3, 6, 1, 4};
+        xl_bucket_acc_init(&total);
+        for (int c = 0; c < 8; ++c) xl_bucket_acc_merge(&total, &chunk[order[c]]);
+        assert(xl_bits_f32(xl_bucket_acc_value(&total)) == xl_bits_f32(seq));
+
+        /* cancellation-heavy: every product has an exact opposite partner */
+        uint32_t seed = 7u;
+        for (int i = 0; i < 64; i += 2) {
+            seed = xl_lcg_next(seed);
+            uint16_t x = (uint16_t)seed, y = (uint16_t)(seed >> 16);
+            if (((x >> 7) & 0xFF) == 0xFF) x &= 0x807Fu;
+            if (((y >> 7) & 0xFF) == 0xFF) y &= 0x807Fu;
+            ba[i] = x; bb[i] = y;
+            ba[i + 1] = x; bb[i + 1] = (uint16_t)(y ^ 0x8000u);
+        }
+        float s2 = xl_bucket_dot_bf16(ba, bb, 64);
+        assert(s2 == 0.0f);
+        for (int c = 0; c < 8; ++c) xl_bucket_acc_init(&chunk[c]);
+        for (int i = 0; i < 64; ++i) xl_bucket_acc_add_bf16(&chunk[i & 7], ba[i], bb[i]);
+        xl_bucket_acc_init(&total);
+        for (int c = 0; c < 8; ++c) xl_bucket_acc_merge(&total, &chunk[order[c]]);
+        assert(xl_bits_f32(xl_bucket_acc_value(&total)) == xl_bits_f32(s2));
+    }
+
+    /* ---- bucket-factored bf16 dot: edges ---- */
+    {
+        /* 70000 products of (255/128 * 2^-73)^2: m = 65025 at bit 128, so
+         * the 32-bit word holding it overflows (70000 * 65025 > 2^32) and
+         * every overflow must carry into the next word. Reference:
+         * 70000 * 65025 as a u64, shifted by 128. */
+        xl_bucket_acc acc;
+        xl_bucket_acc_init(&acc);
+        for (int i = 0; i < 70000; ++i) xl_bucket_acc_add_bf16(&acc, 0x1B7Fu, 0x1B7Fu);
+        uint64_t ref = 70000ull * 65025ull;
+        assert(acc.pos[4] == (uint32_t)ref);
+        assert(acc.pos[5] == (uint32_t)(ref >> 32));
+        for (int j = 0; j < XL_BUCKET_WORDS; ++j) if (j != 4 && j != 5) assert(acc.pos[j] == 0);
+        /* the same terms with the opposite sign cancel exactly */
+        for (int i = 0; i < 70000; ++i) xl_bucket_acc_add_bf16(&acc, 0x9B7Fu, 0x1B7Fu);
+        assert(xl_bucket_acc_value(&acc) == 0.0f);
+
+        /* special patterns are ignored; +-0 contributes nothing */
+        xl_bucket_acc_init(&acc);
+        xl_bucket_acc_add_bf16(&acc, 0x7F80u, 0x3F80u);  /* +inf */
+        xl_bucket_acc_add_bf16(&acc, 0x7FC0u, 0x3F80u);  /* NaN */
+        xl_bucket_acc_add_bf16(&acc, 0x8000u, 0x3F80u);  /* -0 */
+        assert(xl_bucket_acc_value(&acc) == 0.0f);
+
+        /* subnormal product 2^-140 is an exact f32 subnormal (2^9 * 2^-149) */
+        xl_bucket_acc_init(&acc);
+        xl_bucket_acc_add_bf16(&acc, 0x0080u, 0x3880u);  /* 2^-126 * 2^-14 */
+        assert(xl_bits_f32(xl_bucket_acc_value(&acc)) == 0x00000200u);
+
+        /* round to nearest even: 1.0 + 2^-24 is a tie -> 1.0; adding 2^-30
+         * makes it sticky -> 1 + 2^-23 */
+        uint16_t a3[3] = {0x3F80u, 0x3380u, 0};  /* 1.0, 2^-24 */
+        uint16_t b3[3] = {0x3F80u, 0x3F80u, 0};
+        assert(xl_bucket_dot_bf16(a3, b3, 2) == 1.0f);
+        a3[2] = 0x3080u; b3[2] = 0x3F80u;         /* 2^-30 */
+        assert(xl_bucket_dot_bf16(a3, b3, 3) == 1.00000011920928955078125f);
+    }
+
     printf("runtime OK\n");
     return 0;
 }
