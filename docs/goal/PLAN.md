@@ -22,7 +22,7 @@ session can honestly go.
 | Milestone | Status | Notes |
 |---|---|---|
 | M10 | done | 090e911 + reviewed; merged, 57 tests OK (strict and fast-math), verify_codex 31/31; #31 closed (the plan had #30/#31 swapped, corrected) |
-| M11 | running | subagent, worktree m11-simd (xlc.py only) |
+| M11 | partial | 9284d54 merged (conflict in generate() resolved by hand) after the Socratic review: SIMD codegen + @align, 69 loops vectorized, 0 parity failures; int8_pack 2.0x target NOT met (0.76x, noisy), NEON never compiled. #30 stays open |
 | M12 | done | cf9575a + reviewed; merged, CI runs tests/test_generics.py (15 tests); #3 closed |
 | M13 | running | subagent, main tree (new lib/xeno.xl + tests/test_xeno.py only) |
 | M14 | done | c4cf78f (worktree): top-k branch-and-bound (parity bitwise vs cref, 84% pages pruned), Hamming sketch, M61 hash; parity test passes |
