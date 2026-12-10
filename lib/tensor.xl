@@ -1,0 +1,260 @@
+// Tensor stdlib in XL (issue #8).
+//
+// Two layers, because XL has both static shapes and fixed-size records:
+//
+//   1. Shape-generic kernels over XL's native shaped arrays. The extent is a
+//      compile-time parameter (`fn tadd<S: usize>`), so ONE body serves every
+//      length: xlc monomorphizes one C function per shape it is called with.
+//      The wrappers at the bottom install each kernel at the shipped shapes
+//      (a generic is only emitted where it is called).
+//
+//   2. A Tensor record for shapes that are only known at run time: rank 2,
+//      rows x cols, backed by fixed-capacity storage. Records are fixed-size
+//      and XL heap pointers are byte buffers, not typed arrays (LANGUAGE.md),
+//      so the capacity is the constant TCAP rather than a heap allocation.
+//
+// Not expressible in XL today (documented in docs/goal/M15-tensor-stdlib.md):
+// dynamic rank, views/strides, reshape, general broadcasting, and negative or
+// runtime strides.
+
+const TCAP: usize = 256
+
+struct Tensor {
+  rows: usize
+  cols: usize
+  data: f32[TCAP]
+}
+
+// --------------------------------------------------------------- Tensor record
+// Every op that writes `out` requires it not to alias an input: array
+// parameters are `restrict` in C. Shape errors return false; TCAP is the only
+// bound that is checked (data indices are the caller's extents, like C).
+
+fn tensor_same(a: &Tensor, b: &Tensor) -> bool {
+  return a.rows == b.rows && a.cols == b.cols
+}
+
+// Zero the whole capacity, set the shape. False when rows * cols > TCAP.
+@export
+fn tensor_init(t: &Tensor, rows: usize, cols: usize) -> bool {
+  if rows * cols > TCAP { return false }
+  t.rows = rows
+  t.cols = cols
+  for i in 0..TCAP { t.data[i] = 0.0 }
+  return true
+}
+
+@export
+fn tensor_add(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
+  if !tensor_same(a, b) { return false }
+  out.rows = a.rows
+  out.cols = a.cols
+  for i in 0..(a.rows * a.cols) { out.data[i] = a.data[i] + b.data[i] }
+  return true
+}
+
+@export
+fn tensor_mul(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
+  if !tensor_same(a, b) { return false }
+  out.rows = a.rows
+  out.cols = a.cols
+  for i in 0..(a.rows * a.cols) { out.data[i] = a.data[i] * b.data[i] }
+  return true
+}
+
+@export
+fn tensor_scale(out: &Tensor, a: &Tensor, s: f32) -> bool {
+  out.rows = a.rows
+  out.cols = a.cols
+  for i in 0..(a.rows * a.cols) { out.data[i] = a.data[i] * s }
+  return true
+}
+
+@export
+fn tensor_relu(out: &Tensor, a: &Tensor) -> bool {
+  out.rows = a.rows
+  out.cols = a.cols
+  for i in 0..(a.rows * a.cols) {
+    out.data[i] = a.data[i] > 0.0 ? a.data[i] : 0.0
+  }
+  return true
+}
+
+// f64 accumulation: the f32 sum of f32 inputs is exact in double, so the
+// result is the correctly rounded f32 sum even under -ffast-math.
+@export
+fn tensor_sum(t: &Tensor) -> f32 {
+  let acc: f64 = 0.0
+  for i in 0..(t.rows * t.cols) { acc += f64(t.data[i]) }
+  return f32(acc)
+}
+
+@export
+fn tensor_max(t: &Tensor) -> f32 {
+  let n: usize = t.rows * t.cols
+  if n == 0 { return -3.4028235e38 }
+  let m: f32 = t.data[0]
+  for i in 1..n { if t.data[i] > m { m = t.data[i] } }
+  return m
+}
+
+@export
+fn tensor_mean(t: &Tensor) -> f32 {
+  let n: usize = t.rows * t.cols
+  if n == 0 { return 0.0 }
+  return tensor_sum(t) / f32(n)
+}
+
+@export
+fn tensor_matmul(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
+  if a.cols != b.rows { return false }
+  if a.rows * b.cols > TCAP { return false }
+  out.rows = a.rows
+  out.cols = b.cols
+  for i in 0..a.rows {
+    for j in 0..b.cols {
+      let acc: f64 = 0.0
+      for k in 0..a.cols {
+        acc += f64(a.data[i * a.cols + k]) * f64(b.data[k * b.cols + j])
+      }
+      out.data[i * b.cols + j] = f32(acc)
+    }
+  }
+  return true
+}
+
+// Softmax per row (a rank-2 tensor; a single row is a 1 x cols tensor).
+@export
+fn tensor_softmax(out: &Tensor, a: &Tensor) -> bool {
+  out.rows = a.rows
+  out.cols = a.cols
+  for r in 0..a.rows {
+    let base: usize = r * a.cols
+    let m: f32 = a.data[base]
+    for c in 1..a.cols { if a.data[base + c] > m { m = a.data[base + c] } }
+    let s: f64 = 0.0
+    for c in 0..a.cols {
+      let e: f32 = exp(a.data[base + c] - m)
+      out.data[base + c] = e
+      s += f64(e)
+    }
+    for c in 0..a.cols { out.data[base + c] /= f32(s) }
+  }
+  return true
+}
+
+// ------------------------------------------------------- shape-generic kernels
+
+fn tadd<S: usize>(out: f32[S], a: f32[S], b: f32[S]) -> void {
+  for i in 0..S { out[i] = a[i] + b[i] }
+}
+
+fn tmul<S: usize>(out: f32[S], a: f32[S], b: f32[S]) -> void {
+  for i in 0..S { out[i] = a[i] * b[i] }
+}
+
+fn tscale<S: usize>(out: f32[S], a: f32[S], s: f32) -> void {
+  for i in 0..S { out[i] = a[i] * s }
+}
+
+fn trelu<S: usize>(out: f32[S], a: f32[S]) -> void {
+  for i in 0..S { out[i] = a[i] > 0.0 ? a[i] : 0.0 }
+}
+
+fn tsum<S: usize>(x: f32[S]) -> f32 {
+  let acc: f64 = 0.0
+  for i in 0..S { acc += f64(x[i]) }
+  return f32(acc)
+}
+
+fn tmax<S: usize>(x: f32[S]) -> f32 {
+  let m: f32 = x[0]
+  for i in 1..S { if x[i] > m { m = x[i] } }
+  return m
+}
+
+fn tmean<S: usize>(x: f32[S]) -> f32 {
+  return tsum(x) / f32(S)
+}
+
+// The S dimension is the max-subtracted exp sum; non-empty input assumed.
+fn tsoftmax<S: usize>(out: f32[S], x: f32[S]) -> void {
+  let m: f32 = x[0]
+  for i in 1..S { if x[i] > m { m = x[i] } }
+  let s: f64 = 0.0
+  for i in 0..S {
+    let e: f32 = exp(x[i] - m)
+    out[i] = e
+    s += f64(e)
+  }
+  for i in 0..S { out[i] /= f32(s) }
+}
+
+// Broadcast: b[N] is added to every row of a[M][N].
+fn tadd_row<M: usize, N: usize>(out: f32[M][N], a: f32[M][N], b: f32[N]) -> void {
+  for i in 0..M {
+    for j in 0..N { out[i, j] = a[i, j] + b[j] }
+  }
+}
+
+// Broadcast: b[M] is added to every column of a[M][N].
+fn tadd_col<M: usize, N: usize>(out: f32[M][N], a: f32[M][N], b: f32[M]) -> void {
+  for i in 0..M {
+    for j in 0..N { out[i, j] = a[i, j] + b[i] }
+  }
+}
+
+// out[M][N] = a[M][K] * b[K][N], f64 accumulation.
+fn tmatmul<M: usize, K: usize, N: usize>(out: f32[M][N], a: f32[M][K], b: f32[K][N]) -> void {
+  for i in 0..M {
+    for j in 0..N {
+      let acc: f64 = 0.0
+      for k in 0..K { acc += f64(a[i, k]) * f64(b[k, j]) }
+      out[i, j] = f32(acc)
+    }
+  }
+}
+
+// ------------------------------------------------------ exported shape entries
+// A generic is emitted only where it is called, so these one-line wrappers are
+// what "installs" each kernel at a concrete shape for a C caller. add and sum
+// appear at two shapes on purpose: one definition, two specializations.
+
+@export
+fn add8(out: f32[8], a: f32[8], b: f32[8]) -> void { tadd(out, a, b) }
+
+@export
+fn add32(out: f32[32], a: f32[32], b: f32[32]) -> void { tadd(out, a, b) }
+
+@export
+fn mul8(out: f32[8], a: f32[8], b: f32[8]) -> void { tmul(out, a, b) }
+
+@export
+fn scale8(out: f32[8], a: f32[8], s: f32) -> void { tscale(out, a, s) }
+
+@export
+fn relu8(out: f32[8], a: f32[8]) -> void { trelu(out, a) }
+
+@export
+fn sum8(x: f32[8]) -> f32 { return tsum(x) }
+
+@export
+fn sum32(x: f32[32]) -> f32 { return tsum(x) }
+
+@export
+fn max8(x: f32[8]) -> f32 { return tmax(x) }
+
+@export
+fn mean8(x: f32[8]) -> f32 { return tmean(x) }
+
+@export
+fn softmax8(out: f32[8], x: f32[8]) -> void { tsoftmax(out, x) }
+
+@export
+fn addrow(out: f32[3][4], a: f32[3][4], b: f32[4]) -> void { tadd_row(out, a, b) }
+
+@export
+fn addcol(out: f32[3][4], a: f32[3][4], b: f32[3]) -> void { tadd_col(out, a, b) }
+
+@export
+fn matmul(out: f32[3][5], a: f32[3][4], b: f32[4][5]) -> void { tmatmul(out, a, b) }
