@@ -287,6 +287,20 @@ fn f(x: f32) -> f32 { return sqrtf(x) }
                          "    return nope\n"
                          "           ^\n")
 
+    def test_asm_subset_matches_c(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "asm.exe" if os.name == "nt" else "asm")
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-mavx2", "-mfma", "-Wall", "-Wextra",
+                 "-Werror", "-I", os.path.join(ROOT, "runtime"),
+                 os.path.join(HERE, "test_asm.c"),
+                 os.path.join(ROOT, "bench", "asm_kernels.c"),
+                 os.path.join(ROOT, "bench", "cref.c"), "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32

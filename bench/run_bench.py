@@ -6,6 +6,8 @@ builds three variants and reports parity + timings:
 
   c_base    gcc -O2                       (the C the language claims to beat)
   c_eq      gcc -O3 -mavx2 -mfma -ffast-math  (the same flags as XL)
+  cpp       g++ -O3 -mavx2 -mfma -ffast-math  (the same source through C++)
+  asm       hand-written AVX2 inline asm for a subset (bench/asm_kernels.c)
   c_native  gcc -O3 -march=native -fno-tree-vectorize -fno-slp-vectorize
   xl        gcc -O3 -mavx2 -mfma -ffast-math -fopenmp-simd
 
@@ -53,6 +55,9 @@ KERNEL_POSITIVE = {"sinkhorn_4x4_f32": {"in"}}
 # kernels that mutate their inputs: timed with one call per rep on freshly
 # initialized data (G-B4)
 IN_PLACE = {"sgd_step_f32", "adamw_step_f32", "axpy_f32", "rope_f32"}
+# kernels with a hand-written AVX2 assembly implementation (bench/asm_kernels.c;
+# they are checked against the C reference in tests/test_asm.c)
+ASM_KERNELS = {"dot_f32", "relu_f32", "axpy_f32"}
 
 
 def cdecl_arg(a: dict) -> str:
@@ -189,6 +194,11 @@ def gen_driver(manifest: list[dict]) -> str:
         L.append(cdecl(m, "xl_"))
     for m in manifest:
         L.append(cdecl(m, "cref_"))
+    for m in manifest:
+        if m["name"] in ASM_KERNELS:
+            n = next(a["len"] for a in m["args"] if a["array"])
+            decl = ", ".join(cdecl_arg(a) for a in m["args"]) + f", size_t n"
+            L.append(f"{CTYPE[m['ret_base']]} asm_{m['name']}({decl});")
     L.append(INIT_HELPERS)
     L.append(TIMING)
     L.append("#ifdef USE_XL\n#define IMPL(n) xl_##n\n#else\n#define IMPL(n) cref_##n\n#endif")
@@ -262,61 +272,70 @@ def gen_driver(manifest: list[dict]) -> str:
         L.append("")
 
         # ---- bench ----
-        L.append("#ifndef VERIFY")
-        L.append(f"static double bench_{name}(int trials) {{")
-        for a in args:
-            if a["array"]:
-                L.append(f"    static {CTYPE[a['base']]} {a['name']}[{a['len']}];")
+        variants = [("", f"IMPL({name})({call_args})")]
+        if name in ASM_KERNELS:
+            n = next(a["len"] for a in args if a["array"])
+            variants.append(("_asm", f"asm_{name}({call_args}, {n})"))
+        for sfx, call in variants:
+            if sfx == "_asm":
+                L.append("#ifdef USE_XL")  # the asm object is linked into the XL binary only
+            L.append("#ifndef VERIFY")
+            L.append(f"static double bench_{name}{sfx}(int trials) {{")
+            for a in args:
+                if a["array"]:
+                    L.append(f"    static {CTYPE[a['base']]} {a['name']}[{a['len']}];")
+                else:
+                    L.append(f"    {CTYPE[a['base']]} {a['name']} = 0;")
+            L.append("    double _times[64];")
+            if ret_base != "void":
+                L.append(f"    {CTYPE[ret_base]} _r;")
+            for a in args:
+                L.extend("    " + s for s in init_call(a, "SEED", name))
+            L.append("    double _c0 = now_ns();")
+            if ret_base != "void":
+                L.append(f"    _r = {call};")
             else:
-                L.append(f"    {CTYPE[a['base']]} {a['name']} = 0;")
-        L.append("    double _times[64];")
-        if ret_base != "void":
-            L.append(f"    {CTYPE[ret_base]} _r;")
-        for a in args:
-            L.extend("    " + s for s in init_call(a, "SEED", name))
-        L.append("    double _c0 = now_ns();")
-        if ret_base != "void":
-            L.append(f"    _r = IMPL({name})({call_args});")
-        else:
-            L.append(f"    IMPL({name})({call_args});")
-        L.append("    double _c1 = now_ns();")
-        L.append("    int _reps = (_c1 > _c0) ? (int)(200000.0 / (_c1 - _c0)) : 1024;")
-        L.append("    /* a call shorter than the clock resolution gets a fixed rep count */")
-        L.append("    if (_reps < 1) _reps = 1;")
-        L.append("    if (_reps > 65536) _reps = 65536;")
-        if name in IN_PLACE:
-            # in-place: state must be fresh for each timed call, otherwise the
-            # timed arithmetic is on inf/NaN, not on real data
-            L.append("    _reps = 1;")
-        L.append("    for (int _rep = 0; _rep < trials + 5; ++_rep) {")
-        for a in args:
-            L.extend("        " + s for s in init_call(a, "SEED + (uint64_t)_rep", name))
-        L.append("        double _t0 = now_ns();")
-        L.append("        for (int _q = 0; _q < _reps; ++_q) {")
-        if ret_base != "void":
-            L.append(f"            _r = IMPL({name})({call_args});")
-        else:
-            L.append(f"            IMPL({name})({call_args});")
-        L.append("        }")
-        L.append("        double _t1 = now_ns();")
-        for a in args:
-            if a["array"]:
-                # checksum the whole buffer, not element [0]; memcpy keeps it
-                # free of float->int UB
-                L.append(f"        for (size_t _k = 0; _k < {a['len']}; ++_k) {{")
-                L.append(f"            uint64_t _u = 0; memcpy(&_u, &{a['name']}[_k], sizeof({a['name']}[_k]));")
-                L.append("            g_sink ^= _u; }")
-        if ret_base != "void":
-            if ret_base in ("f32", "f64"):
-                L.append("        { uint64_t _u = 0; memcpy(&_u, &_r, sizeof(_r)); g_sink ^= _u; }")
+                L.append(f"    {call};")
+            L.append("    double _c1 = now_ns();")
+            L.append("    int _reps = (_c1 > _c0) ? (int)(200000.0 / (_c1 - _c0)) : 1024;")
+            L.append("    /* a call shorter than the clock resolution gets a fixed rep count */")
+            L.append("    if (_reps < 1) _reps = 1;")
+            L.append("    if (_reps > 65536) _reps = 65536;")
+            if name in IN_PLACE:
+                # in-place: state must be fresh for each timed call, otherwise the
+                # timed arithmetic is on inf/NaN, not on real data
+                L.append("    _reps = 1;")
+            L.append("    for (int _rep = 0; _rep < trials + 5; ++_rep) {")
+            for a in args:
+                L.extend("        " + s for s in init_call(a, "SEED + (uint64_t)_rep", name))
+            L.append("        double _t0 = now_ns();")
+            L.append("        for (int _q = 0; _q < _reps; ++_q) {")
+            if ret_base != "void":
+                L.append(f"            _r = {call};")
             else:
-                L.append("        g_sink ^= (uint64_t)_r;")
-        L.append("        if (_rep >= 5) _times[_rep - 5] = (_t1 - _t0) / _reps;")
-        L.append("    }")
-        L.append("    return median(_times, trials);")
-        L.append("}")
-        L.append("#endif")
-        L.append("")
+                L.append(f"            {call};")
+            L.append("        }")
+            L.append("        double _t1 = now_ns();")
+            for a in args:
+                if a["array"]:
+                    # checksum the whole buffer, not element [0]; memcpy keeps it
+                    # free of float->int UB
+                    L.append(f"        for (size_t _k = 0; _k < {a['len']}; ++_k) {{")
+                    L.append(f"            uint64_t _u = 0; memcpy(&_u, &{a['name']}[_k], sizeof({a['name']}[_k]));")
+                    L.append("            g_sink ^= _u; }")
+            if ret_base != "void":
+                if ret_base in ("f32", "f64"):
+                    L.append("        { uint64_t _u = 0; memcpy(&_u, &_r, sizeof(_r)); g_sink ^= _u; }")
+                else:
+                    L.append("        g_sink ^= (uint64_t)_r;")
+            L.append("        if (_rep >= 5) _times[_rep - 5] = (_t1 - _t0) / _reps;")
+            L.append("    }")
+            L.append("    return median(_times, trials);")
+            L.append("}")
+            L.append("#endif")
+            if sfx == "_asm":
+                L.append("#endif")
+            L.append("")
 
     L.append("int main(int argc, char **argv) {")
     L.append("    int trials = argc > 1 ? atoi(argv[1]) : 15;")
@@ -334,7 +353,16 @@ def gen_driver(manifest: list[dict]) -> str:
     L.append("    return fails ? 1 : 0;")
     L.append("#else")
     for m in manifest:
-        L.append(f'    printf("{{\\"name\\":\\"{m["name"]}\\",\\"ns\\":%.1f}}\\n", bench_{m["name"]}(trials));')
+        nm = m["name"]
+        if nm in ASM_KERNELS:
+            L.append("#ifdef USE_XL")
+            L.append(f'    printf("{{\\"name\\":\\"{nm}\\",\\"ns\\":%.1f,\\"asm_ns\\":%.1f}}\\n", '
+                     f'bench_{nm}(trials), bench_{nm}_asm(trials));')
+            L.append("#else")
+            L.append(f'    printf("{{\\"name\\":\\"{nm}\\",\\"ns\\":%.1f}}\\n", bench_{nm}(trials));')
+            L.append("#endif")
+        else:
+            L.append(f'    printf("{{\\"name\\":\\"{nm}\\",\\"ns\\":%.1f}}\\n", bench_{nm}(trials));')
     L.append("    return (int)(g_sink & 0);")
     L.append("#endif")
     L.append("}")
@@ -406,7 +434,7 @@ def main() -> int:
          "-o", str(BUILD / "verify.exe")] + link)
 
     print("[3/5] building benches ...")
-    run(common + xl_flags + ["-DUSE_XL", str(driver), str(xl_c),
+    run(common + xl_flags + ["-DUSE_XL", str(driver), str(xl_c), str(BENCH / "asm_kernels.c"),
                              "-o", str(BUILD / "bench_xl.exe")] + link)
     run(common + ["-O2", "-DUSE_C", str(driver), str(cref),
                   "-o", str(BUILD / "bench_c_base.exe")] + link)
@@ -414,6 +442,10 @@ def main() -> int:
     # isolates the language/codegen rather than the optimization level
     run(common + xl_flags + ["-DUSE_C", str(driver), str(cref),
                              "-o", str(BUILD / "bench_c_eq.exe")] + link)
+    # C++ baseline: the same reference source through g++ with the XL flags
+    cpp_common = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror"] + inc
+    run(cpp_common + xl_flags + ["-DUSE_C", "-x", "c++", str(driver), str(cref),
+                                 "-o", str(BUILD / "bench_cpp.exe")] + link)
     native_ok = False
     if not args.no_native:
         native_ok = True
@@ -432,7 +464,7 @@ def main() -> int:
     else:
         print("      (skipped)")
 
-    def timed(exe: str) -> dict[str, list[float]]:
+    def timed(exe: str, asm_out: dict[str, list[float]] | None = None) -> dict[str, list[float]]:
         # every round is kept, so the report can show the run-to-run spread
         vals: dict[str, list[float]] = {}
         for _ in range(args.rounds):
@@ -444,15 +476,19 @@ def main() -> int:
                 raise SystemExit(f"{exe} failed")
             for r in parse_json_lines(p.stdout):
                 vals.setdefault(r["name"], []).append(r["ns"])
+                if asm_out is not None and "asm_ns" in r:
+                    asm_out.setdefault(r["name"], []).append(r["asm_ns"])
         return vals
 
     def best(vals: dict[str, list[float]], n: str) -> float | None:
         xs = vals.get(n) or []
         return min(xs) if xs else None
 
-    xl = timed("bench_xl.exe")
+    asm_vals: dict[str, list[float]] = {}
+    xl = timed("bench_xl.exe", asm_vals)
     cb = timed("bench_c_base.exe")
     ce = timed("bench_c_eq.exe")
+    cpp = timed("bench_cpp.exe")
     cn = timed("bench_c_native.exe") if native_ok else {}
 
     print("[5/5] report ...")
@@ -460,16 +496,21 @@ def main() -> int:
     for m in manifest:
         n = m["name"]
         par = parity.get(n, {})
-        x, c0, ceq, cnat = best(xl, n), best(cb, n), best(ce, n), best(cn, n)
+        x, c0, ceq, cppv, asmv, cnat = (best(xl, n), best(cb, n), best(ce, n),
+                                       best(cpp, n), best(asm_vals, n), best(cn, n))
         xs = xl.get(n) or []
         rows.append({
             "name": n,
             "xl_ns": x,
             "c_ns": c0,
             "c_eq_ns": ceq,
+            "cpp_ns": cppv,
+            "asm_ns": asmv,
             "c_native_ns": cnat,
             "speedup_base": (c0 / x) if x and c0 else None,
             "speedup_eq": (ceq / x) if x and ceq else None,
+            "speedup_cpp": (cppv / x) if x and cppv else None,
+            "speedup_asm": (asmv / x) if x and asmv else None,
             "speedup_native": (cnat / x) if x and cnat else None,
             "xl_spread": ((max(xs) - min(xs)) / min(xs)) if len(xs) > 1 and min(xs) else None,
             "max_rel": par.get("max_rel"),
@@ -487,9 +528,13 @@ def main() -> int:
 
     sp = [r["speedup_base"] for r in rows if r["speedup_base"]]
     spe = [r["speedup_eq"] for r in rows if r["speedup_eq"]]
+    spc = [r["speedup_cpp"] for r in rows if r["speedup_cpp"]]
+    spa = [r["speedup_asm"] for r in rows if r["speedup_asm"]]
     spn = [r["speedup_native"] for r in rows if r["speedup_native"]]
     wins = sum(1 for x in sp if x > 1.0)
     winse = sum(1 for x in spe if x > 1.0)
+    winsc = sum(1 for x in spc if x > 1.0)
+    winsa = sum(1 for x in spa if x > 1.0)
     winsn = sum(1 for x in spn if x > 1.0)
     fails = [r["name"] for r in rows if r["ok"] is False]
     near = [r["name"] for r in rows if r["speedup_base"] is not None and r["speedup_base"] < 1.05]
@@ -499,7 +544,7 @@ def main() -> int:
 
     def provenance() -> list[str]:
         def out(cmd: list[str]) -> str:
-            return subprocess.run(cmd, cwd=str(REPO), capture_output=True,
+            return subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
                                   text=True).stdout.strip()
         commit = out(["git", "rev-parse", "--short", "HEAD"]) or "unknown"
         dirty = " (dirty)" if out(["git", "status", "--porcelain"]) else ""
@@ -517,25 +562,31 @@ def main() -> int:
              "## Provenance", "", *provenance(),
              f"- XL flags: `{' '.join(xl_flags)}`",
              "- C baselines: `-O2` (the language claim), the same flags as XL (equal-flags), "
-             "and `-O3 -march=native -ffast-math -fno-tree-vectorize -fno-tree-slp-vectorize` (native control)",
+             "the same source through g++ (C++), and `-O3 -march=native -ffast-math "
+             "-fno-tree-vectorize -fno-tree-slp-vectorize` (native control)",
+             f"- Assembly baseline: hand-written AVX2 inline asm for {len(ASM_KERNELS)} kernels "
+             f"({', '.join(sorted(ASM_KERNELS))}), checked against the C reference in tests/test_asm.c",
              f"- Timings: median of {args.trials} batched runs after 5 warmups, min across "
              f"{args.rounds} process rounds", "",
-             "| # | Kernel | XL ns | C -O2 ns | C eq ns | C native ns | x vs -O2 | x vs eq | x vs native | spread | max abs | max rel | parity |",
-             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+             "| # | Kernel | XL ns | C -O2 | C eq | C++ | asm | C native | x vs -O2 | x vs eq | x vs C++ | x vs asm | x vs native | spread | max abs | max rel | parity |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for i, r in enumerate(rows, 1):
         max_rel = "-" if r["max_rel"] is None else f"{r['max_rel']:.2e}"
         max_abs = "-" if r["max_abs"] is None else f"{r['max_abs']:.2e}"
         parity = "PASS" if r["ok"] else ("FAIL" if r["ok"] is not None else "n/a")
         spread = "-" if r["xl_spread"] is None else f"{r['xl_spread'] * 100:.0f}%"
         lines.append(f"| {i} | `{r['name']}` | {r['xl_ns'] or 0:.1f} | {r['c_ns'] or 0:.1f} | "
-                     f"{r['c_eq_ns'] or 0:.1f} | {r['c_native_ns'] or 0:.1f} | {fmt(r['speedup_base'])} | "
-                     f"{fmt(r['speedup_eq'])} | {fmt(r['speedup_native'])} | {spread} | "
-                     f"{max_abs} | {max_rel} | {parity} |")
+                     f"{r['c_eq_ns'] or 0:.1f} | {r['cpp_ns'] or 0:.1f} | {r['asm_ns'] or 0:.1f} | "
+                     f"{r['c_native_ns'] or 0:.1f} | {fmt(r['speedup_base'])} | "
+                     f"{fmt(r['speedup_eq'])} | {fmt(r['speedup_cpp'])} | {fmt(r['speedup_asm'])} | "
+                     f"{fmt(r['speedup_native'])} | {spread} | {max_abs} | {max_rel} | {parity} |")
     lines += ["", "## Summary", "",
               f"- Kernels: **{len(rows)}**",
               f"- Parity failures: **{len(fails)}**" + (f" ({', '.join(fails)})" if fails else ""),
               f"- Beats C `-O2`: **{wins}/{len(sp)}** (geomean **{geo(sp):.2f}x**)",
               f"- Beats C with the same flags as XL: **{winse}/{len(spe)}** (geomean **{geo(spe):.2f}x**)",
+              f"- Beats C++ (same source, g++): **{winsc}/{len(spc)}** (geomean **{geo(spc):.2f}x**)",
+              f"- Beats hand-written AVX2 asm (subset): **{winsa}/{len(spa)}** (geomean **{geo(spa):.2f}x**)",
               f"- Beats C native: **{winsn}/{len(spn)}** (geomean **{geo(spn):.2f}x**)",
               f"- Run-to-run spread (min..max over {args.rounds} rounds): median **{med_spread * 100:.0f}%**",
               "",
@@ -553,6 +604,8 @@ def main() -> int:
     (report).write_text("\n".join(lines), encoding="utf-8")
     print(f"      wins vs C -O2: {wins}/{len(sp)}  geomean {geo(sp):.2f}x")
     print(f"      wins vs C equal flags: {winse}/{len(spe)}  geomean {geo(spe):.2f}x")
+    print(f"      wins vs C++: {winsc}/{len(spc)}  geomean {geo(spc):.2f}x")
+    print(f"      wins vs asm subset: {winsa}/{len(spa)}  geomean {geo(spa):.2f}x")
     print(f"      wins vs native: {winsn}/{len(spn)}  geomean {geo(spn):.2f}x")
     print(f"      parity failures: {len(fails)}")
     print(f"      median run-to-run spread: {med_spread * 100:.0f}%")
