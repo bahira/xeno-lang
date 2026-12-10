@@ -41,6 +41,8 @@ TOL = {
     "histogram_softmax_f32": 1e-4, "sinkhorn_4x4_f32": 1e-4,
 }
 DEFAULT_TOL = 1e-4
+# absolute floor for values near zero (relative error is meaningless there)
+ATOL = 1e-5
 POSITIVE = {"p", "prob", "probs", "scale", "mass"}
 
 

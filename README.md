@@ -1,5 +1,7 @@
 # XL - Xeno-AI Language
 
+[![CI](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml)
+
 A small, statically shaped, AI-native language that compiles to C99.
 XL makes tensor shapes part of the type system, exposes AI primitives as
 builtins, and lets one backend specialize the same source for scalar or
