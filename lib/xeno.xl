@@ -1,0 +1,79 @@
+// XENO codec in XL (issue #6).
+//
+// Two formats over f32 arrays:
+//   bf16_pack / bf16_unpack   - the bf16 kernel bench/cref.c already had:
+//                              16 bits per weight, bit-for-bit identical.
+//   xeno_pack / xeno_unpack   - block packing with a shared exponent: one
+//                              bf16 exponent byte per B weights, then per
+//                              weight sign | 3-bit exponent delta | 4-bit
+//                              mantissa = 9 bits per weight.
+
+const N: usize = 32768
+const B: usize = 8
+const NB: usize = N / B
+const ENC_N: usize = NB * (B + 1)
+
+// bf16 round-to-nearest-even of an f32; NaN stays a quiet NaN, sign kept.
+// Mirrors f32_to_bf16 in bench/cref.c exactly, including the NaN path.
+fn bf16_rne(x: f32) -> u32 {
+  let u: u32 = bits_f32(x)
+  let r: u32 = (u + 0x7FFF + ((u >> 16) & 1)) >> 16
+  let nan: bool = ((u & 0x7F800000) == 0x7F800000) && ((u & 0x007FFFFF) != 0)
+  return nan ? ((u >> 16) | 0x0040) : r
+}
+
+@export
+fn bf16_pack(out: u16[N], x: f32[N]) -> void {
+  for i in 0..N { out[i] = u16(bf16_rne(x[i])) }
+}
+
+@export
+fn bf16_unpack(out: f32[N], q: u16[N]) -> void {
+  for i in 0..N { out[i] = from_bits_f32(u32(q[i]) << 16) }
+}
+
+// Encode: per block the largest bf16 exponent, then each weight as
+// sign, min(exponent delta, 7) and the top 4 mantissa bits. A weight more
+// than 7 octaves under the block max shares delta 7: its absolute error
+// stays below one ulp of the block max.
+@export
+fn xeno_pack(enc: u8[ENC_N], x: f32[N]) -> void {
+  for blk in 0..NB {
+    let base: usize = blk * B
+    let eb: usize = blk * (B + 1)
+    let emax: u32 = 0
+    for j in 0..B {
+      let e: u32 = (bf16_rne(x[base + j]) >> 7) & 0xFF
+      if e > emax { emax = e }
+    }
+    enc[eb] = u8(emax)
+    for j in 0..B {
+      let bf: u32 = bf16_rne(x[base + j])
+      let s: u32 = bf >> 15
+      let e: u32 = (bf >> 7) & 0xFF
+      let d: u32 = emax > e ? emax - e : 0
+      let dd: u32 = d > 7 ? 7 : d
+      let m: u32 = (bf & 0x7F) >> 3
+      enc[eb + 1 + j] = u8((s << 7) | (dd << 4) | m)
+    }
+  }
+}
+
+// Decode: exponent = shared - delta (clamped at 0), mantissa rounded at its
+// midpoint. A block whose shared exponent is 0 decodes to signed zeros.
+@export
+fn xeno_unpack(out: f32[N], enc: u8[ENC_N]) -> void {
+  for blk in 0..NB {
+    let base: usize = blk * B
+    let eb: usize = blk * (B + 1)
+    let es: u32 = u32(enc[eb])
+    for j in 0..B {
+      let c: u32 = u32(enc[eb + 1 + j])
+      let s: u32 = c >> 7
+      let dd: u32 = (c >> 4) & 7
+      let m: u32 = ((c & 15) << 3) | 4
+      let e: u32 = es > dd ? es - dd : 0
+      out[base + j] = es == 0 ? from_bits_f32(s << 31) : from_bits_f32((s << 31) | (e << 23) | (m << 16))
+    }
+  }
+}
