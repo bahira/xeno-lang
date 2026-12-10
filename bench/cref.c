@@ -979,3 +979,52 @@ void cref_plato_transfer_f64(double *out, double *R, double *v, double s) {
     plato_mv(R, v, t);
     for (int i = 0; i < PLATO_D; i++) out[i] = s * t[i];
 }
+
+/* --------------------------------------- shape scaling (issue #16) */
+/* The same softmax row kernel at three shapes. The shape table lives here once
+ * and mirrors the consts at the end of kernels.xl. */
+
+#define SC_COLS 128
+#define SC_ROWS_S 128
+#define SC_ROWS_M 512
+#define SC_ROWS_L 2048
+
+static void softmax_row_f32(float *out, float *in) {
+    float m = in[0];
+    for (int c = 1; c < SC_COLS; c++) if (in[c] > m) m = in[c];
+    float s = 0.0f;
+    for (int c = 0; c < SC_COLS; c++) {
+        float e = expf(in[c] - m);
+        out[c] = e;
+        s += e;
+    }
+    for (int c = 0; c < SC_COLS; c++) out[c] /= s;
+}
+
+void cref_softmax_scaling_small_f32(float *out, float *in) {
+    for (int r = 0; r < SC_ROWS_S; r++)
+        softmax_row_f32(out + r * SC_COLS, in + r * SC_COLS);
+}
+
+void cref_softmax_scaling_mid_f32(float *out, float *in) {
+    for (int r = 0; r < SC_ROWS_M; r++)
+        softmax_row_f32(out + r * SC_COLS, in + r * SC_COLS);
+}
+
+void cref_softmax_scaling_large_f32(float *out, float *in) {
+    for (int r = 0; r < SC_ROWS_L; r++)
+        softmax_row_f32(out + r * SC_COLS, in + r * SC_COLS);
+}
+
+/* ----------------------------------------------- streaming (issue #16) */
+/* 4M f32 = 16 MB per buffer: the working set is far beyond the 4 MB L3. */
+
+#define STREAM_N (4 * 1024 * 1024)
+
+void cref_stream_add_f32(float *out, float *a, float *b) {
+    for (int i = 0; i < STREAM_N; i++) out[i] = a[i] + b[i];
+}
+
+void cref_stream_relu_f32(float *out, float *in) {
+    for (int i = 0; i < STREAM_N; i++) out[i] = in[i] > 0.0f ? in[i] : 0.0f;
+}

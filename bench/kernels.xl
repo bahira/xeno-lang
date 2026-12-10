@@ -1092,3 +1092,54 @@ fn top_k16_f32(idx: i32[16], val: f32[16], in: f32[N]) -> void {
   }
   for i in 0..N { top16_insert(val, idx, in[i], i32(i)) }
 }
+
+// ------------------------------------- shape scaling + streaming (issue #16)
+
+// One softmax family instantiated at three shapes. Every shape comes from this
+// table: the exported kernels only name the constants, so changing a shape
+// re-specializes all of them from one place.
+const SC_COLS: usize = 128
+const SC_ROWS_S: usize = 128
+const SC_ROWS_M: usize = 512
+const SC_ROWS_L: usize = 2048
+
+fn softmax_row_f32(out: f32[SC_COLS], in: f32[SC_COLS]) -> void {
+  let m: f32 = in[0]
+  for c in 1..SC_COLS { if in[c] > m { m = in[c] } }
+  let s: f32 = 0.0
+  for c in 0..SC_COLS {
+    let e: f32 = exp_fast(in[c] - m)
+    out[c] = e
+    s += e
+  }
+  for c in 0..SC_COLS { out[c] /= s }
+}
+
+@export
+fn softmax_scaling_small_f32(out: f32[SC_ROWS_S][SC_COLS], in: f32[SC_ROWS_S][SC_COLS]) -> void {
+  for r in 0..SC_ROWS_S { softmax_row_f32(out[r], in[r]) }
+}
+
+@export
+fn softmax_scaling_mid_f32(out: f32[SC_ROWS_M][SC_COLS], in: f32[SC_ROWS_M][SC_COLS]) -> void {
+  for r in 0..SC_ROWS_M { softmax_row_f32(out[r], in[r]) }
+}
+
+@export
+fn softmax_scaling_large_f32(out: f32[SC_ROWS_L][SC_COLS], in: f32[SC_ROWS_L][SC_COLS]) -> void {
+  for r in 0..SC_ROWS_L { softmax_row_f32(out[r], in[r]) }
+}
+
+// Working set far beyond the 4 MB L3: 4M f32 = 16 MB per buffer, so the timing
+// measures DRAM bandwidth instead of cache bandwidth.
+const STREAM_N: usize = 4 * 1024 * 1024
+
+@export
+fn stream_add_f32(out: f32[STREAM_N], a: f32[STREAM_N], b: f32[STREAM_N]) -> void {
+  for i in 0..STREAM_N { out[i] = a[i] + b[i] }
+}
+
+@export
+fn stream_relu_f32(out: f32[STREAM_N], in: f32[STREAM_N]) -> void {
+  for i in 0..STREAM_N { out[i] = in[i] > 0.0 ? in[i] : 0.0 }
+}
