@@ -1,0 +1,167 @@
+// XPv4-style retrieval engine as an XL library (issue #7).
+//
+// Three pieces, all over existing XL primitives:
+//   - exact top-k retrieval with branch-and-bound page pruning (dual AABB
+//     bounds per page, pages visited in decreasing upper-bound order),
+//   - a Hamming sketch of sign bits (u64 word per 64 inputs) and its distance,
+//   - M61 (2^61 - 1) multiplicative hashing.
+//
+// The kernels in bench/kernels.xl (xpv4_topk_f32, hamming64_sketch_f32) are the
+// flat-scan versions; this file reuses their ideas but adds the pruning layer.
+
+const D: usize = 64          // embedding dimension
+const ROWS: usize = 1024     // database rows
+const PAGES: usize = 16      // branch-and-bound pages
+const PPR: usize = ROWS / PAGES
+const K: usize = 8           // top-k
+
+const HN: usize = 32768      // Hamming sketch inputs
+const HW: usize = HN / 64    // one u64 word per 64 inputs
+
+// ------------------------------------------------------------ M61 hashing
+// p = 2^61 - 1 is prime; 2^61 == 1 (mod p), so a 64-bit word folds by
+// (x & p) + (x >> 61).
+
+const M61_P: u64 = 2305843009213693951
+const M61_C: u64 = 2177342782468422681   // 0x9E3779B97F4A7C15 mod 2^61-1
+
+@export
+fn m61_reduce(x: u64) -> u64 {
+  let r: u64 = (x & M61_P) + (x >> 61)
+  r = (r & M61_P) + (r >> 61)
+  if r == M61_P { r = 0 }
+  return r
+}
+
+// Shift-and-add over the 61 bits of b: exact without a 128-bit type, and every
+// intermediate stays below 2^62 so nothing overflows.
+@export
+fn m61_mul(a: u64, b: u64) -> u64 {
+  let y: u64 = m61_reduce(b)
+  let x: u64 = m61_reduce(a)
+  let r: u64 = 0
+  for i in 0..61 {
+    if ((y >> i) & 1) != 0 { r = m61_reduce(r + x) }
+    x = m61_reduce(x + x)
+  }
+  return r
+}
+
+@export
+fn m61_hash(x: u64) -> u64 {
+  return m61_mul(x, M61_C)
+}
+
+// --------------------------------------------------------- Hamming sketch
+// The sign bit of each input becomes one bit; the word's popcount is the
+// number of negatives in the group. Distance is popcount(a ^ b) per word.
+
+@export
+fn hamming64_sketch(out: u64[HW], in: f32[HN]) -> u32 {
+  let total: u32 = 0
+  for w in 0..HW {
+    let word: u64 = 0
+    for b in 0..64 {
+      word |= u64(bits_f32(in[w * 64 + b]) >> 31) << b
+    }
+    out[w] = word
+    total += u32(popcount(word))
+  }
+  return total
+}
+
+@export
+fn hamming_dist64(a: u64[HW], b: u64[HW]) -> u32 {
+  let total: u32 = 0
+  for w in 0..HW { total += u32(popcount(a[w] ^ b[w])) }
+  return total
+}
+
+// ----------------------------------------------------------- top-k retrieval
+
+// Insert (v, ix) into a descending top-K list; ties keep the earlier entry,
+// exactly like cref.c's top8_insert.
+fn topk_insert(bv: f32[K], bi: i32[K], v: f32, ix: i32) -> void {
+  if !(v > bv[K - 1]) { return }
+  let pos: usize = 0
+  while pos < K && bv[pos] >= v { pos += 1 }
+  for jj in 0..(K - 1 - pos) {
+    let j: usize = K - 1 - jj
+    bv[j] = bv[j - 1]
+    bi[j] = bi[j - 1]
+  }
+  bv[pos] = v
+  bi[pos] = ix
+}
+
+// Per-page, per-dimension AABB: min and max over the page's rows.
+fn page_bounds(lo: f32[PAGES][D], hi: f32[PAGES][D], db: f32[ROWS][D]) -> void {
+  for p in 0..PAGES {
+    for d in 0..D {
+      let mn: f32 = db[p * PPR, d]
+      let mx: f32 = mn
+      for r in 1..PPR {
+        let v: f32 = db[p * PPR + r, d]
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+      }
+      lo[p, d] = mn
+      hi[p, d] = mx
+    }
+  }
+}
+
+// Upper bound of q . x over the page: per dimension pick the AABB corner the
+// sign of q[d] favours. f64 keeps the sum tighter than the f32 scores.
+fn page_ub(p: usize, lo: f32[PAGES][D], hi: f32[PAGES][D], q: f32[D]) -> f64 {
+  let s: f64 = 0.0
+  for d in 0..D {
+    let qd: f64 = f64(q[d])
+    let a: f64 = qd * f64(lo[p, d])
+    let b: f64 = qd * f64(hi[p, d])
+    s += a > b ? a : b
+  }
+  return s
+}
+
+// Exact top-K. visited[0] receives the number of pages actually scanned.
+@export
+fn xpv4_topk_bb(idx: i32[K], score: f32[K], visited: i32[1], db: f32[ROWS][D], query: f32[D]) -> void {
+  for j in 0..K {
+    score[j] = -3.4028235e38
+    idx[j] = -1
+  }
+  let lo: f32[PAGES][D]
+  let hi: f32[PAGES][D]
+  page_bounds(lo, hi, db)
+  let ub: f64[PAGES]
+  for p in 0..PAGES { ub[p] = page_ub(p, lo, hi, query) }
+  let done: bool[PAGES]
+  for p in 0..PAGES { done[p] = false }
+  let n: i32 = 0
+  for it in 0..PAGES {
+    let best: usize = PAGES
+    let bub: f64 = 0.0
+    for p in 0..PAGES {
+      if !done[p] && (best == PAGES || ub[p] > bub) {
+        best = p
+        bub = ub[p]
+      }
+    }
+    if best == PAGES { break }
+    // shortcut: the bound is exact in f64 but the scores are f32, so a page is
+    // only dropped when it is below the k-th score by more than the f32 dot
+    // rounding error (~1e-4 here); widen the margin for larger magnitudes.
+    let thr: f64 = f64(score[K - 1]) - 1e-3 * (1.0 + fabs(f64(score[K - 1])))
+    if bub < thr { break }
+    done[best] = true
+    n += 1
+    for r in 0..PPR {
+      let row: usize = best * PPR + r
+      let s: f32 = 0.0
+      for d in 0..D { s += db[row, d] * query[d] }
+      topk_insert(score, idx, s, i32(row))
+    }
+  }
+  visited[0] = n
+}
