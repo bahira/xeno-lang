@@ -321,6 +321,160 @@ fn f(x: f32) -> f32 { return sqrtf(x) }
             run = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_struct_codegen(self):
+        code, _ = compile_src("""
+struct Vec2 { x: f32 y: f32 }
+@export
+fn f(x: f32) -> f32 {
+  let v: Vec2
+  v.x = x
+  v.y = 2.0
+  return v.x + v.y
+}
+""")
+        self.assertIn("typedef struct Vec2 {", code)
+        self.assertIn("float x;", code)
+        self.assertIn("Vec2 v = {0};", code)
+        self.assertIn("v.x = x;", code)
+
+    def test_struct_nested_and_array_fields(self):
+        code, _ = compile_src("""
+struct Vec2 { x: f32 y: f32 }
+struct Particle { pos: Vec2 vel: Vec2 mass: f32 history: f32[4] }
+fn f(p: Particle) -> f32 { return p.pos.x + p.history[0] }
+""")
+        self.assertIn("Vec2 pos;", code)
+        self.assertIn("float history[4];", code)
+        self.assertIn("p.pos.x", code)
+        self.assertIn("(p.history)[0]", code)
+
+    def test_struct_pass_by_value_and_return(self):
+        code, _ = compile_src("""
+struct Vec2 { x: f32 y: f32 }
+fn make(x: f32) -> Vec2 { let v: Vec2 v.x = x return v }
+fn norm2(v: Vec2) -> f32 { return v.x * v.x }
+""")
+        self.assertIn("static inline Vec2 xl_make(float x)", code)
+        self.assertIn("static inline float xl_norm2(Vec2 v)", code)
+
+    def test_struct_pointer_param(self):
+        code, _ = compile_src("""
+struct Vec2 { x: f32 y: f32 }
+fn bump(p: &Vec2, d: f32) { p.x += d }
+fn f() -> f32 {
+  let v: Vec2
+  let q: &Vec2 = &v
+  bump(q, 1.0)
+  q.y = 2.0
+  return v.x
+}
+""")
+        self.assertIn("Vec2 * p", code)
+        self.assertIn("(p)->x += d;", code)
+        self.assertIn("Vec2 * q = &(v);", code)
+        self.assertIn("xl_bump(q, 1.0f);", code)
+        self.assertIn("(q)->y = 2.0f;", code)
+
+    def test_struct_array(self):
+        code, _ = compile_src("""
+struct P { m: f32 }
+fn f(ps: P[4]) -> f32 {
+  let acc: f32 = 0.0
+  for i in 0..4 { ps[i].m = ps[i].m + 1.0 acc += ps[i].m }
+  let local: P[2]
+  local[0].m = acc
+  let pair: P[2] = [local[0], local[1]]
+  return local[0].m + pair[1].m
+}
+""")
+        self.assertIn("P *restrict ps", code)
+        self.assertIn("P local[2] = {0};", code)
+        self.assertIn("P pair[2] = {(local)[0], (local)[1]};", code)
+        self.assertIn("(ps)[i].m", code)
+
+    def test_struct_errors(self):
+        for src in (
+                # unknown field
+                "struct S { x: f32 }\nfn f(s: S) -> f32 { return s.y }",
+                # field access on a scalar
+                "struct S { x: f32 }\nfn f(x: f32) -> f32 { return x.x }",
+                # a struct is not a scalar
+                "struct S { x: f32 }\nstruct T { s: S }\nfn f(t: T) -> f32 { let v: f32 = t.s return v }",
+                # no compound assignment on a struct
+                "struct S { x: f32 }\nfn f(s: S) { s += s }",
+                # self-reference is not a complete type
+                "struct S { s: S }",
+                # duplicate struct name
+                "struct S { x: f32 }\nstruct S { y: f32 }",
+                # a struct argument does not match a pointer parameter
+                "struct S { x: f32 }\nfn g(p: &S) { }\nfn f(s: S) { g(s) }",
+                # no arithmetic on a struct
+                "struct S { x: f32 }\nfn f(a: S, b: S) -> S { return a + b }",
+                # no equality on a struct value
+                "struct S { x: f32 }\nfn f(a: S, b: S) -> bool { return a == b }",
+                # no scalar fill of a record array
+                "struct S { x: f32 }\nfn f() -> f32 { let a: S[2] = 0.0 return a[0].x }",
+                # an array literal element must match the record exactly
+                "struct S { x: f32 }\nfn f(s: S) -> f32 { let a: S[2] = [s, &s] return a[0].x }",
+                # no pointer arithmetic
+                "struct S { x: f32 }\nfn f(p: &S, q: &S) -> &S { return p + q }",
+                # no cast of a record or pointer
+                "struct S { x: f32 }\nfn f(p: &S) -> f32 { return f32(p) }",
+                # an empty record is not a C type
+                "struct S { }",
+        ):
+            with self.assertRaises(xlc.XLError, msg=src):
+                compile_src(src)
+
+    def test_struct_end_to_end_gcc(self):
+        src = """
+struct Vec2 { x: f32 y: f32 }
+fn make(x: f32, y: f32) -> Vec2 {
+  let v: Vec2
+  v.x = x
+  v.y = y
+  return v
+}
+fn bump(p: &Vec2, d: f32) {
+  p.x += d
+  p.y += d
+}
+@export
+fn run(x: f32) -> f32 {
+  let v: Vec2 = make(x, 2.0)
+  bump(&v, 3.0)
+  let ps: Vec2[2]
+  ps[0] = v
+  ps[1].x = ps[0].x * 2.0
+  return ps[0].x + ps[0].y + ps[1].x
+}
+"""
+        driver = """
+#include <stdio.h>
+float xl_run(float x);
+int main(void) {
+    float r = xl_run(1.0f); /* v=(4,5), ps[1].x=8 -> 17 */
+    printf("%f\\n", r);
+    return (r > 16.99f && r < 17.01f) ? 0 : 1;
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            c = os.path.join(d, "s.c")
+            drv = os.path.join(d, "main.c")
+            exe = os.path.join(d, "s.exe" if os.name == "nt" else "s")
+            code, _ = compile_src(src)
+            with open(c, "w") as f:
+                f.write(code)
+            with open(drv, "w") as f:
+                f.write(driver)
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"), c, drv, "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32

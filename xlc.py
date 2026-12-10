@@ -151,12 +151,14 @@ def lex(src: str) -> list[Tok]:
 class TypeRef:
     base: str
     dims: list[Any] = field(default_factory=list)
+    ptr: bool = False
 
 
 @dataclass
 class Type:
     base: str
     dims: tuple[int, ...] = ()
+    ptr: bool = False
 
     @property
     def is_array(self) -> bool:
@@ -170,7 +172,7 @@ class Type:
         return p
 
     def __str__(self) -> str:
-        return self.base + "".join(f"[{d}]" for d in self.dims)
+        return ("&" if self.ptr else "") + self.base + "".join(f"[{d}]" for d in self.dims)
 
 
 class Node:
@@ -230,6 +232,17 @@ class Call(Node):
 class Index(Node):
     base: Node
     indices: list[Node]
+
+
+@dataclass
+class Field(Node):
+    base: Node
+    name: str
+
+
+@dataclass
+class AddrOf(Node):
+    expr: Node
 
 
 @dataclass
@@ -305,6 +318,12 @@ class ConstDecl:
 
 
 @dataclass
+class StructDecl:
+    name: str
+    fields: list[tuple[str, TypeRef]]
+
+
+@dataclass
 class Param:
     name: str
     type_ref: TypeRef
@@ -375,6 +394,8 @@ class Parser:
                 decls.append(self.parse_const())
             elif self.at("extern"):
                 decls.append(self.parse_extern())
+            elif self.at("struct"):
+                decls.append(self.parse_struct())
             else:
                 decls.append(self.parse_fn())
         return Program(decls)
@@ -407,6 +428,23 @@ class Parser:
         self.expect("=")
         expr = self.parse_expr()
         d = ConstDecl(name, tr, expr)
+        d.line, d.col = tok.line, tok.col
+        return d
+
+    def parse_struct(self) -> StructDecl:
+        """`struct Name { field: type ... }`: a fixed-size record type."""
+        tok = self.expect("struct")
+        name = self.expect_id()
+        self.expect("{")
+        fields: list[tuple[str, TypeRef]] = []
+        while not self.at("}"):
+            fname = self.expect_id()
+            self.expect(":")
+            fields.append((fname, self.parse_type()))
+            if not self.eat(","):
+                self.eat(";")
+        self.expect("}")
+        d = StructDecl(name, fields)
         d.line, d.col = tok.line, tok.col
         return d
 
@@ -451,13 +489,14 @@ class Parser:
         return fn
 
     def parse_type(self) -> TypeRef:
+        ptr = self.eat("&")
         base = self.expect_id()
         dims = []
         while self.at("["):
             self.expect("[")
             dims.append(self.parse_expr())
             self.expect("]")
-        return TypeRef(base, dims)
+        return TypeRef(base, dims, ptr)
 
     def parse_block(self) -> Block:
         self.expect("{")
@@ -585,9 +624,11 @@ class Parser:
         return self._binary(self.parse_unary, ("*", "/", "%"))
 
     def parse_unary(self) -> Node:
-        if self.peek().kind == "punct" and self.peek().val in ("-", "+", "!", "~"):
+        if self.peek().kind == "punct" and self.peek().val in ("-", "+", "!", "~", "&"):
             op = self.peek().val
             self.i += 1
+            if op == "&":
+                return AddrOf(self.parse_unary())
             return Un(op, self.parse_unary())
         return self.parse_postfix()
 
@@ -610,6 +651,8 @@ class Parser:
                     idx.append(self.parse_expr())
                 self.expect("]")
                 e = Index(e, idx)
+            elif self.eat("."):
+                e = Field(e, self.expect_id())
             else:
                 return e
 
@@ -675,11 +718,11 @@ RESERVED_FNS = MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | {
 
 
 def is_float(t: Type) -> bool:
-    return t.base in ("f32", "f64")
+    return not t.ptr and t.base in ("f32", "f64")
 
 
 def is_int(t: Type) -> bool:
-    return t.base in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize")
+    return not t.ptr and t.base in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize")
 
 
 def is_num(t: Type) -> bool:
@@ -715,6 +758,11 @@ def lvalue_key(e: Node) -> Any:
         if k is None or any(x is None for x in ks):
             return None
         return ("ix", k, tuple(ks))
+    if isinstance(e, Field):
+        k = lvalue_key(e.base)
+        if k is None:
+            return None
+        return ("field", k, e.name)
     return None
 
 
@@ -724,6 +772,7 @@ class Checker:
         self.consts: dict[str, Any] = {}
         self.const_exprs: dict[str, ConstDecl] = {}
         self.const_types: dict[str, Type] = {}
+        self.structs: dict[str, dict[str, Type]] = {}
         self.fns: dict[str, tuple[list[tuple[str, Type]], Type]] = {}
         self.externs: set[str] = set()
         self.current_ret = Type("void")
@@ -774,7 +823,7 @@ class Checker:
         raise XLError("constant expression required")
 
     def resolve(self, tr: TypeRef) -> Type:
-        if tr.base not in BASE_TYPES:
+        if tr.base not in BASE_TYPES and tr.base not in self.structs:
             raise XLError(f"unknown type {tr.base!r}")
         dims = []
         for d in tr.dims:
@@ -784,7 +833,9 @@ class Checker:
             if v <= 0:
                 raise XLError(f"array dimension must be positive, got {v}")
             dims.append(v)
-        return Type(tr.base, tuple(dims))
+        if tr.ptr and dims:
+            raise XLError("pointer to an array is not supported")
+        return Type(tr.base, tuple(dims), tr.ptr)
 
     def check(self) -> None:
         try:
@@ -807,17 +858,45 @@ class Checker:
         for d in self.prog.decls:
             if isinstance(d, ConstDecl):
                 self.const_types[d.name] = self.resolve(d.type_ref)
+        # struct types: a field may only name an earlier struct, which also
+        # rules out recursive and self-referential records
+        seen_structs: set[str] = set()
+        for d in self.prog.decls:
+            if isinstance(d, StructDecl):
+                if d.name in BASE_TYPES:
+                    raise XLError(f"struct name {d.name!r} collides with a builtin type",
+                                  d.line, d.col)
+                if d.name in seen_structs:
+                    raise XLError(f"duplicate struct {d.name!r}", d.line, d.col)
+                seen_structs.add(d.name)
+        for d in self.prog.decls:
+            if isinstance(d, StructDecl):
+                self.cur_decl = d
+                fields: dict[str, Type] = {}
+                for fname, ftr in d.fields:
+                    if fname in fields:
+                        raise XLError(f"{d.name}: duplicate field {fname!r}")
+                    ft = self.resolve(ftr)
+                    if ft.base == "void":
+                        raise XLError(f"{d.name}.{fname}: a field cannot be void")
+                    fields[fname] = ft
+                if not fields:
+                    raise XLError(f"struct {d.name}: needs at least one field")
+                self.structs[d.name] = fields
         for d in self.prog.decls:
             self.cur_decl = d
             if isinstance(d, Fn):
                 if not d.extern and d.name in RESERVED_FNS:
                     raise XLError(f"function name {d.name!r} is reserved by the runtime")
+                if d.name in self.structs:
+                    raise XLError(f"function {d.name!r} collides with a struct type")
                 params = [(p.name, self.resolve(p.type_ref)) for p in d.params]
                 seen: set[str] = set()
                 for pname, pt in params:
                     if pname in seen:
                         raise XLError(f"{d.name}: duplicate parameter {pname!r}")
                     seen.add(pname)
+                    self.check_var_name(pname)
                     if pt.base == "void":
                         raise XLError(f"{d.name}: parameter {pname!r} cannot be void")
                 ret = self.resolve(d.ret) if d.ret else Type("void")
@@ -829,6 +908,11 @@ class Checker:
         for d in self.prog.decls:
             if isinstance(d, Fn) and not d.extern:
                 self.check_fn(d)
+
+    def check_var_name(self, name: str) -> None:
+        """A variable would hide the struct typedef inside its C scope."""
+        if name in self.structs:
+            raise XLError(f"{name!r} is a struct type and cannot be a variable name")
 
     def check_fn(self, fn: Fn) -> None:
         try:
@@ -878,6 +962,7 @@ class Checker:
         if isinstance(s, Let):
             if s.name in env:
                 raise XLError(f"let {s.name}: already declared in this scope")
+            self.check_var_name(s.name)
             if s.type_ref is not None:
                 t = self.resolve(s.type_ref)
                 if t.base == "void":
@@ -892,16 +977,17 @@ class Checker:
                             raise XLError(f"let {s.name}: expected {t.flat} elements, got {len(s.expr.elems)}")
                         for el in s.expr.elems:
                             et = self.infer(el, env)
-                            if et.is_array or not ((is_num(et) and is_num(t)) or et.base == t.base):
+                            elem = Type(t.base)
+                            if et.is_array or not ((is_num(et) and is_num(elem)) or et == elem):
                                 raise XLError(f"let {s.name}: bad element {et} for {t}")
                         env[s.name] = t
                         return
                     et = self.infer(s.expr, env)
                     if t.is_array:
                         if et.is_array:
-                            if et.dims != t.dims or et.base != t.base:
+                            if et != t:
                                 raise XLError(f"let {s.name}: cannot copy {et} into {t}")
-                        elif not is_num(et):
+                        elif not is_num(et) or t.base in self.structs:
                             raise XLError(f"let {s.name}: expected array or scalar fill")
                     elif et.is_array:
                         raise XLError(f"let {s.name}: cannot assign array {et} to scalar {t}")
@@ -924,13 +1010,15 @@ class Checker:
                     raise XLError(f"{s.target.name!r} is a loop variable and is read-only")
                 if s.target.name not in env:
                     raise XLError(f"cannot assign to {s.target.name!r}")
-            elif not isinstance(s.target, Index):
+            elif not isinstance(s.target, (Index, Field)):
                 raise XLError("assignment target is not an lvalue")
             tt = self.infer(s.target, env)
             et = self.infer(s.expr, env)
             if tt.is_array:
                 raise XLError("cannot assign to a whole array")
-            if not (is_num(tt) and is_num(et)) and tt.base != et.base:
+            if s.op != "=" and not (is_num(tt) and is_num(et)):
+                raise XLError(f"operator {s.op!r} needs numeric operands, got {tt} and {et}")
+            if not (is_num(tt) and is_num(et)) and tt != et:
                 raise XLError(f"assignment {tt} = {et}")
             return
         if isinstance(s, For):
@@ -938,6 +1026,7 @@ class Checker:
             et = self.infer(s.end, env)
             if st.is_array or et.is_array or not (is_int(st) and is_int(et)):
                 raise XLError("for bounds must be integers")
+            self.check_var_name(s.var)
             inner = dict(env)
             inner[s.var] = Type("usize")
             self.loop_depth += 1
@@ -972,8 +1061,9 @@ class Checker:
                     raise XLError("return with value in void function")
                 if t.is_array:
                     raise XLError("cannot return an array")
-                if t.base != self.current_ret.base and not (
-                        is_num(t) and is_num(self.current_ret)):
+                if not (t == self.current_ret or (
+                        is_num(t) and is_num(self.current_ret)
+                        and not t.ptr and not self.current_ret.ptr)):
                     raise XLError(f"return {t} from a function declared {self.current_ret}")
             elif self.current_ret.base != "void":
                 raise XLError(f"return needs {self.current_ret}")
@@ -1009,11 +1099,15 @@ class Checker:
                 raise XLError(f"unknown identifier {e.name!r}")
         elif isinstance(e, Cast):
             t = self.resolve(e.type)
+            src = self.infer(e.expr, env)
             if t.is_array:
                 raise XLError("cast to array type")
-            self.infer(e.expr, env)
+            if t.ptr or t.base in self.structs or src.ptr or src.base in self.structs or src.is_array:
+                raise XLError(f"cannot cast {src} to {t}")
         elif isinstance(e, Un):
             a = self.infer(e.expr, env)
+            if a.is_array or (a.base in self.structs and not a.ptr) or (a.ptr and e.op != "!"):
+                raise XLError(f"operator {e.op!r} cannot apply to {a}")
             t = Type("bool") if e.op == "!" else a
         elif isinstance(e, Bin):
             a = self.infer(e.left, env)
@@ -1022,9 +1116,13 @@ class Checker:
                 raise XLError("arrays cannot be used directly in arithmetic; index them")
             op = e.op
             if op in ("&&", "||"):
+                if (a.base in self.structs and not a.ptr) or (b.base in self.structs and not b.ptr):
+                    raise XLError(f"'{op}' needs scalar operands, got {a} and {b}")
                 t = Type("bool")
             elif op in ("==", "!="):
-                if a.base != b.base and not (is_num(a) and is_num(b)):
+                if (a.base in self.structs and not a.ptr) or (b.base in self.structs and not b.ptr):
+                    raise XLError(f"cannot compare {a} with {b}: records have no equality")
+                if (a.base != b.base or a.ptr != b.ptr) and not (is_num(a) and is_num(b)):
                     raise XLError(f"cannot compare {a} with {b}")
                 t = Type("bool")
             elif op in ("<", "<=", ">", ">="):
@@ -1050,9 +1148,30 @@ class Checker:
             b = self.infer(e.b, env)
             if a.is_array or b.is_array:
                 raise XLError("ternary on arrays is not supported")
+            if (a.base in self.structs and not a.ptr) or (b.base in self.structs and not b.ptr):
+                raise XLError("ternary on structs is not supported")
             t = Type("f64") if "f64" in (a.base, b.base) else a
         elif isinstance(e, Call):
             t = self.infer_call(e, env)
+        elif isinstance(e, AddrOf):
+            a = self.infer(e.expr, env)
+            if a.is_array:
+                raise XLError("cannot take the address of an array")
+            if a.ptr:
+                raise XLError("pointer to a pointer is not supported")
+            if not isinstance(e.expr, (Ident, Index, Field)):
+                raise XLError("address-of needs an lvalue")
+            t = Type(a.base, a.dims, True)
+        elif isinstance(e, Field):
+            bt = self.infer(e.base, env)
+            if bt.is_array:
+                raise XLError("field access on an array; index it first")
+            if bt.base not in self.structs:
+                raise XLError(f"field access on non-struct {bt}")
+            fields = self.structs[bt.base]
+            if e.name not in fields:
+                raise XLError(f"{bt.base} has no field {e.name!r}")
+            t = fields[e.name]
         elif isinstance(e, Index):
             bt = self.infer(e.base, env)
             if not bt.is_array:
@@ -1088,7 +1207,7 @@ class Checker:
                     arrays.append((pname, arg))
                 elif at.is_array:
                     raise XLError(f"{e.name}({pname}): expected scalar, got {at}")
-                elif not ((is_num(at) and is_num(pt)) or at.base == pt.base):
+                elif not ((is_num(at) and is_num(pt)) or at == pt):
                     raise XLError(f"{e.name}({pname}): expected {pt}, got {at}")
             # every array parameter is `restrict`: two arguments aliasing the
             # same memory would be undefined behaviour
@@ -1104,8 +1223,8 @@ class Checker:
         if e.name in MATH1 or e.name in MATH2 or e.name in MATH3 or e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1:
             for a in e.args:
                 at = self.infer(a, env)
-                if at.is_array:
-                    raise XLError(f"{e.name}: array argument")
+                if at.is_array or at.ptr or at.base in self.structs:
+                    raise XLError(f"{e.name}: expected a numeric scalar, got {at}")
             if e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1:
                 for a in e.args:
                     if a.ty and a.ty.base == "f64":
@@ -1165,8 +1284,8 @@ class Checker:
 
     def scalar(self, e: Node, env: dict[str, Type], what: str) -> Type:
         t = self.infer(e, env)
-        if t.is_array:
-            raise XLError(f"{what}: expected a scalar, got {t}")
+        if t.is_array or t.ptr or t.base in self.structs:
+            raise XLError(f"{what}: expected a numeric scalar, got {t}")
         return t
 
 
@@ -1220,16 +1339,40 @@ class Codegen:
         self.lines.append("    " * self.ind + s)
 
     def ctype(self, t: Type) -> str:
-        return CTYPE[t.base]
+        if t.base in CTYPE:
+            base = CTYPE[t.base]
+        elif t.base in self.ck.structs:
+            base = t.base
+        else:
+            raise XLError(f"codegen: unknown type {t.base!r}")
+        return base + (" *" if t.ptr else "")
+
+    def is_struct_value(self, t: Type) -> bool:
+        return not t.ptr and not t.dims and t.base in self.ck.structs
 
     def param_decl(self, name: str, t: Type, restrict: bool = True) -> str:
         if t.is_array:
             return f"{self.ctype(t)} *{'restrict ' if restrict else ''}{name}"
         return f"{self.ctype(t)} {name}"
 
+    def gen_struct(self, d: StructDecl) -> list[str]:
+        lines = [f"typedef struct {d.name} {{"]
+        for fname, ft in self.ck.structs[d.name].items():
+            if ft.is_array:
+                lines.append(f"    {self.ctype(ft)} {fname}[{ft.flat}];")
+            else:
+                lines.append(f"    {self.ctype(ft)} {fname};")
+        lines.append(f"}} {d.name};")
+        return lines
+
     def generate(self) -> str:
         out = ["/* generated by xlc - do not edit */",
                '#include "xl_runtime.h"', ""]
+        # record types first: parameters, returns and locals may use them
+        for d in self.prog.decls:
+            if isinstance(d, StructDecl):
+                out.extend(self.gen_struct(d))
+                out.append("")
         # extern declarations are emitted verbatim: they name C symbols
         for d in self.prog.decls:
             if isinstance(d, Fn) and d.extern:
@@ -1296,7 +1439,8 @@ class Codegen:
                     self.emit(f"{self.ctype(t)} {s.name}[{t.flat}] = {{0}};")
             else:
                 if s.expr is None:
-                    self.emit(f"{self.ctype(t)} {s.name} = 0;")
+                    init = "{0}" if self.is_struct_value(t) else "0"
+                    self.emit(f"{self.ctype(t)} {s.name} = {init};")
                 else:
                     self.emit(f"{self.ctype(t)} {s.name} = {self.expr(s.expr)};")
             return
@@ -1405,6 +1549,14 @@ class Codegen:
             return f"({self.expr(e.cond)} ? {self.expr(e.a)} : {self.expr(e.b)})"
         if isinstance(e, Call):
             return self.call(e)
+        if isinstance(e, AddrOf):
+            return f"&({self.expr(e.expr)})"
+        if isinstance(e, Field):
+            base = self.expr(e.base)
+            # a struct pointer auto-dereferences: `p.x` on `&S` is `p->x`
+            if e.base.ty is not None and e.base.ty.ptr:
+                return f"({base})->{e.name}"
+            return f"{base}.{e.name}"
         if isinstance(e, Index):
             ptr, off, dims = self.index_parts(e)
             if e.ty and e.ty.is_array:
