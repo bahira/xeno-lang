@@ -8,8 +8,8 @@ session can honestly go.
 
 | # | Milestone | Issue | Done when | Size |
 |---|---|---|---|---|
-| M10 | phi32/phi16 bijections + bucket-factored dot in the runtime | #30 | exhaustive 16-bit parity in test_runtime.c, wired into verify_codex.py | S (quick win) |
-| M11 | Explicit SIMD codegen + @align(64) SoA | #31 | int8_pack >= 2.0x vs equal-flags C, 0 parity regressions | L |
+| M10 | phi32/phi16 bijections + bucket-factored dot in the runtime | #31 | exhaustive 16-bit parity in test_runtime.c, wired into verify_codex.py | S (quick win) |
+| M11 | Explicit SIMD codegen + @align(64) SoA | #30 | int8_pack >= 2.0x vs equal-flags C, 0 parity regressions | L |
 | M12 | Generics over shapes | #3 | `fn f<S: usize>` monomorphizes and is tested | L |
 | M13 | XENO codec as an XL library | #6 | lib/xeno.xl round-trips against the C reference | M |
 | M14 | XPv4 retrieval engine as an XL library | #7 | lib/xpv4.xl top-k matches the C reference | M |
