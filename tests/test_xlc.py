@@ -301,6 +301,26 @@ fn f(x: f32) -> f32 { return sqrtf(x) }
             run = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_plato_kernels_match_c(self):
+        # the XL Plato's Key kernels vs the C reference and the true key
+        with tempfile.TemporaryDirectory() as d:
+            gen = os.path.join(d, "kernels.c")
+            r = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "xlc.py"),
+                 os.path.join(ROOT, "bench", "kernels.xl"), "-o", gen],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            exe = os.path.join(d, "plato.exe" if os.name == "nt" else "plato")
+            r = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(ROOT, "runtime"),
+                 os.path.join(HERE, "test_plato.c"), gen,
+                 os.path.join(ROOT, "bench", "cref.c"), "-lm", "-o", exe],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32

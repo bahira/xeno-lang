@@ -421,7 +421,9 @@ def main() -> int:
 
     inc = ["-I", str(ROOT / "runtime")]
     common = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror"] + inc
-    link = ["-Wl,--stack,16777216"]
+    # 16 MB stack: big static-shape kernels (Plato's 128x128 f64 workspaces) need
+    # it. --stack is a MinGW linker option; Linux ld does not know it.
+    link = ["-Wl,--stack,16777216"] if os.name == "nt" else []
 
     print("[2/5] building verify (XL at the timed flags, C reference at -O2) ...")
     xl_flags = ["-O3", "-mavx2", "-mfma", "-ffast-math", "-fopenmp-simd"]

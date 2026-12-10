@@ -781,3 +781,86 @@ fn histogram_softmax_f32(out: f32[ROWS], in: f32[N]) -> void {
   }
   for j in 0..256 { out[j] = e[j] / s }
 }
+
+// ------------------------------------------------------------ Plato's Key
+// Orthogonal Procrustes fit (Higham polar iteration) and the adjoint
+// transfer, from xpv4-plato-d128: fit b = s R a on anchor pairs, then map a
+// query with s R^T so the donor index is queried unchanged.
+const PD: usize = 128
+const PA: usize = 512
+const AUG: usize = 2 * PD
+
+fn plato_inv(A: f64[PD][PD], out: f64[PD][PD]) -> void {
+  let M: f64[PD][AUG]
+  for i in 0..PD {
+    for j in 0..PD {
+      M[i, j] = A[i, j]
+      M[i, PD + j] = (i == j) ? 1.0 : 0.0
+    }
+  }
+  for c in 0..PD {
+    let piv: usize = c
+    let best: f64 = fabs(M[c, c])
+    for r in c + 1..PD {
+      if fabs(M[r, c]) > best { best = fabs(M[r, c]); piv = r }
+    }
+    if piv != c {
+      for j in 0..AUG { let t: f64 = M[c, j]; M[c, j] = M[piv, j]; M[piv, j] = t }
+    }
+    let inv: f64 = 1.0 / M[c, c]
+    for j in 0..AUG { M[c, j] *= inv }
+    for r in 0..PD {
+      if r != c {
+        let f: f64 = M[r, c]
+        if f != 0.0 { for j in 0..AUG { M[r, j] -= f * M[c, j] } }
+      }
+    }
+  }
+  for i in 0..PD { for j in 0..PD { out[i, j] = M[i, PD + j] } }
+}
+
+@export
+fn plato_fit_f64(R: f64[PD][PD], A: f64[PD][PA], B: f64[PD][PA]) -> f64 {
+  let M: f64[PD][PD]
+  for i in 0..PD {
+    for j in 0..PD {
+      let s: f64 = 0.0
+      for p in 0..PA { s += B[i, p] * A[j, p] }
+      M[i, j] = s
+    }
+  }
+  let mn: f64 = 0.0
+  for i in 0..PD { for j in 0..PD { mn += M[i, j] * M[i, j] } }
+  mn = sqrt(mn)
+  for i in 0..PD { for j in 0..PD { R[i, j] = M[i, j] / mn } }
+  for it in 0..40 {
+    let inv: f64[PD][PD]
+    plato_inv(R, inv)
+    for i in 0..PD { for j in 0..PD { R[i, j] = 0.5 * (R[i, j] + inv[j, i]) } }
+  }
+  let tr: f64 = 0.0
+  for i in 0..PD { for j in 0..PD { tr += R[i, j] * M[i, j] } }
+  let af2: f64 = 0.0
+  for p in 0..PA { for d in 0..PD { af2 += A[d, p] * A[d, p] } }
+  return tr / af2
+}
+
+// receiver query mapped into the donor space: qA = s R^T qB
+@export
+fn plato_adjoint_f64(out: f64[PD], R: f64[PD][PD], q: f64[PD], s: f64) -> void {
+  for j in 0..PD {
+    let acc: f64 = 0.0
+    for i in 0..PD { acc += R[i, j] * q[i] }
+    out[j] = s * acc
+  }
+}
+
+// retrieved donor value mapped back: vB = s R vA
+@export
+fn plato_transfer_f64(out: f64[PD], R: f64[PD][PD], v: f64[PD], s: f64) -> void {
+  for i in 0..PD {
+    let acc: f64 = 0.0
+    for j in 0..PD { acc += R[i, j] * v[j] }
+    out[i] = s * acc
+  }
+}

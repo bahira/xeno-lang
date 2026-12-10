@@ -715,3 +715,71 @@ void cref_histogram_softmax_f32(float *out, float *in) {
     }
     for (int j = 0; j < 256; j++) out[j] /= sum;
 }
+
+/* ------------------------------------------------------- Plato's Key */
+/* Orthogonal Procrustes fit (Higham polar iteration) and the adjoint
+ * transfer, from xpv4-plato-d128/xp_plato_d128.c at D=128, 512 anchors. */
+
+#define PLATO_D 128
+#define PLATO_NA 512
+
+static void plato_mv(const double *R, const double *x, double *y) {
+    for (int i = 0; i < PLATO_D; i++) { double s = 0; for (int j = 0; j < PLATO_D; j++) s += R[i * PLATO_D + j] * x[j]; y[i] = s; }
+}
+
+static void plato_mvt(const double *R, const double *x, double *y) {
+    for (int j = 0; j < PLATO_D; j++) { double s = 0; for (int i = 0; i < PLATO_D; i++) s += R[i * PLATO_D + j] * x[i]; y[j] = s; }
+}
+
+static double plato_frob(const double *A) {
+    double s = 0; for (int i = 0; i < PLATO_D * PLATO_D; i++) s += A[i] * A[i]; return sqrt(s);
+}
+
+static int plato_inv(const double *A, double *out) {
+    static double M[PLATO_D][2 * PLATO_D];
+    for (int i = 0; i < PLATO_D; i++) { for (int j = 0; j < PLATO_D; j++) M[i][j] = A[i * PLATO_D + j]; for (int j = 0; j < PLATO_D; j++) M[i][PLATO_D + j] = (i == j) ? 1.0 : 0.0; }
+    for (int c = 0; c < PLATO_D; c++) {
+        int piv = c; double best = fabs(M[c][c]);
+        for (int r = c + 1; r < PLATO_D; r++) if (fabs(M[r][c]) > best) { best = fabs(M[r][c]); piv = r; }
+        if (best < 1e-300) return 0;
+        if (piv != c) for (int j = 0; j < 2 * PLATO_D; j++) { double t = M[c][j]; M[c][j] = M[piv][j]; M[piv][j] = t; }
+        double inv = 1.0 / M[c][c];
+        for (int j = 0; j < 2 * PLATO_D; j++) M[c][j] *= inv;
+        for (int r = 0; r < PLATO_D; r++) if (r != c) { double f = M[r][c]; if (f != 0) for (int j = 0; j < 2 * PLATO_D; j++) M[r][j] -= f * M[c][j]; }
+    }
+    for (int i = 0; i < PLATO_D; i++) for (int j = 0; j < PLATO_D; j++) out[i * PLATO_D + j] = M[i][PLATO_D + j];
+    return 1;
+}
+
+double cref_plato_fit_f64(double *R, double *A, double *B) {
+    static double M[PLATO_D * PLATO_D], inv[PLATO_D * PLATO_D], invT[PLATO_D * PLATO_D];
+    for (int i = 0; i < PLATO_D; i++) for (int j = 0; j < PLATO_D; j++) {
+        double s = 0;
+        for (int p = 0; p < PLATO_NA; p++) s += B[i * PLATO_NA + p] * A[j * PLATO_NA + p];
+        M[i * PLATO_D + j] = s;
+    }
+    double mn = plato_frob(M);
+    for (int i = 0; i < PLATO_D * PLATO_D; i++) R[i] = M[i] / mn;
+    for (int it = 0; it < 40; it++) {
+        if (!plato_inv(R, inv)) return 0.0;
+        for (int i = 0; i < PLATO_D; i++) for (int j = 0; j < PLATO_D; j++) invT[i * PLATO_D + j] = inv[j * PLATO_D + i];
+        for (int i = 0; i < PLATO_D * PLATO_D; i++) R[i] = 0.5 * (R[i] + invT[i]);
+    }
+    double tr = 0;
+    for (int i = 0; i < PLATO_D; i++) for (int j = 0; j < PLATO_D; j++) tr += R[i * PLATO_D + j] * M[i * PLATO_D + j];
+    double Af2 = 0;
+    for (int p = 0; p < PLATO_NA; p++) for (int d = 0; d < PLATO_D; d++) Af2 += A[d * PLATO_NA + p] * A[d * PLATO_NA + p];
+    return tr / Af2;
+}
+
+void cref_plato_adjoint_f64(double *out, double *R, double *q, double s) {
+    double t[PLATO_D];
+    plato_mvt(R, q, t);
+    for (int j = 0; j < PLATO_D; j++) out[j] = s * t[j];
+}
+
+void cref_plato_transfer_f64(double *out, double *R, double *v, double s) {
+    double t[PLATO_D];
+    plato_mv(R, v, t);
+    for (int i = 0; i < PLATO_D; i++) out[i] = s * t[i];
+}
