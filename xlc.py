@@ -627,6 +627,13 @@ def num_is_float(raw: str) -> bool:
     return "." in r or "e" in r
 
 
+def cval(v: Any) -> str:
+    """Emit a constant value as a C literal."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return repr(v)
+
+
 def lvalue_key(e: Node) -> Any:
     """A hashable key when `e` names a memory location, else None.
 
@@ -645,35 +652,54 @@ def lvalue_key(e: Node) -> Any:
 class Checker:
     def __init__(self, prog: Program):
         self.prog = prog
-        self.consts: dict[str, int] = {}
+        self.consts: dict[str, Any] = {}
+        self.const_exprs: dict[str, ConstDecl] = {}
+        self.const_types: dict[str, Type] = {}
         self.fns: dict[str, tuple[list[tuple[str, Type]], Type]] = {}
         self.current_ret = Type("void")
         self.loop_depth = 0
         self.loop_vars: list[str] = []
 
-    def eval_const(self, e: Node) -> int:
+    def const_value(self, name: str, stack: tuple[str, ...] = ()) -> Any:
+        """Resolve a constant on demand, so constants may be declared in any order."""
+        if name in self.consts:
+            return self.consts[name]
+        if name in stack:
+            raise XLError(f"cyclic constant {name!r}")
+        v = self.eval_const(self.const_exprs[name].expr, stack + (name,))
+        self.consts[name] = v
+        return v
+
+    def eval_const(self, e: Node, stack: tuple[str, ...] = ()) -> Any:
         if isinstance(e, Num):
-            return int(float(e.raw)) if num_is_float(e.raw) else int(e.raw, 0)
+            return float(e.raw) if num_is_float(e.raw) else int(e.raw, 0)
+        if isinstance(e, BoolLit):
+            return e.value
         if isinstance(e, Ident):
-            if e.name not in self.consts:
-                raise XLError(f"unknown constant {e.name!r}")
-            return self.consts[e.name]
+            if e.name in self.const_exprs:
+                return self.const_value(e.name, stack)
+            raise XLError(f"unknown constant {e.name!r}")
         if isinstance(e, Un):
-            v = self.eval_const(e.expr)
-            return {"-": -v, "~": ~v, "!": int(not v)}.get(e.op, v)
+            v = self.eval_const(e.expr, stack)
+            return {"-": lambda x: -x, "~": lambda x: ~x, "!": lambda x: not x}[e.op](v)
         if isinstance(e, Bin):
-            a, b = self.eval_const(e.left), self.eval_const(e.right)
+            a, b = self.eval_const(e.left, stack), self.eval_const(e.right, stack)
             if e.op in ("/", "%") and b == 0:
                 raise XLError("division by zero in a constant expression")
             ops = {
-                "+": a + b, "-": a - b, "*": a * b, "/": a // b, "%": a % b,
-                "<<": a << b, ">>": a >> b, "&": a & b, "|": a | b, "^": a ^ b,
+                "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
+                "/": lambda: a // b, "%": lambda: a % b,
+                "<<": lambda: a << b, ">>": lambda: a >> b,
+                "&": lambda: a & b, "|": lambda: a | b, "^": lambda: a ^ b,
             }
             if e.op not in ops:
                 raise XLError(f"operator {e.op!r} is not supported in a constant expression")
-            return ops[e.op]
+            try:
+                return ops[e.op]()
+            except TypeError:
+                raise XLError(f"operator {e.op!r} does not apply to these constant operands") from None
         if isinstance(e, Cast):
-            return self.eval_const(e.expr)
+            return self.eval_const(e.expr, stack)
         raise XLError("constant expression required")
 
     def resolve(self, tr: TypeRef) -> Type:
@@ -682,6 +708,8 @@ class Checker:
         dims = []
         for d in tr.dims:
             v = self.eval_const(d)
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise XLError(f"array dimension must be an integer, got {v!r}")
             if v <= 0:
                 raise XLError(f"array dimension must be positive, got {v}")
             dims.append(v)
@@ -690,7 +718,14 @@ class Checker:
     def check(self) -> None:
         for d in self.prog.decls:
             if isinstance(d, ConstDecl):
-                self.consts[d.name] = self.eval_const(d.expr)
+                if d.name in self.const_exprs:
+                    raise XLError(f"duplicate constant {d.name!r}")
+                self.const_exprs[d.name] = d
+        for name in list(self.const_exprs):
+            self.const_value(name)
+        for d in self.prog.decls:
+            if isinstance(d, ConstDecl):
+                self.const_types[d.name] = self.resolve(d.type_ref)
         for d in self.prog.decls:
             if isinstance(d, Fn):
                 if d.name in RESERVED_FNS:
@@ -844,7 +879,7 @@ class Checker:
             if e.name in env:
                 t = env[e.name]
             elif e.name in self.consts:
-                t = Type("usize")
+                t = self.const_types.get(e.name, Type("usize"))
             else:
                 raise XLError(f"unknown identifier {e.name!r}")
         elif isinstance(e, Cast):
@@ -1215,7 +1250,7 @@ class Codegen:
             return "true" if e.value else "false"
         if isinstance(e, Ident):
             if e.name in self.ck.consts:
-                return str(self.ck.consts[e.name])
+                return cval(self.ck.consts[e.name])
             return e.name
         if isinstance(e, Cast):
             t = self.ck.resolve(e.type)

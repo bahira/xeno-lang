@@ -208,6 +208,26 @@ fn h(x: f32[4], y: f32[4]) -> f32 { return g(x, y) }
         code, _ = compile_src("@export fn f(x: f32) -> f32 { return x }")
         self.assertIn("XL_EXPORT float xl_f(float x)", code)
 
+    def test_const_forward_reference_and_types(self):
+        code, _ = compile_src("""
+const A: usize = B + 1
+const B: usize = 4
+const PI: f32 = 3.14159
+const FLAG: bool = true
+fn f() -> f32 { let t: f32[A] = 0.0 if FLAG { return t[0] + PI } return t[0] }
+""")
+        self.assertIn("float t[5]", code)
+        self.assertIn("3.14159", code)
+        self.assertIn("if (true)", code)
+
+    def test_const_errors(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("const A: usize = B\nconst B: usize = A")
+        with self.assertRaises(xlc.XLError):
+            compile_src("const A: usize = 1\nconst A: usize = 2")
+        with self.assertRaises(xlc.XLError):
+            compile_src("const X: usize = 1.5\nfn f(a: f32[X]) -> f32 { return a[0] }")
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32
