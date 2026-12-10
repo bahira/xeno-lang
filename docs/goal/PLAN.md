@@ -28,7 +28,7 @@ issue when its milestone completes). Statuses: `todo`, `running`, `done`,
 |---|---|---|
 | M1 | done | 84ce21b: reviewed (additions only, style matches); 69 kernels, 0 parity failures, linear scaling; final numbers re-verified in the closing run |
 | M2 | todo | after M4 (touches xlc.py builtin table; avoid conflicting with the structs worktree) |
-| M3 | done | 4 kernels ported; Socratic review rejected the first Kulisch version (negatives silently dropped, then a 2^23 scale bug hidden by parity) -> fixed with a two-magnitude accumulator, exactness checked against a Neumaier double reference (max diff 0) |
+| M3 | done | 4 kernels ported; Socratic review rejected the first Kulisch version (negatives silently dropped, then a 2^23 scale bug hidden by parity) -> fixed with a two-magnitude accumulator, exactness checked against a Neumaier double reference (max diff 0) and independently re-checked against a long double reference on 20 seeds + a cancellation case (0 mismatches) |
 | M4 | done | bc85c51 + Socratic review (additions only, 7 new tests with a gcc end-to-end); merged as 547c59e, suite re-run in main |
 | M5 | todo | after M4 |
 | M6 | todo | after M4 |
