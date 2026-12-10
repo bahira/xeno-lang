@@ -37,6 +37,9 @@ Intel i7-7660U (AVX2+FMA, 2C/4T). No cmake, ninja, clang or GPU needed.
 | `docs/PLAN.md` | Master plan and gates |
 | `docs/DESIGN.md` | Design rationale and material integration |
 | `docs/RESULTS_50.md` | Measured results (generated) |
+| `docs/FASTSLOT_PASS.md` | Before/after report of the optimization pass |
+| `docs/CODEX_AUDIT.md` | Which codex claims were verified, applied or rejected, and why |
+| `bench/verify_codex.py` | Runnable check of the 24 machine-checkable codex claims |
 | `docs/materials/` | Audits of the papers, SuperSpear, XENO-2765 and bahira repos |
 | `tests/` | Compiler tests and a mini end-to-end benchmark |
 
@@ -66,3 +69,8 @@ The primary comparison is XL (`-O3 -mavx2 -mfma -ffast-math`) against plain C
 (`-O2`). A native C control (`-O3 -march=native -ffast-math`, vectorizer
 disabled) is reported too. XL does not claim to beat optimized native C on
 every kernel; `docs/RESULTS_50.md` reports every win and every loss.
+
+Latest run on the machine above: 50/50 kernels faster than C `-O2` (geomean
+7.85x), 48/50 faster than C native (geomean 6.63x), 0 parity failures. The two
+kernels just behind native (`argmax_f32` 1.05x, `top_k_f32` 1.06x) are scalar
+max scans within the +/-10-20% run-to-run noise of this laptop, not regressions.
