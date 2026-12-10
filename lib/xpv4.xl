@@ -111,17 +111,36 @@ fn page_bounds(lo: f32[PAGES][D], hi: f32[PAGES][D], db: f32[ROWS][D]) -> void {
   }
 }
 
-// Upper bound of q . x over the page: per dimension pick the AABB corner the
-// sign of q[d] favours. f64 keeps the sum tighter than the f32 scores.
+// Upper bound of q . x over the page. Two parts:
+//   real: per dimension pick the AABB corner the sign of q[d] favours;
+//   error: a PROVEN bound on the f32 dot rounding, so the result can never
+//          under-cut a score the f32 kernel could produce. For a dot of n
+//          terms, |fl(x) - x| <= gamma_n * sum|x_i| with
+//          gamma_n = n*u/(1 - n*u) and u = 2^-24 (Higham, Thm 3.1; the bound
+//          holds for any summation order, and FMA only reduces the error).
+//          sum|x_i| is bounded by sum_d |q_d| * max(|lo_d|, |hi_d|).
+//          The f64 accumulation of the bound itself adds gamma_n at
+//          u = 2^-53; it is included so the bound stays proven end to end.
 fn page_ub(p: usize, lo: f32[PAGES][D], hi: f32[PAGES][D], q: f32[D]) -> f64 {
   let s: f64 = 0.0
+  let mag: f64 = 0.0
   for d in 0..D {
     let qd: f64 = f64(q[d])
-    let a: f64 = qd * f64(lo[p, d])
-    let b: f64 = qd * f64(hi[p, d])
+    let l: f64 = f64(lo[p, d])
+    let h: f64 = f64(hi[p, d])
+    let a: f64 = qd * l
+    let b: f64 = qd * h
     s += a > b ? a : b
+    let al: f64 = fabs(l)
+    let ah: f64 = fabs(h)
+    let aq: f64 = fabs(qd)
+    mag += aq * (al > ah ? al : ah)
   }
-  return s
+  let n: f64 = f64(D)
+  let u: f64 = 1.0 / 16777216.0             // 2^-24: f32 unit roundoff
+  let v: f64 = 1.0 / 9007199254740992.0     // 2^-53: f64 unit roundoff
+  let g: f64 = n * u / (1.0 - n * u) + n * v / (1.0 - n * v)
+  return s + g * mag
 }
 
 // Exact top-K. visited[0] receives the number of pages actually scanned.
@@ -149,11 +168,9 @@ fn xpv4_topk_bb(idx: i32[K], score: f32[K], visited: i32[1], db: f32[ROWS][D], q
       }
     }
     if best == PAGES { break }
-    // shortcut: the bound is exact in f64 but the scores are f32, so a page is
-    // only dropped when it is below the k-th score by more than the f32 dot
-    // rounding error (~1e-4 here); widen the margin for larger magnitudes.
-    let thr: f64 = f64(score[K - 1]) - 1e-3 * (1.0 + fabs(f64(score[K - 1])))
-    if bub < thr { break }
+    // page_ub already includes the proven f32 rounding-error term, so any row
+    // in this page scores below the current k-th score: it cannot enter.
+    if bub < f64(score[K - 1]) { break }
     done[best] = true
     n += 1
     for r in 0..PPR {
