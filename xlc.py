@@ -365,6 +365,8 @@ class Fn:
     ret: Optional[TypeRef]
     body: Block
     extern: bool = False
+    # compile-time shape parameters declared as `fn f<S: usize>(...)`
+    generics: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -509,6 +511,7 @@ class Parser:
         attrs = self.parse_attrs()
         self.expect("fn")
         name = self.expect_id()
+        generics = self.parse_generics()
         self.expect("(")
         params: list[Param] = []
         while not self.at(")"):
@@ -522,9 +525,35 @@ class Parser:
         if self.eat("->"):
             ret = self.parse_type()
         body = self.parse_block()
-        fn = Fn(name, attrs, params, ret, body)
+        fn = Fn(name, attrs, params, ret, body, generics=generics)
         fn.line, fn.col, fn.file = tok.line, tok.col, self.file
         return fn
+
+    def parse_generics(self) -> list[str]:
+        """`<S: usize, T: usize>`: compile-time shape parameters.
+
+        Only `usize` is a valid bound: these are dimensions, not type
+        parameters (XL has no type classes or runtime generics)."""
+        generics: list[str] = []
+        if not self.at("<"):
+            return generics
+        self.expect("<")
+        while not self.at(">"):
+            gname = self.expect_id()
+            self.expect(":")
+            bound = self.parse_type()
+            if bound.base != "usize" or bound.dims or bound.ptr:
+                raise XLError(
+                    f"generic parameter {gname!r} must be bounded by usize",
+                    self.peek().line, self.peek().col)
+            if gname in generics:
+                raise XLError(f"duplicate generic parameter {gname!r}",
+                              self.peek().line, self.peek().col)
+            generics.append(gname)
+            if not self.eat(","):
+                break
+        self.expect(">")
+        return generics
 
     def parse_type(self) -> TypeRef:
         ptr = self.eat("&")
@@ -861,6 +890,14 @@ class Checker:
         self.const_types: dict[str, Type] = {}
         self.structs: dict[str, dict[str, Type]] = {}
         self.fns: dict[str, tuple[list[tuple[str, Type]], Type]] = {}
+        # generic (shape-parameterized) functions and the active bindings
+        self.gfns: dict[str, Fn] = {}
+        self.genv: dict[str, int] = {}
+        # (name, (S, ...)) -> concrete signature, in discovery order
+        self.instances: dict[tuple[str, tuple[int, ...]], tuple[list[tuple[str, Type]], Type]] = {}
+        self.inst_sig: dict[tuple[str, tuple[int, ...]], tuple[list[tuple[str, Type]], Type]] = {}
+        self.instantiating: list[tuple[str, tuple[int, ...]]] = []
+        self.checked_instances: set[tuple[str, tuple[int, ...]]] = set()
         self.externs: set[str] = set()
         self.current_ret = Type("void")
         self.loop_depth = 0
@@ -896,6 +933,8 @@ class Checker:
         if isinstance(e, BoolLit):
             return e.value
         if isinstance(e, Ident):
+            if e.name in self.genv:
+                return self.genv[e.name]
             if e.name in self.const_exprs:
                 return self.const_value(e.name, stack)
             raise XLError(f"unknown constant {e.name!r}")
@@ -923,10 +962,16 @@ class Checker:
         raise XLError("constant expression required")
 
     def resolve(self, tr: TypeRef) -> Type:
+        if tr.base in self.genv:
+            raise XLError(f"shape parameter {tr.base!r} cannot be used as a type")
         if tr.base not in BASE_TYPES and tr.base not in self.structs:
             raise XLError(f"unknown type {tr.base!r}")
         dims = []
         for d in tr.dims:
+            if isinstance(d, Ident) and d.name not in self.const_exprs and d.name not in self.genv:
+                raise XLError(
+                    f"unknown shape parameter or constant {d.name!r}"
+                    f" (declare it as <{d.name}: usize> on the function)")
             v = self.eval_const(d)
             if not isinstance(v, int) or isinstance(v, bool):
                 raise XLError(f"array dimension must be an integer, got {v!r}")
@@ -994,6 +1039,20 @@ class Checker:
                     raise XLError(f"function name {d.name!r} is reserved by the runtime")
                 if d.name in self.structs:
                     raise XLError(f"function {d.name!r} collides with a struct type")
+                if d.name in self.fns or d.name in self.gfns:
+                    raise self.dup("function", d.name, d)
+                if d.generics:
+                    # a generic function has no single signature: it is checked
+                    # once per concrete instantiation (monomorphization)
+                    pnames = {p.name for p in d.params}
+                    for g in d.generics:
+                        if g in pnames:
+                            raise XLError(
+                                f"{d.name}: generic parameter {g!r} collides with a parameter")
+                        self.check_var_name(g)
+                    self.gfns[d.name] = d
+                    self.origin.setdefault(d.name, getattr(d, "file", None))
+                    continue
                 params = [(p.name, self.resolve(p.type_ref)) for p in d.params]
                 seen: set[str] = set()
                 for pname, pt in params:
@@ -1004,14 +1063,12 @@ class Checker:
                     if pt.base == "void":
                         raise XLError(f"{d.name}: parameter {pname!r} cannot be void")
                 ret = self.resolve(d.ret) if d.ret else Type("void")
-                if d.name in self.fns:
-                    raise self.dup("function", d.name, d)
                 self.fns[d.name] = (params, ret)
                 self.origin.setdefault(d.name, getattr(d, "file", None))
                 if d.extern:
                     self.externs.add(d.name)
         for d in self.prog.decls:
-            if isinstance(d, Fn) and not d.extern:
+            if isinstance(d, Fn) and not d.extern and not d.generics:
                 self.check_fn(d)
 
     def check_var_name(self, name: str) -> None:
@@ -1075,6 +1132,8 @@ class Checker:
         if isinstance(s, Let):
             if s.name in env:
                 raise XLError(f"let {s.name}: already declared in this scope")
+            if s.name in self.genv:
+                raise XLError(f"let {s.name}: shadows a shape parameter")
             # a fresh binding makes the name live again in this block (a let
             # shadows, so an outer freed variable stays dead)
             if self.dead:
@@ -1151,6 +1210,8 @@ class Checker:
             et = self.infer(s.end, env)
             if st.is_array or et.is_array or not (is_int(st) and is_int(et)):
                 raise XLError("for bounds must be integers")
+            if s.var in self.genv:
+                raise XLError(f"for {s.var}: shadows a shape parameter")
             self.check_var_name(s.var)
             inner = dict(env)
             inner[s.var] = Type("usize")
@@ -1220,7 +1281,9 @@ class Checker:
         elif isinstance(e, Ident):
             if any(e.name in d for d in self.dead):
                 raise XLError(f"use of freed variable {e.name!r}")
-            if e.name in env:
+            if e.name in self.genv:
+                t = Type("usize")
+            elif e.name in env:
                 t = env[e.name]
             elif e.name in self.consts:
                 t = self.const_types.get(e.name, Type("usize"))
@@ -1344,6 +1407,8 @@ class Checker:
 
     def infer_call(self, e: Call, env: dict[str, Type]) -> Type:
         n = len(e.args)
+        if e.name in self.gfns:
+            return self.infer_generic_call(e, env)
         if e.name in self.fns:
             params, ret = self.fns[e.name]
             if n != len(params):
@@ -1465,6 +1530,115 @@ class Checker:
             return Type("str")
         raise XLError(f"unknown function {e.name!r}")
 
+    # ---- shape generics: bind, then monomorphize -------------------------
+
+    def _pattern_str(self, tr: TypeRef) -> str:
+        s = ("&" if tr.ptr else "") + tr.base
+        for d in tr.dims:
+            s += f"[{d.name}]" if isinstance(d, Ident) else "[?]"
+        return s
+
+    def _bind_generic(self, fn: Fn, pname: str, tr: TypeRef, at: Type,
+                      binds: dict[str, int]) -> None:
+        """Unify one argument type against a parameter pattern, binding S."""
+        if tr.base != at.base or tr.ptr != at.ptr or len(tr.dims) != len(at.dims):
+            raise XLError(f"{fn.name}({pname}): expected {self._pattern_str(tr)}, got {at}")
+        for k, dexpr in enumerate(tr.dims):
+            d = at.dims[k]
+            if isinstance(dexpr, Ident) and dexpr.name in fn.generics:
+                g = dexpr.name
+                if g in binds and binds[g] != d:
+                    raise XLError(
+                        f"{fn.name}: shape parameter {g} is {binds[g]} in one "
+                        f"argument and {d} in {pname}; all arguments must agree")
+                binds[g] = d
+                continue
+            used = collect_names(dexpr) & set(fn.generics)
+            if used:
+                raise XLError(
+                    f"{fn.name}: generic dimension must be a bare shape "
+                    f"parameter like {sorted(used)[0]}, not an expression")
+            if self.eval_const(dexpr) != d:
+                raise XLError(
+                    f"{fn.name}({pname}): expected {self._pattern_str(tr)}, got {at}")
+
+    def infer_generic_call(self, e: Call, env: dict[str, Type]) -> Type:
+        fn = self.gfns[e.name]
+        if len(e.args) != len(fn.params):
+            raise XLError(f"{e.name}: expected {len(fn.params)} args, got {len(e.args)}")
+        binds: dict[str, int] = {}
+        for arg, p in zip(e.args, fn.params):
+            at = self.infer(arg, env)
+            self._bind_generic(fn, p.name, p.type_ref, at, binds)
+        missing = [g for g in fn.generics if g not in binds]
+        if missing:
+            raise XLError(
+                f"{e.name}: cannot infer shape parameter {missing[0]!r} "
+                f"from the arguments")
+        e.binds = dict(binds)  # codegen picks the specialization from this
+        _, ret = self._instantiate(fn, binds)
+        return ret
+
+    def _instance_sig(self, fn: Fn,
+                      binds: dict[str, int]) -> tuple[list[tuple[str, Type]], Type]:
+        old = self.genv
+        self.genv = dict(binds)
+        try:
+            params: list[tuple[str, Type]] = []
+            seen: set[str] = set()
+            for p in fn.params:
+                if p.name in seen:
+                    raise XLError(f"{fn.name}: duplicate parameter {p.name!r}")
+                seen.add(p.name)
+                pt = self.resolve(p.type_ref)
+                if pt.base == "void":
+                    raise XLError(f"{fn.name}: parameter {p.name!r} cannot be void")
+                params.append((p.name, pt))
+            ret = self.resolve(fn.ret) if fn.ret else Type("void")
+        finally:
+            self.genv = old
+        return params, ret
+
+    def _instantiate(self, fn: Fn, binds: dict[str, int], force: bool = False
+                     ) -> tuple[list[tuple[str, Type]], Type]:
+        """Check (and record) one concrete instantiation of a generic fn."""
+        key = (fn.name, tuple(binds[g] for g in fn.generics))
+        sig = self.inst_sig.get(key)
+        if sig is None:
+            sig = self._instance_sig(fn, binds)
+            self.inst_sig[key] = sig
+        self.instances.setdefault(key, sig)
+        if key in self.instantiating:
+            # a recursive call with the same shape: the body is already being
+            # checked, and the signature is known
+            return sig
+        if any(k[0] == fn.name for k in self.instantiating):
+            raise XLError(
+                f"{fn.name}: recursive generic instantiation is not supported "
+                f"(a generic function cannot call itself with a different shape)")
+        if not force and key in self.checked_instances:
+            return sig
+        self.instantiating.append(key)
+        saved = (self.genv, self.current_ret, self.loop_depth, list(self.loop_vars))
+        self.genv = dict(binds)
+        self.current_ret = sig[1]
+        self.loop_depth = 0
+        self.loop_vars = []
+        try:
+            self.check_block(fn.body, {n: t for n, t in sig[0]})
+            if sig[1].base != "void" and not self.returns(fn.body):
+                raise XLError(f"{fn.name}: missing return of {sig[1]}")
+        finally:
+            self.genv, self.current_ret, self.loop_depth, self.loop_vars = saved
+            self.instantiating.pop()
+        self.checked_instances.add(key)
+        return sig
+
+    def recheck_instance(self, fn: Fn, binds: dict[str, int]
+                         ) -> tuple[list[tuple[str, Type]], Type]:
+        """Re-check an instance so the AST carries its concrete types again."""
+        return self._instantiate(fn, binds, force=True)
+
     def scalar(self, e: Node, env: dict[str, Type], what: str) -> Type:
         t = self.infer(e, env)
         if t.is_array or t.ptr or t.base in self.structs or is_str(t):
@@ -1548,6 +1722,25 @@ class Codegen:
         lines.append(f"}} {d.name};")
         return lines
 
+    def spec_name(self, fn: Fn, binds: dict[str, int]) -> str:
+        """Deterministic C name for one instantiation: `sum__gen_S4`."""
+        return fn.name + "__gen_" + "_".join(f"{g}{binds[g]}" for g in fn.generics)
+
+    def specializations(self) -> list[tuple[Fn, dict[str, int], str,
+                                           list[tuple[str, Type]], Type]]:
+        """Every discovered instantiation, grouped by function then shape."""
+        out = []
+        for fn in self.prog.decls:
+            if not (isinstance(fn, Fn) and fn.generics):
+                continue
+            entries = sorted(
+                ((k, sig) for k, sig in self.ck.instances.items() if k[0] == fn.name),
+                key=lambda kv: kv[0][1])
+            for key, sig in entries:
+                binds = dict(zip(fn.generics, key[1]))
+                out.append((fn, binds, self.spec_name(fn, binds), sig[0], sig[1]))
+        return out
+
     def generate(self) -> str:
         out = ["/* generated by xlc - do not edit */",
                '#include "xl_runtime.h"', ""]
@@ -1563,27 +1756,53 @@ class Codegen:
                 sig = ", ".join(
                     self.param_decl(n, t, restrict=False) for n, t in params) or "void"
                 out.append(f"extern {self.ctype(ret)} {d.name}({sig});")
+        specs = self.specializations()
+        # `xl_<name>__gen_...` is reserved for monomorphized bodies
+        clash = ({s[2] for s in specs} &
+                 (set(self.ck.fns) | set(self.ck.gfns)))
+        if clash:
+            raise XLError(
+                f"function name {sorted(clash)[0]!r} collides with a generated "
+                f"generic specialization (the `__gen_` suffix is reserved)")
         # forward declarations
         for d in self.prog.decls:
-            if isinstance(d, Fn) and not d.extern:
+            if isinstance(d, Fn) and not d.extern and not d.generics:
                 params, ret = self.ck.fns[d.name]
                 sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
                 quals = "XL_EXPORT " if "export" in d.attrs else "static inline "
                 out.append(f"{quals}{self.ctype(ret)} xl_{d.name}({sig});")
+        for fn, _, name, params, ret in specs:
+            sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
+            quals = "XL_EXPORT " if "export" in fn.attrs else "static inline "
+            out.append(f"{quals}{self.ctype(ret)} xl_{name}({sig});")
         out.append("")
         for d in self.prog.decls:
-            if isinstance(d, Fn) and not d.extern:
+            if isinstance(d, Fn) and not d.extern and not d.generics:
                 out.extend(self.gen_fn(d))
                 out.append("")
+        for fn, binds, name, _, _ in specs:
+            # re-check so the AST carries this instantiation's concrete types
+            params, ret = self.ck.recheck_instance(fn, binds)
+            old = self.ck.genv
+            self.ck.genv = dict(binds)
+            try:
+                out.extend(self.gen_fn(fn, cname=name, params=params, ret=ret))
+            finally:
+                self.ck.genv = old
+            out.append("")
         return "\n".join(out) + "\n"
 
-    def gen_fn(self, fn: Fn) -> list[str]:
+    def gen_fn(self, fn: Fn, cname: Optional[str] = None,
+               params: Optional[list[tuple[str, Type]]] = None,
+               ret: Optional[Type] = None) -> list[str]:
         self.lines = []
         self.ind = 0
-        params, ret = self.ck.fns[fn.name]
+        if params is None or ret is None:
+            params, ret = self.ck.fns[fn.name]
+        name = cname or fn.name
         sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
         quals = "XL_EXPORT " if "export" in fn.attrs else "static inline "
-        self.emit(f"{quals}{self.ctype(ret)} xl_{fn.name}({sig}) {{")
+        self.emit(f"{quals}{self.ctype(ret)} xl_{name}({sig}) {{")
         self.ind += 1
         env = {n: t for n, t in params}
         self.fn_attrs = fn.attrs
@@ -1716,6 +1935,8 @@ class Codegen:
             data = c_string(e.value)
             return f"xl_str_lit((const uint8_t *){data}, {len(e.value.encode('utf-8'))})"
         if isinstance(e, Ident):
+            if e.name in self.ck.genv:
+                return cval(self.ck.genv[e.name])
             if e.name in self.ck.consts:
                 return cval(self.ck.consts[e.name])
             return e.name
@@ -1777,6 +1998,12 @@ class Codegen:
     def call(self, e: Call) -> str:
         n = e.name
         args = [self.expr(a) for a in e.args]
+        if n in self.ck.gfns:
+            fn = self.ck.gfns[n]
+            binds = getattr(e, "binds", None)
+            if binds is None:
+                raise XLError(f"codegen: unbound generic call {n!r}")
+            return f"xl_{self.spec_name(fn, binds)}({', '.join(args)})"
         if n in self.ck.fns:
             pre = "" if n in self.ck.externs else "xl_"
             return f"{pre}{n}({', '.join(args)})"
@@ -1843,23 +2070,35 @@ def generate(prog: Program) -> tuple[str, list[dict[str, Any]]]:
     c = Codegen(prog, ck)
     code = c.generate()
     manifest = []
+
+    def entry(name: str, params: list[tuple[str, Type]], ret: Type,
+              d: Fn) -> dict[str, Any]:
+        e = {
+            "name": name,
+            "ret": str(ret),
+            "ret_base": ret.base,
+            "args": [
+                {"name": n, "type": str(t), "base": t.base,
+                 "dims": list(t.dims), "len": t.flat if t.is_array else 1,
+                 "array": t.is_array}
+                for n, t in params
+            ],
+        }
+        if getattr(d, "file", None):
+            e["module"] = os.path.splitext(os.path.basename(d.file))[0]
+        return e
+
     for d in prog.decls:
-        if isinstance(d, Fn) and "export" in d.attrs:
+        if not (isinstance(d, Fn) and "export" in d.attrs):
+            continue
+        if d.generics:
+            # one exported symbol per monomorphized shape
+            for fn, _, name, params, ret in c.specializations():
+                if fn is d:
+                    manifest.append(entry(name, params, ret, d))
+        else:
             params, ret = ck.fns[d.name]
-            entry = {
-                "name": d.name,
-                "ret": str(ret),
-                "ret_base": ret.base,
-                "args": [
-                    {"name": n, "type": str(t), "base": t.base,
-                     "dims": list(t.dims), "len": t.flat if t.is_array else 1,
-                     "array": t.is_array}
-                    for n, t in params
-                ],
-            }
-            if getattr(d, "file", None):
-                entry["module"] = os.path.splitext(os.path.basename(d.file))[0]
-            manifest.append(entry)
+            manifest.append(entry(d.name, params, ret, d))
     return code, manifest
 
 
