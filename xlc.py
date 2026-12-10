@@ -62,20 +62,27 @@ class Tok:
     kind: str          # id | num | punct | eof
     val: str
     line: int
+    col: int
 
 
 class XLError(Exception):
-    pass
+    def __init__(self, msg: str, line: Optional[int] = None, col: Optional[int] = None):
+        super().__init__(msg)
+        self.msg = msg
+        self.line = line
+        self.col = col
 
 
 def lex(src: str) -> list[Tok]:
     toks: list[Tok] = []
-    i, line, n = 0, 1, len(src)
+    i, line, line_start, n = 0, 1, 0, len(src)
     while i < n:
         c = src[i]
+        col = i - line_start + 1
         if c == "\n":
             line += 1
             i += 1
+            line_start = i
             continue
         if c in " \t\r":
             i += 1
@@ -87,15 +94,18 @@ def lex(src: str) -> list[Tok]:
         if src.startswith("/*", i):
             j = src.find("*/", i + 2)
             if j < 0:
-                raise XLError(f"line {line}: unterminated comment")
+                raise XLError("unterminated comment", line, col)
             line += src.count("\n", i, j)
+            nl = src.rfind("\n", i, j + 2)
+            if nl >= 0:
+                line_start = nl + 1
             i = j + 2
             continue
         if c.isalpha() or c == "_":
             j = i + 1
             while j < n and (src[j].isalnum() or src[j] == "_"):
                 j += 1
-            toks.append(Tok("id", src[i:j], line))
+            toks.append(Tok("id", src[i:j], line, col))
             i = j
             continue
         if c.isdigit():
@@ -119,17 +129,17 @@ def lex(src: str) -> list[Tok]:
                         j = k
                         while j < n and src[j].isdigit():
                             j += 1
-            toks.append(Tok("num", src[i:j], line))
+            toks.append(Tok("num", src[i:j], line, col))
             i = j
             continue
         for p in PUNCT:
             if src.startswith(p, i):
-                toks.append(Tok("punct", p, line))
+                toks.append(Tok("punct", p, line, col))
                 i += len(p)
                 break
         else:
-            raise XLError(f"line {line}: unexpected character {c!r}")
-    toks.append(Tok("eof", "", line))
+            raise XLError(f"unexpected character {c!r}", line, col)
+    toks.append(Tok("eof", "", line, i - line_start + 1))
     return toks
 
 
@@ -165,6 +175,8 @@ class Type:
 
 class Node:
     ty: Optional[Type] = None
+    line: int = 0
+    col: int = 0
 
 
 @dataclass
@@ -342,7 +354,7 @@ class Parser:
     def expect(self, val: str) -> Tok:
         if not self.at(val):
             tok = self.peek()
-            raise XLError(f"line {tok.line}: expected {val!r}, got {tok.val!r}")
+            raise XLError(f"expected {val!r}, got {tok.val!r}", tok.line, tok.col)
         tok = self.peek()
         self.i += 1
         return tok
@@ -350,9 +362,9 @@ class Parser:
     def expect_id(self) -> str:
         tok = self.peek()
         if tok.kind != "id":
-            raise XLError(f"line {tok.line}: expected identifier, got {tok.val!r}")
+            raise XLError(f"expected identifier, got {tok.val!r}", tok.line, tok.col)
         if tok.val in C_KEYWORDS and tok.val not in BASE_TYPES:
-            raise XLError(f"line {tok.line}: {tok.val!r} is a C keyword")
+            raise XLError(f"{tok.val!r} is a C keyword", tok.line, tok.col)
         self.i += 1
         return tok.val
 
@@ -387,13 +399,16 @@ class Parser:
         return Fn(name, {}, params, ret, Block([]), extern=True)
 
     def parse_const(self) -> ConstDecl:
+        tok = self.peek()
         self.expect("const")
         name = self.expect_id()
         self.expect(":")
         tr = self.parse_type()
         self.expect("=")
         expr = self.parse_expr()
-        return ConstDecl(name, tr, expr)
+        d = ConstDecl(name, tr, expr)
+        d.line, d.col = tok.line, tok.col
+        return d
 
     def parse_attrs(self) -> dict[str, Any]:
         attrs: dict[str, Any] = {}
@@ -402,7 +417,7 @@ class Parser:
             line = self.peek().line
             name = self.expect_id()
             if name not in ATTRS:
-                raise XLError(f"line {line}: unknown attribute @{name}")
+                raise XLError(f"unknown attribute @{name}", line, 1)
             args: list[Any] = []
             if self.eat("("):
                 while not self.at(")"):
@@ -414,6 +429,7 @@ class Parser:
         return attrs
 
     def parse_fn(self) -> Fn:
+        tok = self.peek()
         attrs = self.parse_attrs()
         self.expect("fn")
         name = self.expect_id()
@@ -430,7 +446,9 @@ class Parser:
         if self.eat("->"):
             ret = self.parse_type()
         body = self.parse_block()
-        return Fn(name, attrs, params, ret, body)
+        fn = Fn(name, attrs, params, ret, body)
+        fn.line, fn.col = tok.line, tok.col
+        return fn
 
     def parse_type(self) -> TypeRef:
         base = self.expect_id()
@@ -452,6 +470,13 @@ class Parser:
         return Block(stmts)
 
     def parse_stmt(self) -> Node:
+        tok = self.peek()
+        node = self._parse_stmt()
+        if not getattr(node, "line", 0):
+            node.line, node.col = tok.line, tok.col
+        return node
+
+    def _parse_stmt(self) -> Node:
         tok = self.peek()
         if self.at("let"):
             self.expect("let")
@@ -577,7 +602,7 @@ class Parser:
                         break
                 self.expect(")")
                 if not isinstance(e, Ident):
-                    raise XLError(f"line {self.peek().line}: call target must be a name")
+                    raise XLError("call target must be a name", self.peek().line, self.peek().col)
                 e = Call(e.name, args)
             elif self.eat("["):
                 idx = [self.parse_expr()]
@@ -589,6 +614,13 @@ class Parser:
                 return e
 
     def parse_primary(self) -> Node:
+        tok = self.peek()
+        node = self._parse_primary()
+        if not getattr(node, "line", 0):
+            node.line, node.col = tok.line, tok.col
+        return node
+
+    def _parse_primary(self) -> Node:
         tok = self.peek()
         if tok.kind == "num":
             self.i += 1
@@ -619,7 +651,7 @@ class Parser:
                     break
             self.expect("]")
             return ArrayLit(elems)
-        raise XLError(f"line {tok.line}: unexpected token {tok.val!r}")
+        raise XLError(f"unexpected token {tok.val!r}", tok.line, tok.col)
 
 
 # --------------------------------------------------------------------------
@@ -697,6 +729,7 @@ class Checker:
         self.current_ret = Type("void")
         self.loop_depth = 0
         self.loop_vars: list[str] = []
+        self.cur_decl: Any = None
 
     def const_value(self, name: str, stack: tuple[str, ...] = ()) -> Any:
         """Resolve a constant on demand, so constants may be declared in any order."""
@@ -754,7 +787,17 @@ class Checker:
         return Type(tr.base, tuple(dims))
 
     def check(self) -> None:
+        try:
+            self._check()
+        except XLError as ex:
+            d = getattr(self, "cur_decl", None)
+            if ex.line is None and d is not None and getattr(d, "line", 0):
+                raise XLError(ex.msg, d.line, d.col) from None
+            raise
+
+    def _check(self) -> None:
         for d in self.prog.decls:
+            self.cur_decl = d
             if isinstance(d, ConstDecl):
                 if d.name in self.const_exprs:
                     raise XLError(f"duplicate constant {d.name!r}")
@@ -765,6 +808,7 @@ class Checker:
             if isinstance(d, ConstDecl):
                 self.const_types[d.name] = self.resolve(d.type_ref)
         for d in self.prog.decls:
+            self.cur_decl = d
             if isinstance(d, Fn):
                 if not d.extern and d.name in RESERVED_FNS:
                     raise XLError(f"function name {d.name!r} is reserved by the runtime")
@@ -787,6 +831,14 @@ class Checker:
                 self.check_fn(d)
 
     def check_fn(self, fn: Fn) -> None:
+        try:
+            self._check_fn(fn)
+        except XLError as ex:
+            if ex.line is None and getattr(fn, "line", 0):
+                raise XLError(ex.msg, fn.line, fn.col) from None
+            raise
+
+    def _check_fn(self, fn: Fn) -> None:
         params, ret = self.fns[fn.name]
         self.current_ret = ret
         env: dict[str, Type] = {}
@@ -815,6 +867,14 @@ class Checker:
             self.check_stmt(s, env)
 
     def check_stmt(self, s: Node, env: dict[str, Type]) -> None:
+        try:
+            self._check_stmt(s, env)
+        except XLError as ex:
+            if ex.line is None and getattr(s, "line", 0):
+                raise XLError(ex.msg, s.line, s.col) from None
+            raise
+
+    def _check_stmt(self, s: Node, env: dict[str, Type]) -> None:
         if isinstance(s, Let):
             if s.name in env:
                 raise XLError(f"let {s.name}: already declared in this scope")
@@ -928,6 +988,14 @@ class Checker:
         raise XLError(f"unhandled statement {type(s).__name__}")
 
     def infer(self, e: Node, env: dict[str, Type]) -> Type:
+        try:
+            return self._infer(e, env)
+        except XLError as ex:
+            if ex.line is None and getattr(e, "line", 0):
+                raise XLError(ex.msg, e.line, e.col) from None
+            raise
+
+    def _infer(self, e: Node, env: dict[str, Type]) -> Type:
         if isinstance(e, Num):
             t = Type("f32") if num_is_float(e.raw) else Type("i32")
         elif isinstance(e, BoolLit):
@@ -1446,18 +1514,31 @@ def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
     return code, manifest
 
 
+def render_error(ex: XLError, src: Optional[str]) -> str:
+    """`line:col: message` plus the source line and a caret, when known."""
+    if ex.line is None or src is None:
+        return f"xlc: error: {ex.msg}"
+    lines = src.splitlines()
+    text = lines[ex.line - 1] if 0 < ex.line <= len(lines) else ""
+    col = ex.col or 1
+    return (f"xlc: error: {ex.line}:{col}: {ex.msg}\n"
+            f"  {text}\n"
+            f"  {' ' * (col - 1)}^")
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="XL compiler")
     ap.add_argument("input")
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--manifest")
     args = ap.parse_args(argv)
+    src: Optional[str] = None
     try:
         with open(args.input, "r", encoding="utf-8") as f:
             src = f.read()
         code, manifest = compile_source(src)
     except XLError as ex:
-        print(f"xlc: error: {ex}", file=sys.stderr)
+        print(render_error(ex, src), file=sys.stderr)
         return 1
     except OSError as ex:
         print(f"xlc: error: {ex}", file=sys.stderr)

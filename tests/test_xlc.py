@@ -270,6 +270,23 @@ fn f(x: f32) -> f32 { return sqrtf(x) }
             run = subprocess.run([exe], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_error_spans(self):
+        # golden output: line:col, the source line and a caret
+        src = "fn f() -> i32\n{\n  return nope\n}\n"
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "e.xl")
+            with open(p, "w") as f:
+                f.write(src)
+            r = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "xlc.py"), p,
+                 "-o", os.path.join(d, "e.c")],
+                capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.replace("\r\n", "\n"),
+                         "xlc: error: 3:10: unknown identifier 'nope'\n"
+                         "    return nope\n"
+                         "           ^\n")
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32
