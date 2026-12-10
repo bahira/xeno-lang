@@ -43,7 +43,7 @@ TOL = {
 DEFAULT_TOL = 1e-4
 # absolute floor for values near zero (relative error is meaningless there)
 ATOL = 1e-5
-POSITIVE = {"p", "prob", "probs", "scale", "mass"}
+POSITIVE = {"p", "prob", "probs", "scale", "mass", "v"}
 
 
 def cdecl_arg(a: dict) -> str:
@@ -217,32 +217,36 @@ def gen_driver(manifest: list[dict]) -> str:
             L.append(f"    _r_c = cref_{name}({call_args});")
         else:
             L.append(f"    cref_{name}({call_args});")
+        tol = TOL.get(name, DEFAULT_TOL)
         L.append("    double _max_abs = 0.0, _max_rel = 0.0;")
-        L.append("    long _mismatch = 0;")
+        L.append("    long _mismatch = 0, _bad = 0;")
         for a in args:
             if not a["array"]:
                 continue
             if a["base"] in ("f32", "f64"):
                 L.append(f"    for (size_t _i = 0; _i < {a['len']}; ++_i) {{")
+                L.append(f"        if (isnan((double)ref_{a['name']}[_i]) && isnan((double){a['name']}[_i])) continue;")
                 L.append(f"        double _d = fabs((double)ref_{a['name']}[_i] - (double){a['name']}[_i]);")
                 L.append(f"        double _r = _d / (fabs((double){a['name']}[_i]) + 1e-6);")
                 L.append("        if (_d > _max_abs) _max_abs = _d;")
                 L.append("        if (_r > _max_rel) _max_rel = _r;")
+                # per-element check: a good element must not mask a bad one
+                L.append(f"        if (!(_d <= {ATOL!r} || _r <= {tol!r})) _bad++;")
                 L.append("    }")
             else:
                 L.append(f"    for (size_t _i = 0; _i < {a['len']}; ++_i)")
                 L.append(f"        if (ref_{a['name']}[_i] != {a['name']}[_i]) _mismatch++;")
         if ret_base in ("f32", "f64"):
-            L.append("    { double _d = fabs((double)_r_xl - (double)_r_c);")
+            L.append("    if (!(isnan((double)_r_xl) && isnan((double)_r_c))) { double _d = fabs((double)_r_xl - (double)_r_c);")
             L.append("      double _r = _d / (fabs((double)_r_xl) + 1e-6);")
             L.append("      if (_d > _max_abs) _max_abs = _d;")
-            L.append("      if (_r > _max_rel) _max_rel = _r; }")
+            L.append("      if (_r > _max_rel) _max_rel = _r;")
+            L.append(f"      if (!(_d <= {ATOL!r} || _r <= {tol!r})) _bad++; }}")
         elif ret_base != "void":
             L.append("    if (_r_xl != _r_c) _mismatch++;")
-        tol = TOL.get(name, DEFAULT_TOL)
         L.append(f'    printf("{{\\"name\\":\\"{name}\\",\\"max_abs\\":%.6g,\\"max_rel\\":%.6g,\\"mismatch\\":%ld,\\"ok\\":%s}}\\n",')
-        L.append(f'           _max_abs, _max_rel, _mismatch, ((_max_rel <= {tol!r} || _max_abs <= 1e-5) && _mismatch == 0) ? "true" : "false");')
-        L.append(f'    return ((_max_rel <= {tol!r} || _max_abs <= 1e-5) && _mismatch == 0);')
+        L.append('           _max_abs, _max_rel, _mismatch, (_bad == 0 && _mismatch == 0) ? "true" : "false");')
+        L.append('    return (_bad == 0 && _mismatch == 0);')
         L.append("}")
         L.append("#endif")
         L.append("")
@@ -282,9 +286,16 @@ def gen_driver(manifest: list[dict]) -> str:
         L.append("        double _t1 = now_ns();")
         for a in args:
             if a["array"]:
-                L.append(f"        g_sink ^= (uint64_t){a['name']}[0];")
+                # checksum the whole buffer, not element [0]; memcpy keeps it
+                # free of float->int UB
+                L.append(f"        for (size_t _k = 0; _k < {a['len']}; ++_k) {{")
+                L.append(f"            uint64_t _u = 0; memcpy(&_u, &{a['name']}[_k], sizeof({a['name']}[_k]));")
+                L.append("            g_sink ^= _u; }")
         if ret_base != "void":
-            L.append("        g_sink ^= (uint64_t)_r;")
+            if ret_base in ("f32", "f64"):
+                L.append("        { uint64_t _u = 0; memcpy(&_u, &_r, sizeof(_r)); g_sink ^= _u; }")
+            else:
+                L.append("        g_sink ^= (uint64_t)_r;")
         L.append("        if (_rep >= 5) _times[_rep - 5] = (_t1 - _t0) / _reps;")
         L.append("    }")
         L.append("    return median(_times, trials);")
@@ -294,6 +305,8 @@ def gen_driver(manifest: list[dict]) -> str:
 
     L.append("int main(int argc, char **argv) {")
     L.append("    int trials = argc > 1 ? atoi(argv[1]) : 15;")
+    L.append("    if (trials > 64) trials = 64;  /* _times[64] */")
+    L.append("    if (trials < 1) trials = 1;")
     L.append("    (void)trials;")
     L.append("#if defined(_WIN32) && !defined(VERIFY)")
     L.append("    { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_freq = (double)f.QuadPart; }")
