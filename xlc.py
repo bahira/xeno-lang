@@ -2324,16 +2324,23 @@ class Codegen:
             acc = self.fresh("_vacc")
             init = "0" if red["kind"] == "sum" else "-INFINITY"
             self.emit(f"{self.vtype(isa, 'f32')} {acc} = {self.vset1(isa, 'f32', init)};")
+        # the trip count is rounded down to a whole number of vectors: a plain
+        # `var + lanes <= end` lets the optimizer assume var can reach SIZE_MAX
+        # (unsigned wrap) and then flags the scalar tail as out-of-bounds UB
+        vn = self.fresh("_vn")
+        self.emit(f"const size_t {vn} = {end} & ~(size_t){lanes - 1};")
         if red is None and len(plans) > 1:
             step = lanes * len(plans)
-            self.emit(f"for (; {var} + {step} <= {end}; {var} += {step}) {{")
+            vns = self.fresh("_vns")
+            self.emit(f"const size_t {vns} = {end} & ~(size_t){step - 1};")
+            self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
             self.ind += 1
             for p in plans:
                 for line in p["pre"] + p["lines"]:
                     self.emit(line)
             self.ind -= 1
             self.emit("}")
-        self.emit(f"for (; {var} + {lanes} <= {end}; {var} += {lanes}) {{")
+        self.emit(f"for (; {var} < {vn}; {var} += {lanes}) {{")
         self.ind += 1
         for line in plans[0]["pre"] + plans[0]["lines"]:
             self.emit(line)
