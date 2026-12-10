@@ -13,10 +13,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Compiler and runtime tests
-        run: python tests/test_xlc.py
-      - name: Generics tests
-        run: python tests/test_generics.py
+      - name: Compiler and library tests
+        run: |
+          python tests/test_xlc.py
+          for f in tests/test_generics.py tests/test_simd_codegen.py tests/test_xeno.py tests/test_xpv4.py tests/test_tensor.py tests/test_autodiff.py; do
+            echo "== $f"; python "$f" || exit 1
+          done
       - name: Codex claims
         run: python bench/verify_codex.py
       - name: Bench smoke (builds every kernel, checks parity, short timing)
