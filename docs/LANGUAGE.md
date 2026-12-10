@@ -110,6 +110,13 @@ struct Particle {
   generics, unions or inheritance.
 - Codegen: each declaration becomes `typedef struct T { ... } T;`, so the
   generated C uses plain C structs.
+- `@align(n)` on a struct declaration (n a positive power of two, e.g.
+  `@align(64)`) makes every field plane `n`-aligned in C
+  (`__attribute__((aligned(n)))` on each field), so a struct of arrays is a
+  flat SoA block with one cache line per plane. The typedef inherits the
+  alignment, so a plain local (`let p: T`) is aligned too: no heap allocation
+  is needed. Alignment only pads the layout; field access and copies are
+  unchanged. `@align` is only valid on structs.
 
 Struct checking rules:
 
@@ -302,6 +309,39 @@ gcc -std=c11 -O3 -mavx2 -mfma -ffast-math -fopenmp-simd \
 The manifest lists every `@export` function with its arguments
 (`name`, `base`, `dims`, `len`, `array`), its return type, and `module` (the
 file stem that declared it); the benchmark driver is generated from it.
+
+### SIMD codegen
+
+A `for` loop is vectorized when its whole body is one recognized pattern:
+a reduction (`acc += f(i)`), a running max (`if f(i) > m { m = f(i) }`) or a
+store (`out[... + i] = f(i)`, `out[... + i] += f(i)`), where `f` is built from
+element loads at `... + i`, scalars and elementwise ops (`+ - * /`, casts,
+`fabs`, `round`, `clamp`, `min`, `max` are limited to the forms below). The
+emitted C is guarded:
+
+```c
+#if defined(__AVX2__)      /* 8 f32 lanes */
+...
+#elif defined(__ARM_NEON)  /* 4 lanes (AArch64) */
+...
+#else                     /* the original scalar loop */
+...
+#endif
+```
+
+The vector loop is followed by the original scalar loop as its tail, so a
+length that is not a multiple of the lane count stays exact. Notes:
+
+- The NEON path is written for AArch64 (`vdivq_f32`, `vcvtq_*`); on ARMv7 the
+  guard would still select it, so compile with an AArch64 target.
+- `max`/`min` calls are not vectorized: the hardware max returns the second
+  operand on a NaN while the C ternary used by the builtin has its own rule,
+  and under `-ffast-math` NaN is outside the contract anyway.
+- Reductions change the summation order (lane sums, then a horizontal fold).
+  For `f32` that is within the benchmark tolerance; integer reductions are
+  exact.
+- A loop whose body mixes a store with a running reduction, or has several
+  statements that depend on each other across iterations, is left scalar.
 
 Errors in a single-file compile are `xlc: error: line:col: message`. When a
 module graph is involved the file is named too: `xlc: error: file.xl:line:col:

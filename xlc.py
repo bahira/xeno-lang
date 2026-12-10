@@ -35,7 +35,7 @@ KEYWORDS = {
 }
 
 # The only attributes the compiler understands; anything else is a typo.
-ATTRS = {"export", "inline"}
+ATTRS = {"export", "inline", "align"}
 
 # Names XL would emit verbatim into C, so they cannot be identifiers.
 C_KEYWORDS = {
@@ -349,6 +349,8 @@ class ConstDecl:
 class StructDecl:
     name: str
     fields: list[tuple[str, TypeRef]]
+    attrs: dict[str, Any] = field(default_factory=dict)
+    align: int = 0  # resolved @align(n), 0 when absent
 
 
 @dataclass
@@ -419,7 +421,14 @@ class Parser:
     def parse(self) -> Program:
         decls = []
         while self.peek().kind != "eof":
-            if self.at("import"):
+            if self.at("@"):
+                # attributes may precede a struct or a function declaration
+                attrs = self.parse_attrs()
+                if self.at("struct"):
+                    decls.append(self.parse_struct(attrs))
+                else:
+                    decls.append(self.parse_fn(attrs))
+            elif self.at("import"):
                 decls.append(self.parse_import())
             elif self.at("const"):
                 decls.append(self.parse_const())
@@ -469,7 +478,7 @@ class Parser:
         d.line, d.col, d.file = tok.line, tok.col, self.file
         return d
 
-    def parse_struct(self) -> StructDecl:
+    def parse_struct(self, attrs: Optional[dict[str, Any]] = None) -> StructDecl:
         """`struct Name { field: type ... }`: a fixed-size record type."""
         tok = self.expect("struct")
         name = self.expect_id()
@@ -482,7 +491,7 @@ class Parser:
             if not self.eat(","):
                 self.eat(";")
         self.expect("}")
-        d = StructDecl(name, fields)
+        d = StructDecl(name, fields, attrs or {})
         d.line, d.col, d.file = tok.line, tok.col, self.file
         return d
 
@@ -504,9 +513,11 @@ class Parser:
             attrs[name] = args
         return attrs
 
-    def parse_fn(self) -> Fn:
+    def parse_fn(self, attrs: Optional[dict[str, Any]] = None) -> Fn:
         tok = self.peek()
-        attrs = self.parse_attrs()
+        attrs = self.parse_attrs() if attrs is None else attrs
+        if "align" in attrs:
+            raise XLError("@align applies to struct declarations, not functions", tok.line, tok.col)
         self.expect("fn")
         name = self.expect_id()
         self.expect("(")
@@ -976,6 +987,16 @@ class Checker:
         for d in self.prog.decls:
             if isinstance(d, StructDecl):
                 self.cur_decl = d
+                if "align" in d.attrs:
+                    args = d.attrs["align"]
+                    if len(args) != 1:
+                        raise XLError("@align needs exactly one argument", d.line, d.col)
+                    v = self.eval_const(args[0])
+                    if (not isinstance(v, int) or isinstance(v, bool) or v <= 0
+                            or v & (v - 1)):
+                        raise XLError(
+                            f"@align needs a positive power of two, got {v!r}", d.line, d.col)
+                    d.align = v
                 fields: dict[str, Type] = {}
                 for fname, ftr in d.fields:
                     if fname in fields:
@@ -1500,6 +1521,33 @@ def collect_names(node: Any) -> set[str]:
 # C codegen
 # --------------------------------------------------------------------------
 
+# Emitted only when a loop was vectorized. Each ISA is guarded, so the same
+# translation unit compiles with AVX2, with NEON, or with neither (scalar).
+SIMD_PREAMBLE = [
+    "#if defined(__AVX2__)",
+    "#include <immintrin.h>",
+    "/* roundf for 8 lanes. Adding copysign(0.5) then truncating is exact",
+    " * round-half-away-from-zero for every value the clamp below can keep",
+    " * (|v| < 2^22); beyond that the result is clamped to +-127 anyway. */",
+    "static inline __m256 xl_vround_ps(__m256 v) {",
+    "    const __m256 h = _mm256_or_ps(_mm256_and_ps(v, _mm256_set1_ps(-0.0f)),",
+    "                                 _mm256_set1_ps(0.5f));",
+    "    return _mm256_round_ps(_mm256_add_ps(v, h), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);",
+    "}",
+    "#elif defined(__ARM_NEON)",
+    "#include <arm_neon.h>",
+    "static inline float32x4_t xl_vround_f32(float32x4_t v) {",
+    "    uint32x4_t h = vorrq_u32(vandq_u32(vreinterpretq_u32_f32(v), vdupq_n_u32(0x80000000u)),",
+    "                             vdupq_n_u32(0x3f000000u));",
+    "    return vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(v, vreinterpretq_f32_u32(h))));",
+    "}",
+    "#endif",
+]
+
+# lanes per vector register for the f32/i32 element types
+VLANES = {"avx2": 8, "neon": 4}
+
+
 class Codegen:
     def __init__(self, prog: Program, checker: Checker):
         self.prog = prog
@@ -1508,6 +1556,7 @@ class Codegen:
         self.ind = 0
         self.used = collect_names(prog)
         self.fn_attrs: dict[str, Any] = {}
+        self.simd = False  # some loop was vectorized: emit the SIMD preamble
 
     def fresh(self, base: str) -> str:
         """A temporary name that cannot collide with a user identifier."""
@@ -1539,18 +1588,33 @@ class Codegen:
         return f"{self.ctype(t)} {name}"
 
     def gen_struct(self, d: StructDecl) -> list[str]:
+        # @align(n): every field array is n-aligned, so a struct of arrays is a
+        # flat SoA block whose each plane starts on its own cache line. The
+        # typedef inherits the alignment, so plain locals are aligned too -
+        # no heap allocation is needed.
+        attr = f" __attribute__((aligned({d.align})))" if d.align else ""
         lines = [f"typedef struct {d.name} {{"]
         for fname, ft in self.ck.structs[d.name].items():
             if ft.is_array:
-                lines.append(f"    {self.ctype(ft)} {fname}[{ft.flat}];")
+                lines.append(f"    {self.ctype(ft)} {fname}[{ft.flat}]{attr};")
             else:
-                lines.append(f"    {self.ctype(ft)} {fname};")
+                lines.append(f"    {self.ctype(ft)} {fname}{attr};")
         lines.append(f"}} {d.name};")
         return lines
 
     def generate(self) -> str:
+        # function bodies first: vectorizing a loop sets self.simd, which
+        # decides whether the SIMD preamble is needed at the top of the file
+        fns: list[str] = []
+        for d in self.prog.decls:
+            if isinstance(d, Fn) and not d.extern:
+                fns.extend(self.gen_fn(d))
+                fns.append("")
         out = ["/* generated by xlc - do not edit */",
-               '#include "xl_runtime.h"', ""]
+               '#include "xl_runtime.h"']
+        if self.simd:
+            out.extend(SIMD_PREAMBLE)
+        out.append("")
         # record types first: parameters, returns and locals may use them
         for d in self.prog.decls:
             if isinstance(d, StructDecl):
@@ -1571,10 +1635,7 @@ class Codegen:
                 quals = "XL_EXPORT " if "export" in d.attrs else "static inline "
                 out.append(f"{quals}{self.ctype(ret)} xl_{d.name}({sig});")
         out.append("")
-        for d in self.prog.decls:
-            if isinstance(d, Fn) and not d.extern:
-                out.extend(self.gen_fn(d))
-                out.append("")
+        out.extend(fns)
         return "\n".join(out) + "\n"
 
     def gen_fn(self, fn: Fn) -> list[str]:
@@ -1632,6 +1693,8 @@ class Codegen:
             self.emit(f"{lhs} {s.op} {self.expr(s.expr)};")
             return
         if isinstance(s, For):
+            if self.gen_vec_for(s, env):
+                return
             v = s.var
             end = self.fresh("_end")
             # hoist the end bound: it must be evaluated once, not per iteration
@@ -1696,6 +1759,392 @@ class Codegen:
                 self.ind -= 1
         self.emit("}")
         self.ind -= 1
+
+    # ------------------------------------------------------------------
+    # SIMD codegen
+    #
+    # A loop is vectorized when its whole body is one of a few recognized
+    # patterns: a reduction (acc += f(i)), a running max (if f(i) > m), or a
+    # store (out[idx] = f(i)), where f is built from loads at `... + i`,
+    # scalars and elementwise ops. The vector loop keeps the original scalar
+    # body as its tail, and the whole thing is guarded, so an unsupported ISA
+    # gets exactly the code it got before.
+    # ------------------------------------------------------------------
+
+    def vtype(self, isa: str, kind: str) -> str:
+        if isa == "avx2":
+            return {"f32": "__m256", "i32": "__m256i"}[kind]
+        return {"f32": "float32x4_t", "i32": "int32x4_t"}[kind]
+
+    def vset1(self, isa: str, kind: str, s: str) -> str:
+        if isa == "avx2":
+            return f"_mm256_set1_ps({s})" if kind == "f32" else f"_mm256_set1_epi32({s})"
+        return f"vdupq_n_f32({s})" if kind == "f32" else f"vdupq_n_s32({s})"
+
+    def vbin(self, isa: str, op: str, kind: str, a: str, b: str) -> Optional[str]:
+        if kind == "f32":
+            ops = ({"+": "_mm256_add_ps", "-": "_mm256_sub_ps",
+                    "*": "_mm256_mul_ps", "/": "_mm256_div_ps"} if isa == "avx2" else
+                   {"+": "vaddq_f32", "-": "vsubq_f32",
+                    "*": "vmulq_f32", "/": "vdivq_f32"})
+            fn = ops.get(op)
+            return f"{fn}({a}, {b})" if fn else None
+        if op in ("+", "-"):
+            if isa == "avx2":
+                fn = "_mm256_add_epi32" if op == "+" else "_mm256_sub_epi32"
+            else:
+                fn = "vaddq_s32" if op == "+" else "vsubq_s32"
+            return f"{fn}({a}, {b})"
+        return None
+
+    def vload(self, isa: str, kind: str, addr: str) -> str:
+        if isa == "avx2":
+            return (f"_mm256_loadu_ps({addr})" if kind == "f32"
+                    else f"_mm256_loadu_si256((const __m256i *)({addr}))")
+        return f"vld1q_f32({addr})" if kind == "f32" else f"vld1q_s32({addr})"
+
+    def vstore(self, isa: str, elem: str, addr: str, v: tuple[str, str]) -> Optional[str]:
+        """One vector store to `addr`, or None when the kinds do not fit."""
+        kind, c = v
+        if elem == "f32" and kind == "f32":
+            return (f"_mm256_storeu_ps({addr}, {c});" if isa == "avx2"
+                    else f"vst1q_f32({addr}, {c});")
+        if elem == "i32" and kind == "i32":
+            return (f"_mm256_storeu_si256((__m256i *)({addr}), {c});" if isa == "avx2"
+                    else f"vst1q_s32({addr}, {c});")
+        if elem == "i8" and kind in ("i8", "i32"):
+            c = v[1]
+            if isa == "avx2":
+                # exact C (int8_t) truncation, then a two-step pack: the lane
+                # order of _mm256_packs_* would interleave, so pack the two
+                # 128-bit halves explicitly instead
+                return (f"{{ __m256i _w = {c}; "
+                        "_w = _mm256_and_si256(_w, _mm256_set1_epi32(0xFF)); "
+                        "_w = _mm256_sub_epi32(_w, _mm256_and_si256("
+                        "_mm256_cmpgt_epi32(_w, _mm256_set1_epi32(127)), "
+                        "_mm256_set1_epi32(256))); "
+                        "__m128i _p16 = _mm_packs_epi32(_mm256_castsi256_si128(_w), "
+                        "_mm256_extracti128_si256(_w, 1)); "
+                        "__m128i _p8 = _mm_packs_epi16(_p16, _p16); "
+                        f"_mm_storel_epi64((__m128i *)({addr}), _p8); }}")
+            # NEON: vmovn narrows (truncates) instead of saturating
+            return (f"{{ int16x4_t _p16 = vmovn_s32({c}); "
+                    "int8x8_t _p8 = vmovn_s16(vcombine_s16(_p16, _p16)); "
+                    "int32_t _w = vget_lane_s32(vreinterpret_s32_s8(_p8), 0); "
+                    f"memcpy({addr}, &_w, 4); }}")
+        return None
+
+    def vacc_store(self, isa: str, elem: str, addr: str,
+                   v: tuple[str, str]) -> Optional[str]:
+        """`dst op= v` as a vector load-op-store (element order is unchanged)."""
+        kind, c = v
+        if elem == "f32" and kind == "f32":
+            return (f"_mm256_storeu_ps({addr}, _mm256_add_ps(_mm256_loadu_ps({addr}), {c}));"
+                    if isa == "avx2" else
+                    f"vst1q_f32({addr}, vaddq_f32(vld1q_f32({addr}), {c}));")
+        if elem == "i32" and kind == "i32":
+            return (f"_mm256_storeu_si256((__m256i *)({addr}), _mm256_add_epi32("
+                    f"_mm256_loadu_si256((const __m256i *)({addr})), {c}));"
+                    if isa == "avx2" else
+                    f"vst1q_s32({addr}, vaddq_s32(vld1q_s32({addr}), {c}));")
+        return None
+
+    def vaddr(self, e: Index, var: str, off: str = "0") -> Optional[str]:
+        """`base + ... + var (+ off)` for an index whose LAST subscript is `... + var`."""
+        base_ty = e.base.ty
+        if base_ty is None or not e.indices:
+            return None
+        last = e.indices[-1]
+        sub = "0"
+        if isinstance(last, Ident) and last.name == var:
+            pass
+        elif isinstance(last, Bin) and last.op == "+":
+            left, right = last.left, last.right
+            if isinstance(right, Ident) and right.name == var:
+                other = left
+            elif isinstance(left, Ident) and left.name == var:
+                other = right
+            else:
+                return None
+            if var in collect_names(other):
+                return None
+            sub = self.expr(other)
+        else:
+            return None
+        parts = [self.expr(e.base)]
+        for k, ix in enumerate(e.indices[:-1]):
+            if var in collect_names(ix):
+                return None
+            stride = 1
+            for d in base_ty.dims[k + 1:]:
+                stride *= d
+            idx = self.expr(ix)
+            # same size_t normalization as index_parts
+            if not isinstance(ix, Num) and not (ix.ty and ix.ty.base == "usize"):
+                idx = f"(size_t)({idx})"
+            parts.append(idx if stride == 1 else f"({idx})*{stride}")
+        addr = " + ".join(parts)
+        if sub != "0":
+            addr = f"({addr}) + ({sub})"
+        if off != "0":
+            addr = f"({addr}) + ({off})"
+        return f"({addr}) + {var}"
+
+    def vexpr(self, e: Node, isa: str, vmap: dict[str, tuple[str, str]],
+              var: str, off: str = "0") -> Optional[tuple[str, str]]:
+        """(kind, C expression) for a vector form of e, or None."""
+        if isinstance(e, Num):
+            kind = "f32" if num_is_float(e.raw) else "i32"
+            return (kind, self.vset1(isa, kind, self.expr(e)))
+        if isinstance(e, Ident):
+            if e.name == var:
+                return None  # the loop variable is not a broadcastable scalar
+            if e.name in vmap:
+                return vmap[e.name]
+            t = e.ty
+            if t is None or t.is_array or t.ptr:
+                return None
+            if t.base == "f32":
+                return ("f32", self.vset1(isa, "f32", self.expr(e)))
+            if t.base in ("i32", "usize"):
+                return ("i32", self.vset1(isa, "i32", self.expr(e)))
+            return None
+        if isinstance(e, Un) and e.op == "-":
+            v = self.vexpr(e.expr, isa, vmap, var, off)
+            if v is None:
+                return None
+            z = self.vset1(isa, v[0], "0")
+            return (v[0], self.vbin(isa, "-", v[0], z, v[1]))
+        if isinstance(e, Bin) and e.op in ("+", "-", "*", "/"):
+            a = self.vexpr(e.left, isa, vmap, var, off)
+            b = self.vexpr(e.right, isa, vmap, var, off)
+            if a is None or b is None or a[0] != b[0]:
+                return None
+            c = self.vbin(isa, e.op, a[0], a[1], b[1])
+            return (a[0], c) if c else None
+        if isinstance(e, Cast):
+            t = self.ck.resolve(e.type)
+            v = self.vexpr(e.expr, isa, vmap, var, off)
+            if v is None:
+                return None
+            kind, c = v
+            if t.base == "f32":
+                if kind == "f32":
+                    return v
+                if kind == "i32":
+                    return ("f32", f"_mm256_cvtepi32_ps({c})" if isa == "avx2"
+                            else f"vcvtq_f32_s32({c})")
+            if t.base == "i32":
+                if kind == "i32":
+                    return v
+                if kind == "f32":
+                    # C truncates toward zero, and both intrinsics do too
+                    return ("i32", f"_mm256_cvttps_epi32({c})" if isa == "avx2"
+                            else f"vcvtq_s32_f32({c})")
+            if t.base == "i8" and kind == "i32":
+                return ("i8", c)
+            return None
+        if isinstance(e, Call):
+            n = e.name
+            if n in self.ck.fns:
+                return None
+            args = [self.vexpr(a, isa, vmap, var, off) for a in e.args]
+            if any(a is None for a in args):
+                return None
+            kinds = [a[0] for a in args]  # type: ignore[index]
+            cs = [a[1] for a in args]  # type: ignore[index]
+            if n == "fabs" and kinds[0] == "f32":
+                return ("f32", f"_mm256_andnot_ps(_mm256_set1_ps(-0.0f), {cs[0]})"
+                        if isa == "avx2" else f"vabsq_f32({cs[0]})")
+            if n == "round" and kinds[0] == "f32":
+                return ("f32", f"xl_vround_ps({cs[0]})" if isa == "avx2"
+                        else f"xl_vround_f32({cs[0]})")
+            if n == "clamp" and len(kinds) == 3:
+                # max(lo, min(hi, x)): the intrinsic returns the second operand
+                # on a NaN, so NaN in gives NaN out, like xl_clamp_f
+                if all(k == "f32" for k in kinds):
+                    mn = (f"_mm256_min_ps({cs[2]}, {cs[0]})" if isa == "avx2"
+                          else f"vminq_f32({cs[2]}, {cs[0]})")
+                    mx = (f"_mm256_max_ps({cs[1]}, {mn})" if isa == "avx2"
+                          else f"vmaxq_f32({cs[1]}, {mn})")
+                    return ("f32", mx)
+                if all(k == "i32" for k in kinds):
+                    if isa == "avx2":
+                        return ("i32", f"_mm256_max_epi32(_mm256_min_epi32({cs[0]}, {cs[2]}), {cs[1]})")
+                    return ("i32", f"vmaxq_s32(vminq_s32({cs[0]}, {cs[2]}), {cs[1]})")
+            return None
+        if isinstance(e, Index):
+            addr = self.vaddr(e, var, off)
+            t = e.ty
+            if addr is None or t is None or t.is_array or t.ptr:
+                return None
+            if t.base == "f32":
+                return ("f32", self.vload(isa, "f32", addr))
+            if t.base == "i32":
+                return ("i32", self.vload(isa, "i32", addr))
+            return None
+        return None
+
+    def vplan(self, body: Block, isa: str, var: str, off: str = "0") -> Optional[dict[str, Any]]:
+        """Match a loop body as one reduction or one set of vector stores."""
+        vmap: dict[str, tuple[str, str]] = {}
+        pre: list[str] = []
+        lines: list[str] = []
+        red: Optional[dict[str, Any]] = None
+        for st in body.stmts:
+            if isinstance(st, Let):
+                if st.type_ref is not None and self.ck.resolve(st.type_ref).is_array:
+                    return None
+                v = self.vexpr(st.expr, isa, vmap, var, off)
+                if v is None:
+                    return None
+                # bind a real temporary: the scalar `let` reads once, and a
+                # later store in the same iteration must not change its value
+                tmp = self.fresh(f"_v{st.name}")
+                pre.append(f"{self.vtype(isa, v[0])} {tmp} = {v[1]};")
+                vmap[st.name] = (v[0], tmp)
+                continue
+            if isinstance(st, Assign) and isinstance(st.target, Ident) and st.op == "+=":
+                if red is not None:
+                    return None
+                v = self.vexpr(st.expr, isa, vmap, var, off)
+                if v is None or v[0] != "f32":
+                    return None
+                red = {"kind": "sum", "acc": st.target.name, "vexpr": v[1]}
+                continue
+            if (isinstance(st, Assign) and isinstance(st.target, Index)
+                    and st.op in ("=", "+=")):
+                addr = self.vaddr(st.target, var, off)
+                t = st.target.ty
+                v = self.vexpr(st.expr, isa, vmap, var, off)
+                if addr is None or t is None or v is None:
+                    return None
+                if st.op == "+=":
+                    line = self.vacc_store(isa, t.base, addr, v)
+                else:
+                    line = self.vstore(isa, t.base, addr, v)
+                if line is None:
+                    return None
+                lines.append(line)
+                continue
+            if isinstance(st, If) and st.otherwise is None:
+                c = st.cond
+                if not (isinstance(c, Bin) and c.op == ">" and isinstance(c.right, Ident)):
+                    return None
+                if len(st.then.stmts) != 1:
+                    return None
+                a = st.then.stmts[0]
+                if not (isinstance(a, Assign) and a.op == "="
+                        and isinstance(a.target, Ident)
+                        and a.target.name == c.right.name
+                        and a.expr == c.left):
+                    return None
+                if red is not None:
+                    return None
+                v = self.vexpr(c.left, isa, vmap, var, off)
+                if v is None or v[0] != "f32":
+                    return None
+                red = {"kind": "max", "acc": c.right.name, "vexpr": v[1]}
+                continue
+            return None
+        if red is None and not lines:
+            return None
+        if red is not None and lines:
+            # a store and a running reduction in one body: the store would see
+            # the whole vector's value, not the per-lane running value
+            return None
+        return {"lanes": VLANES[isa], "pre": pre, "lines": lines, "red": red}
+
+    def gen_vec_for(self, s: For, env: dict[str, Type]) -> bool:
+        if not (isinstance(s.start, Num) and not num_is_float(s.start.raw)
+                and int(s.start.raw, 0) == 0):
+            return False
+        plans: dict[str, list[dict[str, Any]]] = {}
+        for isa in ("avx2", "neon"):
+            p = self.vplan(s.body, isa, s.var)
+            if p is None:
+                continue
+            ps = [p]
+            if p["red"] is None:
+                # map loops are independent per lane: four vectors per
+                # iteration give the back end room to overlap the work
+                for k in range(1, 4):
+                    q = self.vplan(s.body, isa, s.var, str(k * VLANES[isa]))
+                    if q is None:
+                        break
+                    ps.append(q)
+            plans[isa] = ps
+        if not plans:
+            return False
+        self.simd = True
+        end = self.fresh("_end")
+        self.emit(f"const size_t {end} = (size_t)({self.expr(s.end)});")
+        inner = dict(env)
+        inner[s.var] = Type("usize")
+        for k, isa in enumerate([x for x in ("avx2", "neon") if x in plans]):
+            cond = "__AVX2__" if isa == "avx2" else "__ARM_NEON"
+            self.emit(f"#{'if' if k == 0 else 'elif'} defined({cond})")
+            self.emit_plan(plans[isa], s, end, inner, isa)
+        self.emit("#else")
+        self.emit(f"for (size_t {s.var} = 0; {s.var} < {end}; ++{s.var}) {{")
+        self.ind += 1
+        self.gen_block(s.body, inner)
+        self.ind -= 1
+        self.emit("}")
+        self.emit("#endif")
+        return True
+
+    def emit_plan(self, plans: list[dict[str, Any]], s: For, end: str,
+                  env: dict[str, Type], isa: str) -> None:
+        var, lanes, red = s.var, VLANES[isa], plans[0]["red"]
+        self.emit("{")
+        self.ind += 1
+        self.emit(f"size_t {var} = 0;")
+        acc = ""
+        if red is not None:
+            acc = self.fresh("_vacc")
+            init = "0" if red["kind"] == "sum" else "-INFINITY"
+            self.emit(f"{self.vtype(isa, 'f32')} {acc} = {self.vset1(isa, 'f32', init)};")
+        if red is None and len(plans) > 1:
+            step = lanes * len(plans)
+            self.emit(f"for (; {var} + {step} <= {end}; {var} += {step}) {{")
+            self.ind += 1
+            for p in plans:
+                for line in p["pre"] + p["lines"]:
+                    self.emit(line)
+            self.ind -= 1
+            self.emit("}")
+        self.emit(f"for (; {var} + {lanes} <= {end}; {var} += {lanes}) {{")
+        self.ind += 1
+        for line in plans[0]["pre"] + plans[0]["lines"]:
+            self.emit(line)
+        if red is not None:
+            if red["kind"] == "sum":
+                self.emit(f"{acc} = {self.vbin(isa, '+', 'f32', acc, red['vexpr'])};")
+            else:
+                # max(v, m): on a NaN v the second operand (m) survives, which
+                # is exactly what `if (v > m) m = v` does
+                fn = "_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"
+                self.emit(f"{acc} = {fn}({red['vexpr']}, {acc});")
+        self.ind -= 1
+        self.emit("}")
+        if red is not None:
+            tmp = self.fresh("_lane")
+            self.emit(f"float {tmp}[{lanes}];")
+            self.emit(f"_mm256_storeu_ps({tmp}, {acc});" if isa == "avx2"
+                      else f"vst1q_f32({tmp}, {acc});")
+            for k in range(lanes):
+                if red["kind"] == "sum":
+                    self.emit(f"{red['acc']} += {tmp}[{k}];")
+                else:
+                    self.emit(f"{red['acc']} = ({tmp}[{k}] > {red['acc']}) ? {tmp}[{k}] : {red['acc']};")
+        self.emit(f"for (; {var} < {end}; ++{var}) {{")
+        self.ind += 1
+        self.gen_block(s.body, env)
+        self.ind -= 1
+        self.emit("}")
+        self.ind -= 1
+        self.emit("}")
 
     def is_zero(self, e: Node) -> bool:
         if not isinstance(e, Num):
