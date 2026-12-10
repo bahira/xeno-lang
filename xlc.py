@@ -1375,7 +1375,7 @@ class Checker:
                 at = self.infer(a, env)
                 if at.is_array or at.ptr or at.base in self.structs or is_str(at):
                     raise XLError(f"{e.name}: expected a numeric scalar, got {at}")
-            if e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1:
+            if e.name in FAST1:
                 for a in e.args:
                     if a.ty and a.ty.base == "f64":
                         raise XLError(
@@ -1806,7 +1806,7 @@ class Codegen:
                 return f"xl_clamp({args[0]}, {args[1]}, {args[2]})"
             return f"fma{suff}({', '.join(args)})"
         if n in SPEAR1 or n in SPEAR2:
-            return f"xl_{n}({', '.join(args)})"
+            return f"xl_{n}{'_d' if f64 else ''}({', '.join(args)})"
         if n in FAST1:
             return f"xl_{n}({', '.join(args)})"
         if n in ("min", "max"):

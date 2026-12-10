@@ -257,6 +257,16 @@ fn f(x: f32) -> f32 { return sqrtf(x) }
         self.assertIn("fabsf(", code)
         code, _ = compile_src("fn f(x: i32) -> i32 { return abs(x) }")
         self.assertIn("abs(", code)
+        # G-C50: the SuperSpear primitives have f64 forms...
+        code, _ = compile_src("fn f(x: f64) -> f64 { return mish(x) + huber(x) }")
+        self.assertIn("xl_mish_d(", code)
+        self.assertIn("xl_huber_d(", code)
+        code, _ = compile_src("fn f(x: f32) -> f32 { return mish(x) }")
+        self.assertIn("xl_mish(", code)
+        self.assertNotIn("xl_mish_d(", code)
+        # ...but the fast approximations stay f32-only
+        with self.assertRaises(xlc.XLError):
+            compile_src("fn f(x: f64) -> f64 { return tanh_fast(x) }")
 
     def test_runtime_header(self):
         # tests/test_runtime.c was never built by anything; run it here

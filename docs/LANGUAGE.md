@@ -210,8 +210,8 @@ variable is read-only.
 | `from_bits_f32(u)` | 1 | `u32 -> float` bit reinterpretation |
 | `lcg_next(s)` | 1 | `u32 -> u32` LCG step |
 | `popcount(u)` | 1 | population count, 64-bit |
-| `softplus mish normcdf huber smoothstep smootherstep lorentz` | 1 | SuperSpear-derived f32 primitives |
-| `swiglu(g, u)` | 2 | `u * silu(g)` |
+| `softplus mish normcdf huber smoothstep smootherstep lorentz` | 1 | SuperSpear-derived primitives, `f32` by default and exact `f64` forms (`xl_*_d`) when an argument is `f64` |
+| `swiglu(g, u)` | 2 | `u * silu(g)`, f32 or f64 |
 | `alloc(n)` | 1 | `malloc(n)` bytes, returns `&u8` (NULL on failure) |
 | `free(p)` | 1 | `free`; checker rejects non-heap pointers and use-after-free |
 | `str_len(s)` | 1 | byte length |

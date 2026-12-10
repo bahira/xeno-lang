@@ -119,6 +119,22 @@ static inline float xl_smoothstep(float x) { return x * x * (3.0f - 2.0f * x); }
 static inline float xl_smootherstep(float x) { return x * x * x * (x * (6.0f * x - 15.0f) + 10.0f); }
 static inline float xl_lorentz(float beta) { return 1.0f / sqrtf(fabsf(1.0f - beta * beta)); }
 
+/* ---- the same primitives in f64 (G-C50) ---- */
+static inline double xl_softplus_d(double x) {
+    double e = x > 30.0 ? x : log(fmax(1.0 + exp(x), 1e-30));
+    return e < 0.0 ? 0.0 : e;
+}
+static inline double xl_mish_d(double x) { return x * tanh(xl_softplus_d(x)); }
+static inline double xl_swiglu_d(double g, double u) { return u * (g / (1.0 + exp(-g))); }
+static inline double xl_normcdf_d(double x) { return 0.5 * (1.0 + erf(x * 0.7071067811865476)); }
+static inline double xl_huber_d(double x) {
+    double a = fabs(x), b = a < 1.0 ? a : 1.0;
+    return 0.5 * b * b + (a - b);
+}
+static inline double xl_smoothstep_d(double x) { return x * x * (3.0 - 2.0 * x); }
+static inline double xl_smootherstep_d(double x) { return x * x * x * (x * (6.0 * x - 15.0) + 10.0); }
+static inline double xl_lorentz_d(double beta) { return 1.0 / sqrt(fabs(1.0 - beta * beta)); }
+
 /* ---- fast exp (degree-7 reduced-range polynomial, ~6e-9 relative) ----
  * Range reduction: exp(x) = 2^n * exp(r), r in [-ln2/2, ln2/2].
  * Unlike expf() this is pure arithmetic, so GCC can vectorize it.
