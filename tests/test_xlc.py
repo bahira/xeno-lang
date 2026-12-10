@@ -126,6 +126,36 @@ fn f(x: f32) -> f32 {
         self.assertIn("xlc: error:", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+    def test_return_newline(self):
+        # `return` alone on a line must not swallow the next expression
+        code, _ = compile_src("""
+fn g() { }
+fn f() {
+  return
+  1 + 2
+}
+""")
+        self.assertIn("return;", code)
+        self.assertIn("(1 + 2);", code)
+
+    def test_loop_semantics(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("fn f() { for i in 0..4 { i = 2 } }")
+        with self.assertRaises(xlc.XLError):
+            compile_src("fn f() { for i in 0.0..4 { } }")
+        code, _ = compile_src("""
+fn f(n: usize) -> usize {
+  let c: usize = 0
+  for i in 0..n { c += i }
+  return c
+}
+""")
+        self.assertIn("const size_t _end = (size_t)(n);", code)
+
+    def test_unknown_attribute(self):
+        with self.assertRaises(xlc.XLError):
+            compile_src("@exprot fn f() -> i32 { return 1 }")
+
     def test_end_to_end_gcc(self):
         src = """
 const N: usize = 32

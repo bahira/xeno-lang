@@ -32,6 +32,9 @@ KEYWORDS = {
     "continue", "const", "true", "false",
 }
 
+# The only attributes the compiler understands; anything else is a typo.
+ATTRS = {"export"}
+
 # Names XL would emit verbatim into C, so they cannot be identifiers.
 C_KEYWORDS = {
     "auto", "bool", "break", "case", "char", "continue", "default", "do",
@@ -369,7 +372,10 @@ class Parser:
         attrs: dict[str, Any] = {}
         while self.at("@"):
             self.expect("@")
+            line = self.peek().line
             name = self.expect_id()
+            if name not in ATTRS:
+                raise XLError(f"line {line}: unknown attribute @{name}")
             args: list[Any] = []
             if self.eat("("):
                 while not self.at(")"):
@@ -445,9 +451,11 @@ class Parser:
         if self.at("if"):
             return self.parse_if()
         if self.at("return"):
-            self.expect("return")
+            tok = self.expect("return")
             expr = None
-            if not self.at("}"):
+            # a newline ends the statement: `return` alone must not swallow the
+            # next line's expression
+            if not self.at("}") and self.peek().line == tok.line:
                 expr = self.parse_expr()
             return Return(expr)
         if self.at("break"):
@@ -622,6 +630,7 @@ class Checker:
         self.fns: dict[str, tuple[list[tuple[str, Type]], Type]] = {}
         self.current_ret = Type("void")
         self.loop_depth = 0
+        self.loop_vars: list[str] = []
 
     def eval_const(self, e: Node) -> int:
         if isinstance(e, Num):
@@ -735,6 +744,8 @@ class Checker:
             return
         if isinstance(s, Assign):
             if isinstance(s.target, Ident):
+                if s.target.name in self.loop_vars:
+                    raise XLError(f"{s.target.name!r} is a loop variable and is read-only")
                 if s.target.name not in env:
                     raise XLError(f"cannot assign to {s.target.name!r}")
             elif not isinstance(s.target, Index):
@@ -747,12 +758,16 @@ class Checker:
                 raise XLError(f"assignment {tt} = {et}")
             return
         if isinstance(s, For):
-            self.infer(s.start, env)
-            self.infer(s.end, env)
+            st = self.infer(s.start, env)
+            et = self.infer(s.end, env)
+            if st.is_array or et.is_array or not (is_int(st) and is_int(et)):
+                raise XLError("for bounds must be integers")
             inner = dict(env)
             inner[s.var] = Type("usize")
             self.loop_depth += 1
+            self.loop_vars.append(s.var)
             self.check_block(s.body, inner)
+            self.loop_vars.pop()
             self.loop_depth -= 1
             return
         if isinstance(s, While):
@@ -927,6 +942,30 @@ class Checker:
         raise XLError(f"unknown function {e.name!r}")
 
 
+def collect_names(node: Any) -> set[str]:
+    """Every string in the AST (identifiers, operators, attribute keys).
+
+    Over-approximating is fine: generated temporaries only need to avoid
+    colliding with anything the user wrote."""
+    out: set[str] = set()
+
+    def walk(n: Any) -> None:
+        if isinstance(n, Node):
+            for v in vars(n).values():
+                walk(v)
+        elif isinstance(n, (list, tuple)):
+            for v in n:
+                walk(v)
+        elif isinstance(n, dict):
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, str):
+            out.add(n)
+
+    walk(node)
+    return out
+
+
 # --------------------------------------------------------------------------
 # C codegen
 # --------------------------------------------------------------------------
@@ -937,8 +976,17 @@ class Codegen:
         self.ck = checker
         self.lines: list[str] = []
         self.ind = 0
-        self.tmp = 0
+        self.used = collect_names(prog)
         self.fn_attrs: dict[str, Any] = {}
+
+    def fresh(self, base: str) -> str:
+        """A temporary name that cannot collide with a user identifier."""
+        name, k = base, 0
+        while name in self.used:
+            k += 1
+            name = f"{base}_{k}"
+        self.used.add(name)
+        return name
 
     def emit(self, s: str = "") -> None:
         self.lines.append("    " * self.ind + s)
@@ -997,9 +1045,15 @@ class Codegen:
                     self.emit(f"memcpy({s.name}, {self.expr(s.expr)}, sizeof({s.name}));")
                 elif s.expr is not None and not self.is_zero(s.expr):
                     self.emit(f"{self.ctype(t)} {s.name}[{t.flat}];")
-                    self.tmp += 1
-                    k = f"_i{self.tmp}"
-                    self.emit(f"for (size_t {k} = 0; {k} < {t.flat}; ++{k}) {s.name}[{k}] = {self.expr(s.expr)};")
+                    k = self.fresh("_i")
+                    val = self.expr(s.expr)
+                    if isinstance(s.expr, (Num, BoolLit, Ident)):
+                        self.emit(f"for (size_t {k} = 0; {k} < {t.flat}; ++{k}) {s.name}[{k}] = {val};")
+                    else:
+                        # evaluate the fill once, not once per element
+                        v = self.fresh("_fill")
+                        self.emit(f"{self.ctype(t)} {v} = {val};")
+                        self.emit(f"for (size_t {k} = 0; {k} < {t.flat}; ++{k}) {s.name}[{k}] = {v};")
                 else:
                     self.emit(f"{self.ctype(t)} {s.name}[{t.flat}] = {{0}};")
             else:
@@ -1014,7 +1068,10 @@ class Codegen:
             return
         if isinstance(s, For):
             v = s.var
-            self.emit(f"for (size_t {v} = (size_t)({self.expr(s.start)}); {v} < (size_t)({self.expr(s.end)}); ++{v}) {{")
+            end = self.fresh("_end")
+            # hoist the end bound: it must be evaluated once, not per iteration
+            self.emit(f"const size_t {end} = (size_t)({self.expr(s.end)});")
+            self.emit(f"for (size_t {v} = (size_t)({self.expr(s.start)}); {v} < {end}; ++{v}) {{")
             self.ind += 1
             inner = dict(env)
             inner[v] = Type("usize")
