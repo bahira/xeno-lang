@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360" font-family="Segoe UI, Arial, sans-serif">
+<rect width="640" height="360" fill="#ffffff"/>
+<text x="320.0" y="26" text-anchor="middle" font-size="17" font-weight="600">XPv4 page pruning on real Qwen2.5-0.5B keys (T=8960, D=64)</text>
+<text x="320.0" y="44" text-anchor="middle" font-size="11" fill="#64748b">exact top-1 in 16/16 queries in every bar - the engine never trades correctness for pruning</text>
+<line x1="70" y1="290.0" x2="610" y2="290.0" stroke="#e2e8f0"/>
+<text x="60" y="294.0" text-anchor="end" font-size="12" fill="#475569">0%</text>
+<line x1="70" y1="242.0" x2="610" y2="242.0" stroke="#e2e8f0"/>
+<text x="60" y="246.0" text-anchor="end" font-size="12" fill="#475569">20%</text>
+<line x1="70" y1="194.0" x2="610" y2="194.0" stroke="#e2e8f0"/>
+<text x="60" y="198.0" text-anchor="end" font-size="12" fill="#475569">40%</text>
+<line x1="70" y1="146.0" x2="610" y2="146.0" stroke="#e2e8f0"/>
+<text x="60" y="150.0" text-anchor="end" font-size="12" fill="#475569">60%</text>
+<line x1="70" y1="98.0" x2="610" y2="98.0" stroke="#e2e8f0"/>
+<text x="60" y="102.0" text-anchor="end" font-size="12" fill="#475569">80%</text>
+<line x1="70" y1="50.0" x2="610" y2="50.0" stroke="#e2e8f0"/>
+<text x="60" y="54.0" text-anchor="end" font-size="12" fill="#475569">100%</text>
+<rect x="97.0" y="290.0" width="81.0" height="0.0" fill="#94a3b8" rx="3"/>
+<text x="137.5" y="284.0" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">0%</text>
+<text x="137.5" y="308" text-anchor="middle" font-size="11" fill="#334155">contiguous</text>
+<text x="137.5" y="322" text-anchor="middle" font-size="11" fill="#334155">PPR=256</text>
+<rect x="232.0" y="290.0" width="81.0" height="0.0" fill="#94a3b8" rx="3"/>
+<text x="272.5" y="284.0" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">0%</text>
+<text x="272.5" y="308" text-anchor="middle" font-size="11" fill="#334155">contiguous</text>
+<text x="272.5" y="322" text-anchor="middle" font-size="11" fill="#334155">PPR=64</text>
+<rect x="367.0" y="290.0" width="81.0" height="0.0" fill="#94a3b8" rx="3"/>
+<text x="407.5" y="284.0" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">0%</text>
+<text x="407.5" y="308" text-anchor="middle" font-size="11" fill="#334155">contiguous</text>
+<text x="407.5" y="322" text-anchor="middle" font-size="11" fill="#334155">PPR=16</text>
+<rect x="502.0" y="134.0" width="81.0" height="156.0" fill="#16a34a" rx="3"/>
+<text x="542.5" y="128.0" text-anchor="middle" font-size="13" font-weight="600" fill="#0f172a">65%</text>
+<text x="542.5" y="308" text-anchor="middle" font-size="11" fill="#334155">clustered/IVF</text>
+<text x="542.5" y="322" text-anchor="middle" font-size="11" fill="#334155">PPR=256</text>
+<line x1="70" y1="290" x2="610" y2="290" stroke="#94a3b8"/>
+<line x1="70" y1="50" x2="70" y2="290" stroke="#94a3b8"/>
+</svg>

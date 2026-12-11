@@ -71,6 +71,31 @@ Struggling kernels (the honest bottom, near-ties within the noise):
 but 1.30x when C gets the same flags. 71/73 kernels beat `-O2` C in this run
 (with a 57% median spread, two are within the noise of a tie).
 
+## XPv4 retrieval
+
+`lib/xpv4.xl` is an exact top-k retrieval engine with branch-and-bound page
+pruning: per-page AABB bounds plus a **proven** f32 rounding-error term, so a
+true winner is never dropped. On real Qwen2.5-0.5B keys it is exact (16/16),
+but pruning depends entirely on the row layout:
+
+<p align="center">
+  <img src="docs/xpv4_pruning.svg" alt="XPv4 pruning by layout" width="640">
+</p>
+
+Contiguous pages prune nothing, even at 16 rows per page - the box bound is
+too loose in 64-D, and shrinking the page does not fix it. Clustering the keys
+(IVF layout) recovers 65% of the pages. `xpv4_reorder` and
+`xpv4_topk_bb_mapped` build that layout while still returning indices in the
+original space. Details and the honest caveats: `docs/XPv4_CONTEXT.md`.
+
+## Validation matrix
+
+| Platform | Toolchain | What was actually run |
+|---|---|---|
+| Windows 11, 2C/4T | gcc 15.2 (MinGW-w64) | full test suite, benchmark |
+| WSL Ubuntu | gcc 13.3 | full test suite (caught the Linux-only bugs) |
+| Colab Tesla T4 | CUDA 13.0, Python 3.13 | full test suite, CUDA codegen compiled+run, WGSL via naga, XPv4 on real data |
+
 ## Quick start
 
 ```powershell
@@ -109,6 +134,8 @@ bench also runs on Linux (verified in WSL Ubuntu, gcc 13.3).
 | `docs/site.py` | Static docs site generator |
 | `docs/PLATO_XL.md` | Plato's Key (Procrustes + adjoint transfer) in XL |
 | `docs/dashboard.svg` | The dashboard snapshot above |
+| `docs/XPv4_CONTEXT.md` | XPv4 pruning at longer context: G-2, the T4 sweep, the IVF result |
+| `docs/xpv4_pruning.svg` | The pruning-by-layout chart above |
 | `docs/FASTSLOT_PASS.md` | Before/after report of the optimization pass |
 | `docs/CODEX_AUDIT.md` | Which codex claims were verified, applied or rejected, and why |
 | `bench/verify_codex.py` | Runnable check of the machine-checkable codex claims (31/31) |
@@ -135,7 +162,8 @@ bench also runs on Linux (verified in WSL Ubuntu, gcc 13.3).
   AI primitives (`mish`, `swiglu`, `normcdf`, `huber`, ...), and `print` /
   `newline` for debugging.
 - XL standard library in `lib/`: tensor ops, reverse-mode autodiff, the XENO
-  codec and the XPv4 retrieval engine, linked through `libxl`.
+  codec and the XPv4 retrieval engine (exact top-k, IVF reorder + mapped
+  indices), linked through `libxl`.
 - GPU codegen targets: WGSL (WebGPU) and CUDA, via `xlc_gpu.py`.
 - `@export` functions with a generated JSON manifest for tooling.
 - Errors with `line:col`, the source line and a caret.
@@ -146,9 +174,10 @@ Structs, strings, heap allocation, closures, modules, exceptions, and
 dynamic-rank tensors or views. Shapes are static and compile-time.
 
 Some backends are emitted but not exercised here: the NEON path is never
-compiled (no ARM machine in this setup) and the GPU targets (WGSL/CUDA) are
-generated but never executed (no GPU toolchain). The v0.4 kernels in
-`runtime/xl_v04.h` are a native C99 surface, not yet XL intrinsics.
+compiled (no ARM machine in this setup). The CUDA target has been compiled and
+run on a Tesla T4 (max error 0) and the WGSL output accepted by naga, in
+`notebooks/validate_t4_colab.ipynb`; GPU *performance* is not measured. The v0.4
+kernels in `runtime/xl_v04.h` are a native C99 surface, not yet XL intrinsics.
 
 The open work is tracked as GitHub issues and milestones.
 
