@@ -1,0 +1,22 @@
+// Export wrappers for lib/spear.xl at fixed shapes, used by tests/test_spear.py.
+import spear
+
+const N: usize = 65536
+const W: usize = 1024
+
+@export
+fn softmax_row(out: f32[W], x: f32[W]) -> void { spear_softmax(x, out) }
+
+@export
+fn logsumexp_row(x: f32[W]) -> f32 { return spear_logsumexp(x) }
+
+@export
+fn pareto_exp_row(out: f32[W], x: f32[W]) -> void { spear_pareto_exp(x, out) }
+
+@export
+fn exp_fast_arr(out: f32[N], x: f32[N]) -> void {
+  for i in 0..N { out[i] = exp_fast(x[i]) }
+}
+
+@export
+fn softmax_big(out: f32[N], x: f32[N]) -> void { spear_softmax(x, out) }

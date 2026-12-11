@@ -1,0 +1,31 @@
+// SuperSpear-derived primitives in XL: stable softmax, log-sum-exp and the
+// Pareto exp surrogate (matching bench/kernels.xl). Shape-generic over the row.
+//
+// Import from another file in this directory:  import spear
+
+fn spear_softmax<S: usize>(x: f32[S], out: f32[S]) -> void {
+  let m: f32 = x[0]
+  for i in 1..S { if x[i] > m { m = x[i] } }
+  let s: f32 = 0.0
+  for i in 0..S {
+    let e: f32 = exp_fast(x[i] - m)
+    out[i] = e
+    s += e
+  }
+  for i in 0..S { out[i] /= s }
+}
+
+fn spear_logsumexp<S: usize>(x: f32[S]) -> f32 {
+  let m: f32 = x[0]
+  for i in 1..S { if x[i] > m { m = x[i] } }
+  let s: f32 = 0.0
+  for i in 0..S { s += exp_fast(x[i] - m) }
+  return m + log(s)
+}
+
+fn spear_pareto_exp<S: usize>(x: f32[S], out: f32[S]) -> void {
+  for i in 0..S {
+    let v: f32 = x[i]
+    out[i] = v < 0.0 ? exp_fast(v) : 1.0 / ((1.0 + 0.5 * v) * (1.0 + 0.5 * v))
+  }
+}
