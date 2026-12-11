@@ -1,5 +1,10 @@
 name: XL Auto-Improve & Parity Loop
 
+concurrency:
+  # a newer push or a fresh schedule supersedes a running loop: cancel it
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   schedule:
     - cron: '0 */6 * * *'
@@ -34,6 +39,16 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Cache ccache and pip
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ~/.cache/pip
+          key: ${{ runner.os }}-ccache-pip-${{ hashFiles('xlc.py', 'xlc_gpu.py', 'runtime/**', 'tests/**', 'bench/**') }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-pip-
+
       - name: Run XL compiler tests, codex audit, v0.4 C99 gate & parity benchmark
         id: exec
         env:
@@ -42,6 +57,9 @@ jobs:
           ARGS: ${{ inputs.args || '' }}
         run: |
           set -o pipefail
+          # route gcc through ccache when the runner has it
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          [ -d /usr/lib/ccache ] && export PATH="/usr/lib/ccache:$PATH"
           {
             echo "[XL-AUTO] Job=$JOB_ID | Task=$TASK | Commit=$(git rev-parse --short HEAD) | UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "--- 1. Compiler Unit Tests (tests/test_xlc.py) ---"
@@ -55,12 +73,30 @@ jobs:
 
             if [ "$TASK" = "full_audit" ] || [ "$TASK" = "quick_bench" ]; then
               echo "--- 4. Parity & Quick Benchmark (bench/run_bench.py) ---"
-              python3 bench/run_bench.py --trials 3 --rounds 1 --no-native
+              python3 bench/run_bench.py --trials 3 --rounds 1 --no-native --report bench/build/ci_results.md
             fi
 
             echo "--- 5. Summary ---"
             echo "STATUS=PASS | HEAD=$(git rev-parse --short HEAD)"
           } 2>&1 | tee output.log
+
+      - name: Publish benchmark telemetry
+        if: always()
+        run: |
+          if [ -f bench/build/ci_results.md ]; then
+            cat bench/build/ci_results.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark telemetry
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-telemetry
+          path: |
+            bench/build/results.json
+            bench/build/ci_results.md
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Report back to Gemini Omni-Bridge (if configured)
         if: always()
