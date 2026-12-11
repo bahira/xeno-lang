@@ -56,7 +56,7 @@ def _build(rows, pages, dim, k):
 
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     lib_path = os.path.join(d, "xpv4" + ext)
-    cmd = ["gcc", "-O2", "-std=c11", "-I", os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", lib_path]
+    cmd = ["gcc", "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", lib_path]
     # Windows: export every symbol and link the runtime statically so the DLL
     # has no MinGW dependencies to find on PATH. POSIX: -shared -fPIC.
     if sys.platform == "win32":
@@ -111,30 +111,39 @@ def search(keys, queries, k=8, pages=None, seed=0):
     """Exact top-k over `keys` for each query, IVF-pruned, indices in input space.
 
     keys: (N, D) float32-like. queries: (M, D). Returns (idx, score), both (M, k).
+    Builds a fresh index each call; use Index once and query it many times.
     """
-    keys = np.ascontiguousarray(keys, dtype=np.float32)
-    queries = np.ascontiguousarray(queries, dtype=np.float32)
-    rows, dim = keys.shape
-    if queries.ndim != 2 or queries.shape[1] != dim:
-        raise ValueError(f"queries must be (M, {dim}), got {queries.shape}")
-    k = min(k, rows)
-    pages = pages or _pages_for(rows)
-    if rows % pages:
-        raise ValueError(f"pages={pages} must divide rows={rows}")
+    return Index(keys, k=k, pages=pages, seed=seed).search(queries)
 
-    lib = _build(rows, pages, dim, k)
 
-    order = np.argsort(_kmeans(keys, pages, seed=seed), kind="stable").astype(np.int32)
-    db = np.ascontiguousarray(keys[order])
-    lo = np.empty((pages, dim), np.float32)
-    hi = np.empty((pages, dim), np.float32)
-    lib.xl_xpv4_page_bounds(_fp(lo), _fp(hi), _fp(db))
+class Index:
+    """An IVF index over `keys`: build once (k-means, reorder, page bounds),
+    then answer exact top-k queries. Indices are in the original row space."""
 
-    nq = queries.shape[0]
-    idx = np.empty((nq, k), np.int32)
-    score = np.empty((nq, k), np.float32)
-    visited = np.zeros(1, np.int32)
-    for t in range(nq):
-        lib.xl_xpv4_topk_prepared(_ip(idx[t]), _fp(score[t]), _ip(visited),
-                                  _fp(db), _fp(queries[t]), _fp(lo), _fp(hi))
-    return order[idx], score  # map back to the original row space
+    def __init__(self, keys, k=8, pages=None, seed=0):
+        self.keys = np.ascontiguousarray(keys, dtype=np.float32)
+        rows, dim = self.keys.shape
+        self.k = min(k, rows)
+        self.pages = pages or _pages_for(rows)
+        if rows % self.pages:
+            raise ValueError(f"pages={self.pages} must divide rows={rows}")
+        self.lib = _build(rows, self.pages, dim, self.k)
+        self.dim = dim
+        self.order = np.argsort(_kmeans(self.keys, self.pages, seed=seed), kind="stable").astype(np.int32)
+        self.db = np.ascontiguousarray(self.keys[self.order])
+        self.lo = np.empty((self.pages, dim), np.float32)
+        self.hi = np.empty((self.pages, dim), np.float32)
+        self.lib.xl_xpv4_page_bounds(_fp(self.lo), _fp(self.hi), _fp(self.db))
+
+    def search(self, queries):
+        queries = np.ascontiguousarray(queries, dtype=np.float32)
+        if queries.ndim != 2 or queries.shape[1] != self.dim:
+            raise ValueError(f"queries must be (M, {self.dim}), got {queries.shape}")
+        nq = queries.shape[0]
+        idx = np.empty((nq, self.k), np.int32)
+        score = np.empty((nq, self.k), np.float32)
+        visited = np.zeros(1, np.int32)
+        for t in range(nq):
+            self.lib.xl_xpv4_topk_prepared(_ip(idx[t]), _fp(score[t]), _ip(visited),
+                                           _fp(self.db), _fp(queries[t]), _fp(self.lo), _fp(self.hi))
+        return self.order[idx], score  # map back to the original row space

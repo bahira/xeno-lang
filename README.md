@@ -100,6 +100,9 @@ bounds once, exact top-k, indices mapped back):
 ```python
 from lib import xpv4py
 idx, score = xpv4py.search(keys, queries, k=8)   # keys (N, 64), queries (M, 64)
+
+index = xpv4py.Index(keys, k=8)                  # build once: k-means, reorder, bounds
+idx, score = index.search(queries)               # exact top-k, indices in input space
 ```
 
 It compiles `lib/xpv4.xl` once per shape into a cached shared library (needs
