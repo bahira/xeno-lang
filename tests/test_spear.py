@@ -147,6 +147,7 @@ class TestSpear(unittest.TestCase):
                 for k, (xl, c) in med[name].items():
                     print(f"  [{name}] {k:8s} XL {xl:7.2f} | C {c:7.2f} | {c / xl if xl else float('inf'):5.2f}x")
             import json
+            os.makedirs(os.path.join(ROOT, "build"), exist_ok=True)
             with open(os.path.join(ROOT, "build", "spear_bench.json"), "w") as f:
                 json.dump({"parity": errs, "median_ns": {k: {n: list(v) for n, v in d.items()}
                                                          for k, d in med.items()}}, f, indent=1)
