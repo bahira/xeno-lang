@@ -25,6 +25,8 @@ void cref_xpv4_topk_f32(int *idx, float *score, float *db, float *query);
 uint32_t cref_hamming64_sketch_f32(uint64_t *out, float *in);
 
 void xl_xpv4_topk_bb(int32_t *idx, float *score, int32_t *visited, float *db, float *query);
+void xl_xpv4_reorder(float *db_out, int32_t *order, float *db_in);
+void xl_xpv4_topk_bb_mapped(int32_t *idx, float *score, int32_t *visited, float *db, float *query, int32_t *order);
 uint32_t xl_hamming64_sketch(uint64_t *out, float *in);
 uint32_t xl_hamming_dist64(uint64_t *a, uint64_t *b);
 uint64_t xl_m61_reduce(uint64_t x);
@@ -90,6 +92,25 @@ int main(void) {
            total_visited, 50 * PAGES, pruned_queries);
     if (pruned_queries == 0) { printf("branch-and-bound never pruned\n"); return 3; }
 
+    /* IVF: reorder rows by a bijection, run the mapped top-k, and require the
+       returned indices to be the ORIGINAL-space top-k exactly (the engine works
+       in reordered space, the mapping must undo it). */
+    static float db2[ROWS * D];
+    static int32_t order[ROWS];
+    for (int i = 0; i < ROWS; i++) order[i] = (i * 37 + 11) % ROWS; /* gcd(37,1024)=1 */
+    xl_xpv4_reorder(db2, order, db);
+    int mapped_ok = 0;
+    for (int t = 0; t < 20; t++) {
+        for (int d = 0; d < D; d++) q[d] = next_f32();
+        cref_xpv4_topk_f32(cidx, cscore, db, q);
+        xl_xpv4_topk_bb_mapped(xidx, xscore, visited, db2, q, order);
+        int ok = 1;
+        for (int j = 0; j < 8; j++) if (cidx[j] != xidx[j]) ok = 0;
+        mapped_ok += ok;
+    }
+    printf("ivf: mapped top-k %d/20 exact vs original space\n", mapped_ok);
+    if (mapped_ok != 20) return 12;
+
     static float in[HN];
     static uint64_t csk[HW], xsk[HW];
     for (int i = 0; i < HN; i++) in[i] = next_f32();
@@ -140,8 +161,8 @@ int main(void) {
 }
 """
 
-EXPORTS = {"xpv4_topk_bb", "hamming64_sketch", "hamming_dist64",
-           "m61_reduce", "m61_mul", "m61_hash"}
+EXPORTS = {"xpv4_topk_bb", "xpv4_reorder", "xpv4_topk_bb_mapped",
+           "hamming64_sketch", "hamming_dist64", "m61_reduce", "m61_mul", "m61_hash"}
 
 
 class TestXpv4(unittest.TestCase):

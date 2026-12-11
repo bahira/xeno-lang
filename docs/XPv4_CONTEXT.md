@@ -85,3 +85,19 @@ The honest summary: exactness is proven on real data; pruning is 0% on
 contiguous pages and 65% after clustering. The actionable direction is to
 build XPv4 indexes cluster-first (IVF), not to tighten the bound or the page
 size.
+
+## IVF helpers in the library
+
+`lib/xpv4.xl` now exposes the two pieces needed to use that layout without
+losing the original indices:
+
+- `xpv4_reorder(db_out, order, db_in)` - `db_out[i] = db_in[order[i]]`, so the
+  caller can lay the rows out cluster-first from a permutation (k-means done
+  offline, in any language).
+- `xpv4_topk_bb_mapped(idx, score, visited, db, query, order)` - runs the exact
+  top-k on the reordered db and maps every returned index back through
+  `order`, so `idx` is in the original space.
+
+`tests/test_xpv4.py` checks the mapping: it reorders the rows by a bijection,
+runs the mapped top-k, and requires the indices to equal the original-space
+reference exactly.
