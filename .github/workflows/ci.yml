@@ -23,7 +23,7 @@ jobs:
       - name: Compiler and library tests
         run: |
           python tests/test_xlc.py
-          for f in tests/test_generics.py tests/test_simd_codegen.py tests/test_xeno.py tests/test_xpv4.py tests/test_tensor.py tests/test_autodiff.py; do
+          for f in tests/test_generics.py tests/test_simd_codegen.py tests/test_xeno.py tests/test_xpv4.py tests/test_tensor.py tests/test_autodiff.py tests/test_gpu_and_simd.py; do
             echo "== $f"; python "$f" || exit 1
           done
       - name: Codex claims

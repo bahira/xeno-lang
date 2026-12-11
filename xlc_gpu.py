@@ -216,6 +216,12 @@ class WGSLCodegen(xlc.Codegen):
 class CUDACodegen(xlc.Codegen):
     """Emit CUDA __global__ kernels for @export functions."""
 
+    def param_decl(self, name: str, t: xlc.Type, restrict: bool = True) -> str:
+        # nvcc compiles .cu as C++, where `restrict` is not a keyword
+        if t.is_array:
+            return f"{self.ctype(t)} *{'__restrict__ ' if restrict else ''}{name}"
+        return f"{self.ctype(t)} {name}"
+
     def generate(self) -> str:
         fns: list[str] = []
         for d in self.prog.decls:

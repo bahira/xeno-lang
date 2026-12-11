@@ -45,10 +45,24 @@ The `bahira/experiments` repo holds the real-QKV extraction scripts
 models, a private `xeno_py` codec), but the extracted tensors are a good test
 set for XPv4 on real data instead of synthetic matrices.
 
-## Reproducing on a GPU box
+## Measured on real data (T4 run, 2026-12-11)
 
-`notebooks/validate_t4_colab.ipynb` has a section that runs the **real XL
-engine** (patched to ROWS=8960/PAGES=35) on Qwen2.5-0.5B Q,K,V (one head,
-D=64) and reports the average pages visited and the argmax match count. On
-synthetic isotropic data it visits every page (0% pruning); the point of the
-real run is to see the pruning return on anisotropic activations.
+`notebooks/validate_t4_colab.ipynb` runs the **real XL engine**
+(ROWS=8960/PAGES=35, PPR=256) on Qwen2.5-0.5B keys of one head (D=64) for the
+last 16 query tokens. Result:
+
+```
+NQ=16 argmax_matches=16/16 avg_visited=35.00/35 prune=0.0%
+```
+
+So the engine is **exact** (16/16 argmax) but the per-page AABB bound does
+**not prune at all** on real keys at this granularity: with 256 rows x 64
+dimensions per page, the min/max box is so wide that every page's upper bound
+exceeds the running k-th score. This is the same behaviour as on isotropic
+noise - the box bound is correct but loose, and G-2's ~30x comes from a finer
+structure (quantized 320-byte super-pages, chunk-level bounds, centroid+radius),
+not from a plain per-page AABB. The v0.4 dual-bound (super-page / chunk) is the
+direction that would recover pruning; the plain library bound does not.
+
+The honest summary: exactness is proven on real data; the pruning claim is not
+yet demonstrated by this engine on real data.
