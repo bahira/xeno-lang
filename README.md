@@ -94,6 +94,18 @@ once and `xpv4_topk_prepared` per query, on IVF rows it is **2.6x** faster than
 the flat scan - and 0.88x without clustering. Details and the honest caveats:
 `docs/XPv4_CONTEXT.md`.
 
+The Python binding does the whole pipeline in one call (k-means, reorder,
+bounds once, exact top-k, indices mapped back):
+
+```python
+from lib import xpv4py
+idx, score = xpv4py.search(keys, queries, k=8)   # keys (N, 64), queries (M, 64)
+```
+
+It compiles `lib/xpv4.xl` once per shape into a cached shared library (needs
+gcc and numpy). `tests/test_xpv4py.py` checks exact index parity against a
+numpy reference on clustered and non-divisible row counts.
+
 ## Validation matrix
 
 | Platform | Toolchain | What was actually run |
