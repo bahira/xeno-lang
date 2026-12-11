@@ -101,3 +101,24 @@ losing the original indices:
 `tests/test_xpv4.py` checks the mapping: it reorders the rows by a bijection,
 runs the mapped top-k, and requires the indices to equal the original-space
 reference exactly.
+
+## Wall clock, not just pages
+
+Page count is a vanity metric. On synthetic clustered data (ROWS=8960, D=64,
+PAGES=35, 300 reps, best time) per query:
+
+| layout | flat scan | `topk_prepared` | `topk_bb` wrapper |
+|---|---:|---:|---:|
+| contiguous | 1.13 ms | 1.29 ms (0.88x) | 2.10 ms (0.54x) |
+| clustered/IVF | 0.99 ms | 0.38 ms (**2.60x**) | 1.34 ms (0.74x) |
+
+Two lessons:
+- The original `xpv4_topk_bb` recomputed `page_bounds` (O(ROWS*D)) on **every**
+  query, which more than cancels the pruning - that is why 65% fewer pages was
+  still slower than a flat scan.
+- With `xpv4_page_bounds` once + `xpv4_topk_prepared` per query, and the IVF
+  layout, pruning becomes a real 2.6x. Without clustering there is nothing to
+  prune and the bound computation is pure overhead (0.88x).
+
+These are on this 2-core laptop with synthetic data; the real keys and timing
+belong in the T4 notebook.

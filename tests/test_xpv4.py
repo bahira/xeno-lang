@@ -27,6 +27,8 @@ uint32_t cref_hamming64_sketch_f32(uint64_t *out, float *in);
 void xl_xpv4_topk_bb(int32_t *idx, float *score, int32_t *visited, float *db, float *query);
 void xl_xpv4_reorder(float *db_out, int32_t *order, float *db_in);
 void xl_xpv4_topk_bb_mapped(int32_t *idx, float *score, int32_t *visited, float *db, float *query, int32_t *order);
+void xl_xpv4_page_bounds(float *lo, float *hi, float *db);
+void xl_xpv4_topk_prepared(int32_t *idx, float *score, int32_t *visited, float *db, float *query, float *lo, float *hi);
 uint32_t xl_hamming64_sketch(uint64_t *out, float *in);
 uint32_t xl_hamming_dist64(uint64_t *a, uint64_t *b);
 uint64_t xl_m61_reduce(uint64_t x);
@@ -111,6 +113,21 @@ int main(void) {
     printf("ivf: mapped top-k %d/20 exact vs original space\n", mapped_ok);
     if (mapped_ok != 20) return 12;
 
+    /* prepared bounds computed once: same answer as the wrapper */
+    static float plo[PAGES * D], phi[PAGES * D];
+    xl_xpv4_page_bounds(plo, phi, db);
+    int prep_ok = 0;
+    for (int t = 0; t < 10; t++) {
+        for (int d = 0; d < D; d++) q[d] = next_f32();
+        cref_xpv4_topk_f32(cidx, cscore, db, q);
+        xl_xpv4_topk_prepared(xidx, xscore, visited, db, q, plo, phi);
+        int ok = 1;
+        for (int j = 0; j < 8; j++) if (cidx[j] != xidx[j]) ok = 0;
+        prep_ok += ok;
+    }
+    printf("prepared: top-k %d/10 exact\n", prep_ok);
+    if (prep_ok != 10) return 13;
+
     static float in[HN];
     static uint64_t csk[HW], xsk[HW];
     for (int i = 0; i < HN; i++) in[i] = next_f32();
@@ -162,6 +179,7 @@ int main(void) {
 """
 
 EXPORTS = {"xpv4_topk_bb", "xpv4_reorder", "xpv4_topk_bb_mapped",
+           "xpv4_page_bounds", "xpv4_topk_prepared",
            "hamming64_sketch", "hamming_dist64", "m61_reduce", "m61_mul", "m61_hash"}
 
 

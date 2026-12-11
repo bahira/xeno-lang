@@ -86,7 +86,13 @@ Contiguous pages prune nothing, even at 16 rows per page - the box bound is
 too loose in 64-D, and shrinking the page does not fix it. Clustering the keys
 (IVF layout) recovers 65% of the pages. `xpv4_reorder` and
 `xpv4_topk_bb_mapped` build that layout while still returning indices in the
-original space. Details and the honest caveats: `docs/XPv4_CONTEXT.md`.
+original space.
+
+Pages are not time: the original engine recomputed the bounds on every query,
+so 65% fewer pages was still slower than a flat scan. With `xpv4_page_bounds`
+once and `xpv4_topk_prepared` per query, on IVF rows it is **2.6x** faster than
+the flat scan - and 0.88x without clustering. Details and the honest caveats:
+`docs/XPv4_CONTEXT.md`.
 
 ## Validation matrix
 

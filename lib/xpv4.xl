@@ -143,16 +143,22 @@ fn page_ub(p: usize, lo: f32[PAGES][D], hi: f32[PAGES][D], q: f32[D]) -> f64 {
   return s + g * mag
 }
 
-// Exact top-K. visited[0] receives the number of pages actually scanned.
+// Precompute the per-page AABB once. This is an index-build step: doing it
+// inside every query costs O(ROWS*D) and cancels the pruning's savings.
 @export
-fn xpv4_topk_bb(idx: i32[K], score: f32[K], visited: i32[1], db: f32[ROWS][D], query: f32[D]) -> void {
+fn xpv4_page_bounds(lo: f32[PAGES][D], hi: f32[PAGES][D], db: f32[ROWS][D]) -> void {
+  page_bounds(lo, hi, db)
+}
+
+// Exact top-K with the page bounds already prepared. visited[0] receives the
+// number of pages actually scanned. The per-query work is O(PAGES*D) for the
+// upper bounds plus the visited rows only.
+@export
+fn xpv4_topk_prepared(idx: i32[K], score: f32[K], visited: i32[1], db: f32[ROWS][D], query: f32[D], lo: f32[PAGES][D], hi: f32[PAGES][D]) -> void {
   for j in 0..K {
     score[j] = -3.4028235e38
     idx[j] = -1
   }
-  let lo: f32[PAGES][D]
-  let hi: f32[PAGES][D]
-  page_bounds(lo, hi, db)
   let ub: f64[PAGES]
   for p in 0..PAGES { ub[p] = page_ub(p, lo, hi, query) }
   let done: bool[PAGES]
@@ -181,6 +187,17 @@ fn xpv4_topk_bb(idx: i32[K], score: f32[K], visited: i32[1], db: f32[ROWS][D], q
     }
   }
   visited[0] = n
+}
+
+// Convenience wrapper: build the page bounds then search. Recomputing the
+// bounds per query is why this is slower than a flat scan in wall clock; use
+// xpv4_page_bounds once + xpv4_topk_prepared per query when it matters.
+@export
+fn xpv4_topk_bb(idx: i32[K], score: f32[K], visited: i32[1], db: f32[ROWS][D], query: f32[D]) -> void {
+  let lo: f32[PAGES][D]
+  let hi: f32[PAGES][D]
+  page_bounds(lo, hi, db)
+  xpv4_topk_prepared(idx, score, visited, db, query, lo, hi)
 }
 
 // ------------------------------------------------- IVF layout (cluster-first)
