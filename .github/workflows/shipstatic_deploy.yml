@@ -1,0 +1,65 @@
+name: Deploy Docs & Dashboard to ShipStatic
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'README.md'
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'ID de ligne dans Google Sheets'
+        required: false
+        default: ''
+
+jobs:
+  shipstatic-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build static bundle
+        run: |
+          mkdir -p dist
+          cp -r docs/* dist/ 2>/dev/null || true
+          cat << 'EOF' > dist/index.html
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>XL (Xeno-AI Language) — Benchmarks & Docs</title>
+            <style>
+              body { background:#0b0f17; color:#e6edf3; font-family:system-ui,sans-serif; max-width:960px; margin:2rem auto; padding:0 1rem; }
+              h1 { color:#38bdf8; } a { color:#34d399; } img { max-width:100%; border:1px solid #1e293b; border-radius:8px; }
+            </style>
+          </head>
+          <body>
+            <h1>XL — Xeno-AI Language (v0.4)</h1>
+            <p>Statically shaped AI-native compiled language (C99 / AVX2 / NEON / WGSL / CUDA) with Zero-Materialization xeno_v7 &amp; XPv4 dual-bound pruning.</p>
+            <img src="dashboard.svg" alt="XL Benchmark Dashboard">
+            <ul>
+              <li><a href="LANGUAGE.md">Language Reference</a></li>
+              <li><a href="RESULTS_50.md">64-Kernel Benchmark Results</a></li>
+              <li><a href="DESIGN.md">Architecture &amp; Design</a></li>
+            </ul>
+          </body>
+          </html>
+          EOF
+
+      - name: Publish to ShipStatic
+        id: ship
+        env:
+          SHIPSTATIC_TOKEN: ${{ secrets.SHIPSTATIC_TOKEN }}
+        run: |
+          if [ -z "$SHIPSTATIC_TOKEN" ]; then
+            echo "SHIPSTATIC_TOKEN not configured in GitHub Secrets; skipping deploy."
+            exit 0
+          fi
+          npx -y @shipstatic/ship ./dist 2>&1 | tee ship.log
