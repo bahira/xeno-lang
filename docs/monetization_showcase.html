@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>XENO &amp; XPv4 — Compute &amp; Compression Showcase</title>
+<style>
+  :root { --bg:#0b1020; --card:#131b33; --txt:#f1f5f9; --mut:#94a3b8; --acc:#38bdf8; --ok:#34d399; --bd:#243154; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--txt); line-height:1.55; padding:2rem 1rem; }
+  .wrap { max-width:920px; margin:0 auto; }
+  .hero { background:linear-gradient(135deg,#131b33,#1a2647); border:1px solid var(--bd); border-radius:16px; padding:2rem; margin-bottom:1.5rem; }
+  h1 { font-size:1.85rem; margin-bottom:.5rem; }
+  .sub { color:var(--mut); max-width:68ch; margin-bottom:1.25rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:1rem; margin-bottom:1.5rem; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:1.25rem; }
+  .price { font-size:1.5rem; font-weight:700; color:var(--ok); margin:.35rem 0 .6rem; }
+  ul { padding-left:1.15rem; color:var(--mut); font-size:.92rem; }
+  li { margin-bottom:.35rem; }
+  .btn { display:inline-block; margin-top:.9rem; padding:.6rem 1.05rem; border-radius:10px; background:var(--acc); color:#06101f; font-weight:700; text-decoration:none; font-size:.9rem; }
+  .btn.sec { background:transparent; color:var(--txt); border:1px solid var(--bd); margin-left:.5rem; }
+  .foot { color:var(--mut); font-size:.85rem; display:flex; flex-wrap:wrap; gap:1rem; justify-content:space-between; border-top:1px solid var(--bd); padding-top:1rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <section class="hero">
+    <h1>XENO &amp; XPv4 — Zero-Materialization Compute &amp; Compression</h1>
+    <p class="sub">Accélération d'inférence et de calcul numérique sans décompression intermédiaire en RAM : noyaux C99/AVX2/GPU, élagage dual-bound XPv4 et pipelines CI autonomes.</p>
+    <a class="btn" href="https://ko-fi.com/bahira" target="_blank" rel="noopener">Accéder aux offres (Ko-fi)</a>
+    <a class="btn sec" href="https://github.com/bahira/xeno-lang" target="_blank" rel="noopener">Repo xeno-lang v0.4</a>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h3>Pack Technique XENO &amp; XPv4</h3>
+      <div class="price">15 EUR</div>
+      <ul>
+        <li>Notes d'architecture Zero-Materialization &amp; parité bit-exacte</li>
+        <li>Références de noyaux SIMD / dual-bound pruning</li>
+        <li>Accès immédiat en ligne</li>
+      </ul>
+      <a class="btn" href="https://ko-fi.com/bahira" target="_blank" rel="noopener">Commander (15 EUR)</a>
+    </div>
+
+    <div class="card">
+      <h3>Audit Express BF16 / C-AVX2</h3>
+      <div class="price">99 EUR</div>
+      <ul>
+        <li>Diagnostic goulots mémoire, cache &amp; vectorisation</li>
+        <li>Plan d'optimisation mesuré &amp; recommandations concrètes</li>
+        <li>Livraison rapide avec rapport synthétique</li>
+      </ul>
+      <a class="btn" href="https://ko-fi.com/bahira" target="_blank" rel="noopener">Réserver l'audit (99 EUR)</a>
+    </div>
+
+    <div class="card">
+      <h3>Sprint Intégration &amp; CI Autonome</h3>
+      <div class="price">Sur devis</div>
+      <ul>
+        <li>Intégration de noyaux haute performance &amp; garde-fous de parité</li>
+        <li>Automatisation GitHub Actions &amp; rapports statiques</li>
+        <li>Accompagnement architecture IA / calcul</li>
+      </ul>
+      <a class="btn" href="https://github.com/bahira" target="_blank" rel="noopener">Contacter via GitHub</a>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <span>GitHub : <a style="color:var(--acc)" href="https://github.com/bahira">github.com/bahira</a></span>
+    <span>Hugging Face : <a style="color:var="acc" href="https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO">ichibanm/Qwen4-35B-A3B-XENO</a></span>
+    <span>Ko-fi : <a style="color:var(--acc)" href="https://ko-fi.com/bahira">ko-fi.com/bahira</a></span>
+  </footer>
+</div>
+</body>
+</html>
