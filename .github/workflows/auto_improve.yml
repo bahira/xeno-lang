@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Run XL compiler tests, codex audit & parity benchmark
+      - name: Run XL compiler tests, GPU/SIMD tests, codex audit & parity benchmark
         id: exec
         env:
           JOB_ID: ${{ inputs.job_id || 'AUTO-CRON' }}
@@ -44,15 +44,18 @@ jobs:
             echo "--- 1. Compiler Unit Tests (tests/test_xlc.py) ---"
             python3 tests/test_xlc.py
 
-            echo "--- 2. Codex Invariants Check (bench/verify_codex.py) ---"
+            echo "--- 2. GPU (WGSL/CUDA) & AVX2/NEON SIMD Tests (tests/test_gpu_and_simd.py) ---"
+            python3 tests/test_gpu_and_simd.py
+
+            echo "--- 3. Codex Invariants Check (bench/verify_codex.py) ---"
             python3 bench/verify_codex.py
 
             if [ "$TASK" = "full_audit" ] || [ "$TASK" = "quick_bench" ]; then
-              echo "--- 3. Parity & Quick Benchmark (bench/run_bench.py) ---"
+              echo "--- 4. Parity & Quick Benchmark (bench/run_bench.py) ---"
               python3 bench/run_bench.py --trials 3 --rounds 1 --no-native
             fi
 
-            echo "--- 4. Summary ---"
+            echo "--- 5. Summary ---"
             echo "STATUS=PASS | HEAD=$(git rev-parse --short HEAD)"
           } 2>&1 | tee output.log
 
