@@ -84,8 +84,8 @@ int main(void) {
   xl_xpv4_topk_pruned(ti, tv, K, db, pages, P, q, D, &evals);
   for (size_t vid = 0; vid < TOT; ++vid) {
     float sc = 0.0f; for (size_t d = 0; d < D; ++d) sc += db[vid * D + d] * q[d];
-    if (sc > bv[1]) { bv[1] = bv[0]; bi[1] = bi[0]; bv[0] = sc; bi[0] = (int32_t)vid; }
-    else if (sc > bv[0]) { bv[1] = sc; bi[1] = (int32_t)vid; }
+    if (sc > bv[0]) { bv[1] = bv[0]; bi[1] = bi[0]; bv[0] = sc; bi[0] = (int32_t)vid; }
+    else if (sc > bv[1]) { bv[1] = sc; bi[1] = (int32_t)vid; }
   }
   free(db);
   if (ti[0] != bi[0] || evals >= TOT / 2) return 1;
