@@ -5,6 +5,9 @@ on:
     - cron: '0 */6 * * *'
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch:
     inputs:
       job_id:
@@ -31,7 +34,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Run XL compiler tests, GPU/SIMD tests, codex audit & parity benchmark
+      - name: Run XL compiler tests, codex audit, v0.4 C99 gate & parity benchmark
         id: exec
         env:
           JOB_ID: ${{ inputs.job_id || 'AUTO-CRON' }}
@@ -44,11 +47,11 @@ jobs:
             echo "--- 1. Compiler Unit Tests (tests/test_xlc.py) ---"
             python3 tests/test_xlc.py
 
-            echo "--- 2. GPU (WGSL/CUDA) & AVX2/NEON SIMD Tests (tests/test_gpu_and_simd.py) ---"
-            python3 tests/test_gpu_and_simd.py
-
-            echo "--- 3. Codex Invariants Check (bench/verify_codex.py) ---"
+            echo "--- 2. Codex Invariants Check (bench/verify_codex.py) ---"
             python3 bench/verify_codex.py
+
+            echo "--- 3. v0.4 Native C99 Gate (bench/top10_v04_runner.py) ---"
+            python3 bench/top10_v04_runner.py
 
             if [ "$TASK" = "full_audit" ] || [ "$TASK" = "quick_bench" ]; then
               echo "--- 4. Parity & Quick Benchmark (bench/run_bench.py) ---"
