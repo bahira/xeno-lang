@@ -801,6 +801,7 @@ HEAP_FNS = {"alloc", "free"}
 # Names a user function cannot take: they would collide with runtime symbols.
 RESERVED_FNS = MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | STR_FNS | HEAP_FNS | {
     "min", "max", "select", "bits_f32", "from_bits_f32", "lcg_next", "popcount",
+    "print", "newline",
 }
 
 
@@ -1518,6 +1519,17 @@ class Checker:
                 raise XLError("popcount: expected 1 arg")
             self.scalar(e.args[0], env, "popcount")
             return Type("i32")
+        if e.name == "print":
+            if n != 1:
+                raise XLError("print: expected 1 arg")
+            t = self.infer(e.args[0], env)
+            if not (is_str(t) or is_num(t) or t.base == "bool"):
+                raise XLError(f"print: expected str or a scalar number, got {t}")
+            return Type("void")
+        if e.name == "newline":
+            if n != 0:
+                raise XLError("newline: expected 0 args")
+            return Type("void")
         if e.name == "alloc":
             if n != 1:
                 raise XLError("alloc: expected 1 arg")
@@ -2525,6 +2537,23 @@ class Codegen:
             return f"xl_lcg_next({args[0]})"
         if n == "popcount":
             return f"xl_popcount({args[0]})"
+        if n == "print":
+            t = e.args[0].ty
+            a = args[0]
+            if t is not None and is_str(t):
+                return f"fwrite(({a}).data, 1, ({a}).len, stdout)"
+            b = t.base if t is not None else "i32"
+            if b == "f32":
+                return f'printf("%.9g", (double)({a}))'
+            if b == "f64":
+                return f'printf("%.17g", (double)({a}))'
+            if b in ("u64", "usize"):
+                return f'printf("%llu", (unsigned long long)({a}))'
+            if b == "bool":
+                return f'printf("%d", (int)({a}))'
+            return f'printf("%lld", (long long)({a}))'
+        if n == "newline":
+            return "putchar('\\n')"
         if n == "alloc":
             return f"((uint8_t *)malloc((size_t)({args[0]})))"
         if n == "free":

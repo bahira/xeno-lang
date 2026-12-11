@@ -8,6 +8,7 @@
 #define XL_RUNTIME_H
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
