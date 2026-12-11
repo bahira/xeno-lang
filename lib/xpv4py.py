@@ -120,7 +120,7 @@ class Index:
     """An IVF index over `keys`: build once (k-means, reorder, page bounds),
     then answer exact top-k queries. Indices are in the original row space."""
 
-    def __init__(self, keys, k=8, pages=None, seed=0):
+    def __init__(self, keys, k=8, pages=None, seed=0, order=None):
         self.keys = np.ascontiguousarray(keys, dtype=np.float32)
         rows, dim = self.keys.shape
         self.k = min(k, rows)
@@ -129,7 +129,9 @@ class Index:
             raise ValueError(f"pages={self.pages} must divide rows={rows}")
         self.lib = _build(rows, self.pages, dim, self.k)
         self.dim = dim
-        self.order = np.argsort(_kmeans(self.keys, self.pages, seed=seed), kind="stable").astype(np.int32)
+        if order is None:
+            order = np.argsort(_kmeans(self.keys, self.pages, seed=seed), kind="stable")
+        self.order = np.asarray(order, np.int32)
         self.db = np.ascontiguousarray(self.keys[self.order])
         self.lo = np.empty((self.pages, dim), np.float32)
         self.hi = np.empty((self.pages, dim), np.float32)

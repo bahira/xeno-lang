@@ -43,6 +43,14 @@ class TestXpv4Py(unittest.TestCase):
         ref_idx, _ = exact_topk(keys, queries, 4)
         np.testing.assert_array_equal(idx, ref_idx)
 
+    def test_explicit_order(self):
+        rng = np.random.default_rng(11)
+        keys = rng.standard_normal((256, 16)).astype(np.float32)
+        queries = rng.standard_normal((6, 16)).astype(np.float32)
+        idx, _ = xpv4py.Index(keys, k=5, pages=4, order=np.arange(256)).search(queries)
+        ref_idx, _ = exact_topk(keys, queries, 5)
+        np.testing.assert_array_equal(idx, ref_idx)  # identity order still exact
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

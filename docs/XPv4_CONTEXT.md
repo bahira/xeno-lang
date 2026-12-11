@@ -122,3 +122,21 @@ Two lessons:
 
 These are on this 2-core laptop with synthetic data; the real keys and timing
 belong in the T4 notebook.
+
+## Scale: the layout decides everything (Python binding)
+
+End-to-end through `lib/xpv4py.py` (N keys, D=64, 100 queries, k=10), numpy
+`argpartition` as baseline:
+
+| N | layout | xpv4 vs numpy |
+|---:|---|---:|
+| 20k | k-means, 250 pages | 1.00x |
+| 200k | quantile slabs, 200 pages | 0.78x |
+| 200k | ideal IVF (one page per cluster) | **21x** |
+
+Exact index parity vs numpy in all three. The honest reading: XPv4 does not
+beat BLAS numpy by being clever, it wins when pages are tight. A loose layout
+is pure overhead; a real IVF layout (faiss k-means on the keys) is the 65%-page
+regime measured on Qwen keys, between the slab and ideal rows above. It also
+never materializes the M*N score matrix (numpy: 80 MB at N=200k, M=100; 4 GB at
+N=1M, M=1000), which is the advantage that grows where BLAS does not fit.
