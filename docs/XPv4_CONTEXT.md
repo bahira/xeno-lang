@@ -65,13 +65,23 @@ while the best real score grows like `sqrt(D)*sigma`. The ratio is ~`sqrt(D)`
 regardless of how few rows a page holds, so shrinking the page does not close
 the gap.
 
-Conclusion: a plain per-dimension box (or ball) bound is the wrong tool for
-pruning in D=64. Recovering the G-2 style speedup needs a representation that
-keeps correlations - product quantization, clustering with exact
-centroid distances, or a quantized probe with an exact f32 rerank (the design
-G-2 itself settles on, and the reason its int8 probe fails while FP32+rerank
-does not). The v0.4 chunk-level dual bound in `runtime/xl_v04.h` is the
-in-repo direction worth testing next; a finer page is not.
+That looked like "the box bound is the wrong tool", but the next run showed it
+was the row order. Reordering the same keys by k-means (35 clusters, one per
+page) and re-running the engine:
 
-The honest summary: exactness is proven on real data; pruning is not, and the
-page-granularity sweep shows it is not a matter of tuning.
+```
+clustered        argmax_matches=16/16  avg_visited=12.25/35  prune=65.0%
+shuffled-control argmax_matches=16/16  avg_visited=35.00/35  prune= 0.0%
+```
+
+So once a page is a coherent cluster the box bound prunes fine (65%); the
+problem was that contiguous tokens are not neighbours in key space. This is the
+classic inverted-file (IVF) layout: cluster offline, keep rows in cluster
+order, then branch-and-bound prunes. The engine stays exact either way - only
+the visited count changes. A finer page without clustering buys nothing (7b),
+and clustering is what makes a page tight.
+
+The honest summary: exactness is proven on real data; pruning is 0% on
+contiguous pages and 65% after clustering. The actionable direction is to
+build XPv4 indexes cluster-first (IVF), not to tighten the bound or the page
+size.
