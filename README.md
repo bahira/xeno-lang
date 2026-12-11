@@ -114,6 +114,7 @@ bench also runs on Linux (verified in WSL Ubuntu, gcc 13.3).
 | `bench/verify_codex.py` | Runnable check of the machine-checkable codex claims (31/31) |
 | `docs/materials/` | Audits of the papers, SuperSpear, XENO-2765 and bahira repos |
 | `tests/` | Compiler, runtime, assembly and Plato tests, and a mini end-to-end benchmark |
+| `notebooks/validate_t4_colab.ipynb` | Full validation on a Colab T4: Linux suite, CUDA run, WGSL check, real-data XPv4 |
 
 ## What v0.1 supports
 
@@ -128,8 +129,11 @@ bench also runs on Linux (verified in WSL Ubuntu, gcc 13.3).
 - Generics over shapes, and `@align(64)` SoA layouts.
 - Explicit SIMD codegen for `for` loops (AVX2/FMA, and NEON when the target has it),
   with scalar fallback.
-- Builtins for libm math, bit reinterpretation, PRNG, and SuperSpear-derived
-  AI primitives (`mish`, `swiglu`, `normcdf`, `huber`, ...).
+- `@stream` on a function: non-temporal (RFO-bypass) stores for write-only,
+  32-byte-aligned output on AVX2, fenced at function exit.
+- Builtins for libm math, bit reinterpretation, PRNG, SuperSpear-derived
+  AI primitives (`mish`, `swiglu`, `normcdf`, `huber`, ...), and `print` /
+  `newline` for debugging.
 - XL standard library in `lib/`: tensor ops, reverse-mode autodiff, the XENO
   codec and the XPv4 retrieval engine, linked through `libxl`.
 - GPU codegen targets: WGSL (WebGPU) and CUDA, via `xlc_gpu.py`.
