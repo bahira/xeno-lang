@@ -47,22 +47,31 @@ set for XPv4 on real data instead of synthetic matrices.
 
 ## Measured on real data (T4 run, 2026-12-11)
 
-`notebooks/validate_t4_colab.ipynb` runs the **real XL engine**
-(ROWS=8960/PAGES=35, PPR=256) on Qwen2.5-0.5B keys of one head (D=64) for the
-last 16 query tokens. Result:
+`notebooks/validate_t4_colab.ipynb` runs the **real XL engine** on
+Qwen2.5-0.5B keys of one head (D=64) for the last 16 query tokens, sweeping the
+page granularity (ROWS=8960 fixed, so PPR = ROWS / PAGES):
 
 ```
-NQ=16 argmax_matches=16/16 avg_visited=35.00/35 prune=0.0%
+PAGES=35  PPR=256  argmax_matches=16/16  avg_visited=35.00/35  prune=0.0%
+PAGES=140 PPR=64   argmax_matches=16/16  avg_visited=140.00/140 prune=0.0%
+PAGES=560 PPR=16   argmax_matches=16/16  avg_visited=560.00/560 prune=0.0%
 ```
 
-So the engine is **exact** (16/16 argmax) but the per-page AABB bound does
-**not prune at all** on real keys at this granularity: with 256 rows x 64
-dimensions per page, the min/max box is so wide that every page's upper bound
-exceeds the running k-th score. This is the same behaviour as on isotropic
-noise - the box bound is correct but loose, and G-2's ~30x comes from a finer
-structure (quantized 320-byte super-pages, chunk-level bounds, centroid+radius),
-not from a plain per-page AABB. The v0.4 dual-bound (super-page / chunk) is the
-direction that would recover pruning; the plain library bound does not.
+Exactness holds at every granularity (16/16), but the AABB bound **never
+prunes**, not even at 16 rows per page. That is the expected failure mode in
+high dimension: the box corner takes the maximum of each coordinate
+independently, so its dot with q grows like `sum_d |q_d| max|x_d| ~ D*sigma`,
+while the best real score grows like `sqrt(D)*sigma`. The ratio is ~`sqrt(D)`
+regardless of how few rows a page holds, so shrinking the page does not close
+the gap.
 
-The honest summary: exactness is proven on real data; the pruning claim is not
-yet demonstrated by this engine on real data.
+Conclusion: a plain per-dimension box (or ball) bound is the wrong tool for
+pruning in D=64. Recovering the G-2 style speedup needs a representation that
+keeps correlations - product quantization, clustering with exact
+centroid distances, or a quantized probe with an exact f32 rerank (the design
+G-2 itself settles on, and the reason its int8 probe fails while FP32+rerank
+does not). The v0.4 chunk-level dual bound in `runtime/xl_v04.h` is the
+in-repo direction worth testing next; a finer page is not.
+
+The honest summary: exactness is proven on real data; pruning is not, and the
+page-granularity sweep shows it is not a matter of tuning.
