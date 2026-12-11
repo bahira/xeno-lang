@@ -27,8 +27,10 @@ fn helper(a: f32[N], b: f32[N]) -> f32 { ... }   // internal, static inline
   (optionally with shape parameters: `fn f<S: usize>(...)`), and `extern fn`
   (a C function declared elsewhere: emitted verbatim and callable directly).
 - Attributes: `@export` (emits `xl_<name>` with external linkage and adds the
-  function to the manifest), `@inline` (accepted, ignored). Any other
-  attribute is a compile error.
+  function to the manifest), `@inline` (accepted, ignored), `@stream` (uses
+  non-temporal stores for full-array writes on AVX2, with an `_mm_sfence()` at
+  function exit; the caller must pass 32-byte-aligned output buffers that are
+  not read back before the fence). Any other attribute is a compile error.
 
 ### Modules
 

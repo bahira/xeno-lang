@@ -35,7 +35,7 @@ KEYWORDS = {
 }
 
 # The only attributes the compiler understands; anything else is a typo.
-ATTRS = {"export", "inline", "align"}
+ATTRS = {"export", "inline", "align", "stream"}
 
 # Names XL would emit verbatim into C, so they cannot be identifiers.
 C_KEYWORDS = {
@@ -520,6 +520,8 @@ class Parser:
         attrs = self.parse_attrs() if attrs is None else attrs
         if "align" in attrs:
             raise XLError("@align applies to struct declarations, not functions", tok.line, tok.col)
+        if attrs.get("stream"):
+            raise XLError("@stream takes no arguments", tok.line, tok.col)
         self.expect("fn")
         name = self.expect_id()
         generics = self.parse_generics()
@@ -1730,6 +1732,7 @@ class Codegen:
         self.ind = 0
         self.used = collect_names(prog)
         self.fn_attrs: dict[str, Any] = {}
+        self.used_stream = False
         self.simd = False  # some loop was vectorized: emit the SIMD preamble
 
     def fresh(self, base: str) -> str:
@@ -1867,7 +1870,14 @@ class Codegen:
         self.ind += 1
         env = {n: t for n, t in params}
         self.fn_attrs = fn.attrs
+        self.used_stream = False
         self.gen_block(fn.body, env, top=True)
+        if self.used_stream:
+            # non-temporal stores are unordered until fenced: make every write
+            # visible before the function returns
+            self.emit("#if defined(__AVX2__)")
+            self.emit("_mm_sfence();")
+            self.emit("#endif")
         self.ind -= 1
         self.emit("}")
         return self.lines
@@ -2025,10 +2035,19 @@ class Codegen:
     def vstore(self, isa: str, elem: str, addr: str, v: tuple[str, str]) -> Optional[str]:
         """One vector store to `addr`, or None when the kinds do not fit."""
         kind, c = v
+        # @stream: non-temporal stores for write-only output (the author
+        # guarantees the destination is 32-byte aligned and never read back)
+        stream = isa == "avx2" and "stream" in self.fn_attrs
         if elem == "f32" and kind == "f32":
+            if stream:
+                self.used_stream = True
+                return f"_mm256_stream_ps({addr}, {c});"
             return (f"_mm256_storeu_ps({addr}, {c});" if isa == "avx2"
                     else f"vst1q_f32({addr}, {c});")
         if elem == "i32" and kind == "i32":
+            if stream:
+                self.used_stream = True
+                return f"_mm256_stream_si256((__m256i *)({addr}), {c});"
             return (f"_mm256_storeu_si256((__m256i *)({addr}), {c});" if isa == "avx2"
                     else f"vst1q_s32({addr}, {c});")
         if elem == "i8" and kind in ("i8", "i32"):

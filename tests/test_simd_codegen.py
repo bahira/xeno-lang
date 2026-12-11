@@ -213,5 +213,60 @@ int main(void) {
         self.assertIn("q ", out)
 
 
+@unittest.skipUnless(GCC, "gcc is required for the end-to-end cases")
+class TestStream(unittest.TestCase):
+    """@stream: non-temporal (RFO-bypass) stores for write-only aligned output."""
+    SRC = """
+const N: usize = 64
+
+@stream
+@export
+fn scale(out: f32[N], in: f32[N], k: f32) -> void {
+  for i in 0..N { out[i] = in[i] * k }
+}
+"""
+    DRIVER = """
+#include <stdint.h>
+#include <stdio.h>
+#include "xl_runtime.h"
+#define N 64
+void xl_scale(float *out, float *in, float k);
+int main(void) {
+    static float in[N];
+    static float out[N] __attribute__((aligned(32)));
+    for (int i = 0; i < N; ++i) { in[i] = 0.5f * (float)i - 7.0f; out[i] = 1234.0f; }
+    xl_scale(out, in, 3.0f);
+    int bad = 0;
+    for (int i = 0; i < N; ++i) if (out[i] != in[i] * 3.0f) bad++;
+    printf("align %d bad %d\\n", (int)(((uintptr_t)out) % 32 == 0), bad);
+    return 0;
+}
+"""
+    AVX = ["-O2", "-mavx2", "-mfma"]
+
+    def test_stream_emits_nt_stores(self):
+        code, _ = compile_src(self.SRC)
+        self.assertIn("_mm256_stream_ps", code)
+        self.assertIn("_mm_sfence", code)
+
+    def test_stream_results_match(self):
+        code, _ = compile_src(self.SRC)
+        with tempfile.TemporaryDirectory() as d:
+            out = build(code, self.DRIVER, self.AVX, d)
+        # output was 32-aligned and every element equals the scalar product
+        self.assertEqual(out.strip(), "align 1 bad 0")
+
+    def test_stream_without_vector_loop_has_no_fence(self):
+        # no vector store -> no sfence (and so no dependency on immintrin.h)
+        code, _ = compile_src("@stream\nfn f(x: f32) -> f32 { return x }\n")
+        self.assertNotIn("_mm_sfence", code)
+        self.assertNotIn("_mm256_stream", code)
+
+    def test_stream_takes_no_arguments(self):
+        with self.assertRaises(xlc.XLError) as cm:
+            compile_src("@stream(3)\nfn f(x: f32) -> f32 { return x }\n")
+        self.assertIn("no arguments", cm.exception.msg)
+
+
 if __name__ == "__main__":
     unittest.main()
