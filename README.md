@@ -1,6 +1,7 @@
 # XL - Xeno-AI Language
 
 [![CI](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25120894.svg)](https://doi.org/10.5281/zenodo.25120894)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![C11](https://img.shields.io/badge/output-C11-lightgrey.svg)](#)
@@ -9,7 +10,7 @@
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Sponsor-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bahira)
 
 <p align="center">
-  <img src="docs/dashboard.svg" alt="XL benchmark dashboard" width="100%">
+ <img src="docs/dashboard.svg" alt="XL benchmark dashboard" width="100%">
 </p>
 
 A small, statically shaped, AI-native language that compiles to C99.
@@ -34,7 +35,7 @@ Every number below comes from the latest full run (`docs/RESULTS_50.md`, regener
 | Speedup vs C native control (geomean) | **5.36x** |
 | Median run-to-run spread | **57%** on this 2-core laptop (loaded) |
 
-See [`docs/RESULTS_50.md`](docs/RESULTS_50.md) and [`docs/XPv4_CONTEXT.md`](docs/XPv4_CONTEXT.md) for full leaderboards, XPv4 retrieval benchmarks, and reproducibility instructions.
+See [`docs/RESULTS_50.md`](docs/RESULTS_50.md), [`docs/XPv4_CONTEXT.md`](docs/XPv4_CONTEXT.md), and the [Interactive Showcase](https://bahira.github.io/xeno-lang/) for full leaderboards, XPv4 retrieval benchmarks, and reproducibility instructions.
 
 ## Enterprise Support & Custom Kernel Compilation
 
