@@ -1,0 +1,32 @@
+name: XPv4 SIMD & Use-Case Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'Benchmark task'
+        required: false
+        default: 'bench_all'
+jobs:
+  run-simd-benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect Runner CPU & SIMD Flags
+        run: |
+          lscpu | grep -E 'Model name|Architecture|CPU\(s\)|cache' || true
+          grep -m1 'flags' /proc/cpuinfo | tr ' ' '\n' | grep -E 'avx2|avx512|fma' | sort -u || true
+      - name: Compile C99 Scalar, AVX2, and Native (-march=native) Binaries
+        run: |
+          gcc -O3 -std=c99 benchmarks/xpv4_unified_simd_kv_rag.c -lm -o bench_scalar
+          gcc -O3 -std=c99 -mavx2 -mfma benchmarks/xpv4_unified_simd_kv_rag.c -lm -o bench_avx2
+          gcc -O3 -std=c99 -march=native benchmarks/xpv4_unified_simd_kv_rag.c -lm -o bench_native
+      - name: Execute Benchmarks
+        run: |
+          echo '--- 1. SCALAR BUILD ---'
+          ./bench_scalar
+          echo ''
+          echo '--- 2. AVX2+FMA BUILD ---'
+          ./bench_avx2
+          echo ''
+          echo '--- 3. NATIVE (-march=native) BUILD ---'
+          ./bench_native
