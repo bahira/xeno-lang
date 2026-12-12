@@ -2,6 +2,10 @@ name: XPv4 SIMD & Use-Case Benchmark
 on:
   workflow_dispatch:
     inputs:
+      job_id:
+        description: 'Bridge Job ID'
+        required: false
+        default: ''
       task:
         description: 'Benchmark task'
         required: false
@@ -21,12 +25,35 @@ jobs:
           gcc -O3 -std=c99 -mavx2 -mfma benchmarks/xpv4_unified_simd_kv_rag.c -lm -o bench_avx2
           gcc -O3 -std=c99 -march=native benchmarks/xpv4_unified_simd_kv_rag.c -lm -o bench_native
       - name: Execute Benchmarks
+        id: bench
         run: |
-          echo '--- 1. SCALAR BUILD ---'
-          ./bench_scalar
-          echo ''
-          echo '--- 2. AVX2+FMA BUILD ---'
-          ./bench_avx2
-          echo ''
-          echo '--- 3. NATIVE (-march=native) BUILD ---'
-          ./bench_native
+          {
+            echo '--- 1. SCALAR BUILD ---'
+            ./bench_scalar
+            echo ''
+            echo '--- 2. AVX2+FMA BUILD ---'
+            ./bench_avx2
+            echo ''
+            echo '--- 3. NATIVE (-march=native) BUILD ---'
+            ./bench_native
+          } | tee bench_output.log
+      - name: Report Result to Gemini Bridge
+        if: always() && inputs.job_id != ''
+        env:
+          BRIDGE_URL: ${{ secrets.GEMINI_BRIDGE_URL }}
+          BRIDGE_SECRET: ${{ secrets.GEMINI_BRIDGE_SECRET }}
+        run: |
+          python3 -c "
+          import json, os, urllib.request
+          with open('bench_output.log') as f:
+              log = f.read()
+          payload = json.dumps({
+              'secret': os.environ['BRIDGE_SECRET'],
+              'job_id': '${{ inputs.job_id }}',
+              'status': 'DONE',
+              'run_url': 'https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}',
+              'log': log
+          }).encode('utf-8')
+          req = urllib.request.Request(os.environ['BRIDGE_URL'], data=payload, headers={'Content-Type': 'application/json'})
+          urllib.request.urlopen(req, timeout=30)
+          "
