@@ -1,0 +1,11 @@
+{
+  "name": "xeno-lang",
+  "owner": "bahira",
+  "visibility": "public",
+  "role": "Statically shaped AI-native language compiling to C99/AVX2/NEON with 73 parity-verified benchmark kernels",
+  "test_cmd": "python bench/run_bench.py",
+  "public_urls": {
+    "github_pages": "https://bahira.github.io/xeno-lang/"
+  },
+  "key_files": ["README.md", "docs/RESULTS_50.md", "docs/XPv4_CONTEXT.md", "bench/run_bench.py"]
+}
