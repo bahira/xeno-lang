@@ -27,7 +27,7 @@ jobs:
         run: |
           set -o pipefail
           python tests/test_xlc.py 2>&1 | tee ci.log
-          for f in tests/test_generics.py tests/test_simd_codegen.py tests/test_xeno.py tests/test_xenopy.py tests/test_xpv4.py tests/test_xpv4py.py tests/test_tensor.py tests/test_autodiff.py tests/test_train.py tests/test_gpu_and_simd.py tests/test_lsp.py tests/test_gpt_forward.py tests/test_llama_tiny1m_prefill.py; do
+          for f in tests/test_generics.py tests/test_simd_codegen.py tests/test_xeno.py tests/test_xenopy.py tests/test_xpv4.py tests/test_xpv4py.py tests/test_tensor.py tests/test_autodiff.py tests/test_train.py tests/test_gpu_and_simd.py tests/test_lsp.py tests/test_gpt_forward.py tests/test_llama_tiny1m_prefill.py tests/test_fixes_p2.py tests/test_ternlog.py; do
             echo "== $f" | tee -a ci.log; python "$f" 2>&1 | tee -a ci.log || exit 1
           done
       - name: Tiny GPT incremental inference smoke
@@ -42,7 +42,12 @@ jobs:
           /tmp/xl-venv/bin/xlc-gpu --help
           test -f /tmp/xl-venv/share/xl/runtime/xl_runtime.h
           test -f /tmp/xl-venv/share/xl/runtime/xl_v04.h
+          test -f /tmp/xl-venv/share/xl/runtime/xl_v04_bucket_xpv4.h
           test -f /tmp/xl-venv/share/xl/lib/xeno.xl
+          test -f /tmp/xl-venv/share/xl/lib/ternlog.xl
+          test -f /tmp/xl-venv/share/xl/lib/kan.xl
+          test -f /tmp/xl-venv/share/xl/lib/xenopy.py
+          test -f /tmp/xl-venv/share/xl/lib/xpv4py.py
           /tmp/xl-venv/bin/python - <<'PY'
           import json
           import re
