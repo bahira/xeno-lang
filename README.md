@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25120894-blue.svg)](https://doi.org/10.5281/zenodo.25120894)
+[![GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-Live%20Site-1f6feb?logo=github)](https://bahira.github.io/xeno-lang/)
+[![Tests](https://img.shields.io/badge/pytest-133%2F133%20PASS-3fb950.svg)](#clean-room-milestones--fair-benchmark-2026-12-21)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/bahira/xeno-lang/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyPI](https://img.shields.io/pypi/v/xl-lang.svg)](https://pypi.org/project/xl-lang/)
@@ -164,11 +166,58 @@ The XL kernels are checked bit for bit against the Python implementation (same m
 
 Read the ratios as orders of magnitude: different languages and call overheads, and the XL SIMD pattern matcher does not vectorize these integer kernels (GCC auto-vectorizes the emitted C instead). Full method, caveats and raw data: [`docs/goal/xl-benchmarks.md`](https://github.com/bahira/omega-inference/blob/main/docs/goal/xl-benchmarks.md) and [`results.json`](https://github.com/bahira/omega-inference/blob/main/benchmarks/xl/results.json).
 
+## Clean-Room Milestones & Fair Benchmark (2026-12-21)
+
+Merged in [PR #48](https://github.com/bahira/xeno-lang/pull/48) (`f58e013`, 6/6 CI workflows green including `cuda-compile`, `sanitizers`, and `XPv4 Bucket-Factored CI`). **133/133** Python tests PASS, `verify_codex` **31/31**.
+
+```mermaid
+flowchart LR
+  Src["XL Source (.xl)<br/>ternlog.xl / kan.xl"] --> XLC["xlc Compiler v1.4.2"]
+  XLC --> C99["C99 + Runtime Dispatch<br/>AVX-512 vpternlogd / AVX2"]
+  XLC --> CUDA["CUDA PTX lop3.b32<br/>(__CUDA_ARCH__ >= 500)"]
+  XLC --> WGSL["WGSL Compute Helper"]
+  XLC --> Tool["PDF Type 4 & GSUB .otf<br/>(888 B, 103 551 inputs/s)"]
+```
+
+### `M3` `XL-TERNLOG` & `M10` `XPv4-ADAPTIVE`
+
+| Milestone | Measured Performance | Details |
+| :--- | :--- | :--- |
+| **`M3` `XL-TERNLOG`** | **`116.43 GSamples/s`** (`22.51 ms`, **`1.74×`** vs scalar `66.87 GS/s`, **`1.14×`** vs AVX2 `102.25 GS/s`) | Runtime-dispatched AVX-512 `vpternlogd` (`256/256 imm8` PASS, `0 B` weights), CUDA PTX `lop3.b32` (`nvcc sm_75` CI), WGSL helper |
+| **`M10` `XPv4-ADAPTIVE`** | Needles **`20.5×–43.0×`** (`SOA3`, `98.4–99.7%` pruned); Gaussian/uniform **`0.84×–0.96×`** (`FLAT`) | ABI `0x00040101u`, MD5 `10b5527a...` identical across `xeno`, `xeno-lang`, `SpearVM`; `100%` exact + Freivalds PASS |
+| **Wheel `1.4.2` & Tools** | `xl_gsub_compiler.py`: **`888 B .otf`**, **`103 551 inputs/s`** | Includes `xl_v04_bucket_xpv4.h`, `ternlog.xl`, `kan.xl`, `xenopy.py`, `xpv4py.py`, `build_libxl.py`, `tools/xl_to_pdf_type4.py` |
+
+### Fair Same-Algorithm Benchmark (11 Kernels, 3 Rounds, GCC 13.3 — Geomean `1.36×`)
+
+| Kernel | Speedup vs Equal-Flags C | Kernel | Speedup vs Equal-Flags C |
+| :--- | ---: | :--- | ---: |
+| `top_k_f32` | **`5.02×`** | `softmax` | `0.98×` |
+| `top_k16_f32` | **`3.51×`** | `online_softmax` | `0.97×` |
+| `fp8_dequant_f32` | **`1.90×`** | `axpy` | `0.94×` |
+| `gemm_f32` (`i-k-j`) | **`1.15×`** | `rope` | `0.93×` |
+| `relu` | **`1.02×`** | `silu` | `0.89×` |
+| `dot` | `0.98×` | **Geomean (11 kernels)** | **`1.36×`** |
+
+## XENO Ecosystem
+
+| Repository | Role | Live GitHub Pages |
+| :--- | :--- | :--- |
+| **[`bahira/bahira.github.io`](https://github.com/bahira/bahira.github.io)** | Ecosystem Observatory Hub & Top 10 `M1`–`M10` Portal | **[bahira.github.io](https://bahira.github.io/)** |
+| **[`bahira/xeno`](https://github.com/bahira/xeno)** | Lossless `BF16` codec, `XPv4-ADAPTIVE`, `XENO-PTE`, `XENO-LAZARUS`, CUDA `sm_75+`, Lean 4 | **[bahira.github.io/xeno](https://bahira.github.io/xeno/)** |
+| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v1.4.2 AI-native language → C99 / AVX-512 `vpternlogd` / CUDA `lop3` / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
+| **[`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs)** | Transparent compressed VFS (`LD_PRELOAD` / Win32 IAT), `XENO-PTE`, `XENO-LAZARUS`, `XVM` | **[bahira.github.io/xeno-osfs](https://bahira.github.io/xeno-osfs/)** |
+| **[`bahira/SpearVM`](https://github.com/bahira/SpearVM)** | CPU SIMD math, `SPUR-64` & `SPUR-TERNLOG` W^X JIT, `SPUR-KAN`, `XPv4` | **[bahira.github.io/SpearVM](https://bahira.github.io/SpearVM/)** |
+| **[`bahira/xeno-browser`](https://github.com/bahira/xeno-browser)** | Auto-hybrid browser, `PDF-SHIELD`, `GSUB-SHIELD`, `XMVP`, `H264-BIPRED-CNN` | **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)** |
+| **[`bahira/kernel-forge`](https://github.com/bahira/kernel-forge)** | Certified minimax kernels (Bernstein + exact rational) & `KILO-PDF` `/FunctionType 4` | **[bahira.github.io/kernel-forge](https://bahira.github.io/kernel-forge/)** |
+| **[`bahira/xeno-kernel`](https://github.com/bahira/xeno-kernel)** | Bare-metal UEFI x86-64 microkernel decoding `XENO` containers (`xeno_core.h`) | **[bahira.github.io/xeno-kernel](https://bahira.github.io/xeno-kernel/)** |
+
+---
+
 ## Enterprise Support & Custom Kernel Compilation
 
 Need custom C99 / AVX2 / NEON code generation, domain-specific AI primitives, or zero-materialization GEMV/XPv4 pipelines tailored to your hardware?
 
 - **Custom Compiler Backends & Kernels:** Bespoke SIMD code generation and parity-verified C99/AVX2/NEON runtime integration.
-- **Inference & Retrieval Optimization:** End-to-end latency tuning paired with [XENO](https://github.com/bahira/xeno-2765) lossless BF16 compression.
+- **Inference & Retrieval Optimization:** End-to-end latency tuning paired with [XENO](https://github.com/bahira/xeno) lossless BF16 compression.
 
 **Inquiries & Sponsorship:** Reach out via [GitHub Issues](https://github.com/bahira/xeno-lang/issues) or support open-source development on [Ko-fi](https://ko-fi.com/bahira).
