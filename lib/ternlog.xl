@@ -1,0 +1,41 @@
+// Bit-sliced ternary logic network helpers (M3: XL-TERNLOG).
+// Each u32 word carries 32 parallel 1-bit samples; truth table imm8 follows
+// Intel vpternlogd / PTX lop3.b32 bit indexing: m = 4*a + 2*b + c.
+
+const TERNLOG_AND3: u32 = 0x80
+const TERNLOG_OR3: u32 = 0xFE
+const TERNLOG_CSA_SUM: u32 = 0x96
+const TERNLOG_CSA_CARRY: u32 = 0xE8
+const TERNLOG_MUX: u32 = 0xCA
+
+fn tl_csa_sum_u32(a: u32, b: u32, c: u32) -> u32 {
+  return ternlog_u32(a, b, c, 0x96)
+}
+
+fn tl_csa_carry_u32(a: u32, b: u32, c: u32) -> u32 {
+  return ternlog_u32(a, b, c, 0xE8)
+}
+
+fn tl_mux_u32(sel: u32, a: u32, b: u32) -> u32 {
+  return ternlog_u32(sel, a, b, 0xCA)
+}
+
+// 32-sample-per-word carry-save adder stage over N words (32*N samples).
+fn csa_stage_words(sum_out: u32[64], carry_out: u32[64], a: u32[64], b: u32[64], c: u32[64]) -> void {
+  for i in 0..64 {
+    sum_out[i] = ternlog_u32(a[i], b[i], c[i], 0x96)
+    carry_out[i] = ternlog_u32(a[i], b[i], c[i], 0xE8)
+  }
+}
+
+// 2-layer bit-sliced logic-gate network:
+// layer 0: h0 = 0x96(a,b,c), h1 = 0xE8(a,b,c), h2 = 0xCA(a,b,c)
+// layer 1: out = mux(h1, h0, h2)
+fn ternlog_net_step(out: u32[64], a: u32[64], b: u32[64], c: u32[64]) -> void {
+  for i in 0..64 {
+    let h0: u32 = ternlog_u32(a[i], b[i], c[i], 0x96)
+    let h1: u32 = ternlog_u32(a[i], b[i], c[i], 0xE8)
+    let h2: u32 = ternlog_u32(a[i], b[i], c[i], 0xCA)
+    out[i] = ternlog_u32(h1, h0, h2, 0xCA)
+  }
+}

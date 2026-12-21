@@ -47,7 +47,7 @@ _PURE_BUILTINS = {
     "swiglu", "swiglu_fast", "normcdf", "normcdf_fast", "log_fast", "erf_fast",
     "clamp", "select", "spear_fast_silu", "spear_fast_gelu",
     "spear_fast_sigmoid", "spear_fast_tanh", "spear_fast_softplus",
-    "spear_fast_mish", "spear_fast_normcdf", "spear_fast_swiglu",
+    "spear_fast_mish", "spear_fast_normcdf", "spear_fast_swiglu", "ternlog_u32",
 }
 
 _WGSL_MISSING_BUILTINS = {
@@ -417,6 +417,7 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             "fn xl_silu(x: f32) -> f32 { return x / (1.0 + exp(-clamp(x, -87.0, 88.0))); }",
             "fn xl_gelu(x: f32) -> f32 { let u = 0.7978845608 * (x + 0.044715 * x * x * x); return 0.5 * x * (1.0 + tanh(clamp(u, -15.0, 15.0))); }",
             "fn xl_mish(x: f32) -> f32 { let sp = select(log(1.0 + exp(x)), x, x > 30.0); return x * tanh(sp); }",
+            "fn xl_ternlog_u32(a: u32, b: u32, c: u32, imm8: u32) -> u32 { let na = ~a; let nb = ~b; let nc = ~c; var r = 0u; r |= (na & nb & nc) & (0u - ((imm8 >> 0u) & 1u)); r |= (na & nb & c) & (0u - ((imm8 >> 1u) & 1u)); r |= (na & b & nc) & (0u - ((imm8 >> 2u) & 1u)); r |= (na & b & c) & (0u - ((imm8 >> 3u) & 1u)); r |= (a & nb & nc) & (0u - ((imm8 >> 4u) & 1u)); r |= (a & nb & c) & (0u - ((imm8 >> 5u) & 1u)); r |= (a & b & nc) & (0u - ((imm8 >> 6u) & 1u)); r |= (a & b & c) & (0u - ((imm8 >> 7u) & 1u)); return r; }",
             "fn xl_spear_fast_silu(x: f32) -> f32 { return 1.016356 * max(0.0, x) - 0.1584898; }",
             "fn xl_spear_fast_gelu(x: f32) -> f32 { return 1.0107188 * max(0.0, x) - 0.0576841; }",
             "fn xl_spear_fast_sigmoid(x: f32) -> f32 { return 0.619014 * x / (1.369594 + abs(x)) + 0.5; }",
@@ -685,6 +686,8 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
                 return f"xl_{n}({args[0]})"
             if n == "select":
                 return f"select({args[2]}, {args[1]}, {args[0]})"
+            if n == "ternlog_u32":
+                return f"xl_ternlog_u32(u32({args[0]}), u32({args[1]}), u32({args[2]}), u32({args[3]}))"
             if n in _WGSL_MISSING_BUILTINS:
                 raise xlc.XLError(f"wgsl target: builtin {n!r} is not implemented for WGSL")
             if self._user_fn(n) is not None:
@@ -779,6 +782,28 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "static __device__ __forceinline__ float xl_spear_fast_mish(float x) { return 1.0300377f * fmaxf(0.0f, x) - 0.1372095f; }",
             "static __device__ __forceinline__ float xl_spear_fast_normcdf(float x) { return 0.598605f * x / (0.745251f + fabsf(x)) + 0.5f; }",
             "static __device__ __forceinline__ float xl_spear_fast_swiglu(float g, float u) { return u * (1.020356f * fmaxf(0.0f, g) - 0.198136f); }",
+            "static __device__ __forceinline__ uint32_t xl_ternlog_u32(uint32_t a, uint32_t b, uint32_t c, uint32_t imm8) {",
+            "  uint32_t na = ~a, nb = ~b, nc = ~c, r = 0u;",
+            "  r |= (na & nb & nc) & (0u - ((imm8 >> 0) & 1u));",
+            "  r |= (na & nb &  c) & (0u - ((imm8 >> 1) & 1u));",
+            "  r |= (na &  b & nc) & (0u - ((imm8 >> 2) & 1u));",
+            "  r |= (na &  b &  c) & (0u - ((imm8 >> 3) & 1u));",
+            "  r |= ( a & nb & nc) & (0u - ((imm8 >> 4) & 1u));",
+            "  r |= ( a & nb &  c) & (0u - ((imm8 >> 5) & 1u));",
+            "  r |= ( a &  b & nc) & (0u - ((imm8 >> 6) & 1u));",
+            "  r |= ( a &  b &  c) & (0u - ((imm8 >> 7) & 1u));",
+            "  return r;",
+            "}",
+            "template <int IMM>",
+            "static __device__ __forceinline__ uint32_t xl_ternlog_u32_imm(uint32_t a, uint32_t b, uint32_t c) {",
+            "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500",
+            "  uint32_t r;",
+            '  asm("lop3.b32 %0, %1, %2, %3, %4;" : "=r"(r) : "r"(a), "r"(b), "r"(c), "n"(IMM));',
+            "  return r;",
+            "#else",
+            "  return xl_ternlog_u32(a, b, c, (uint32_t)IMM);",
+            "#endif",
+            "}",
             "#endif",
             "",
         ]
@@ -912,6 +937,16 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             name = getattr(self, "_ren", {}).get(e.name, e.name)
             if name != e.name:
                 return name
+        if isinstance(e, xlc.Call) and e.name == "ternlog_u32" and len(e.args) == 4:
+            a, b, c, imm = (self.expr(e.args[0]), self.expr(e.args[1]),
+                            self.expr(e.args[2]), e.args[3])
+            if isinstance(imm, xlc.Num) and not xlc.num_is_float(imm.raw):
+                val = int(imm.raw, 0)
+                if 0 <= val <= 255:
+                    return (f"xl_ternlog_u32_imm<{val}>((uint32_t)({a}), "
+                            f"(uint32_t)({b}), (uint32_t)({c}))")
+            return (f"xl_ternlog_u32((uint32_t)({a}), (uint32_t)({b}), "
+                    f"(uint32_t)({c}), (uint32_t)({self.expr(imm)}))")
         return xlc.Codegen.expr(self, e)
 
 

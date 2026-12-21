@@ -876,7 +876,7 @@ HEAP_FNS = {"alloc", "free"}
 # Names a user function cannot take: they would collide with runtime symbols.
 RESERVED_FNS = MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | FAST2 | STR_FNS | HEAP_FNS | {
     "min", "max", "select", "bits_f32", "from_bits_f32", "lcg_next", "popcount",
-    "print", "newline",
+    "ternlog_u32", "print", "newline",
 }
 
 
@@ -1652,6 +1652,14 @@ class Checker:
                 raise XLError("popcount: expected 1 arg")
             self.scalar(e.args[0], env, "popcount")
             return Type("i32")
+        if e.name == "ternlog_u32":
+            if n != 4:
+                raise XLError("ternlog_u32: expected 4 args (a, b, c, imm8)")
+            for arg in e.args:
+                at = self.scalar(arg, env, "ternlog_u32")
+                if is_float(at):
+                    raise XLError(f"ternlog_u32: expected integer scalar, got {at}")
+            return Type("u32")
         if e.name == "print":
             if n != 1:
                 raise XLError("print: expected 1 arg")
@@ -3165,6 +3173,9 @@ class Codegen:
             return f"xl_lcg_next({args[0]})"
         if n == "popcount":
             return f"xl_popcount({args[0]})"
+        if n == "ternlog_u32":
+            return (f"xl_ternlog_u32((uint32_t)({args[0]}), (uint32_t)({args[1]}), "
+                    f"(uint32_t)({args[2]}), (uint32_t)({args[3]}))")
         if n == "print":
             t = e.args[0].ty
             a = args[0]

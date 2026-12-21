@@ -210,6 +210,42 @@ inline void __syncthreads() {}
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_ternlog_cuda_and_wgsl_m3(self) -> None:
+        """M3: ternlog_u32 lowers to PTX lop3.b32 in CUDA and bitwise helper in WGSL."""
+        src = """
+@export
+fn logic_net(out: u32[64], a: u32[64], b: u32[64], c: u32[64]) -> void {
+  for i in 0..64 {
+    out[i] = ternlog_u32(a[i], b[i], c[i], 0x96)
+  }
+}
+"""
+        cu, _ = xlc_gpu.compile_gpu_source(src, target="cuda")
+        self.assertIn("lop3.b32", cu)
+        self.assertIn("xl_ternlog_u32_imm<150>", cu)
+        wgsl, _ = xlc_gpu.compile_gpu_source(src, target="wgsl")
+        self.assertIn("fn xl_ternlog_u32(", wgsl)
+        self.assertIn("xl_ternlog_u32(u32(", wgsl)
+
+        gxx = shutil.which("g++")
+        if gxx is not None:
+            shim = (
+                "#pragma once\n#include <cmath>\n#include <cstdint>\n"
+                "struct _d3 { unsigned x, y, z; };\n"
+                "static _d3 blockIdx{0,0,0}, threadIdx{0,0,0}, blockDim{1,1,1}, gridDim{1,1,1};\n"
+                "#define __global__\n#define __device__\n#define __shared__ static\n"
+                "#define __forceinline__ inline\ninline void __syncthreads() {}\n"
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                with open(os.path.join(tmp, "cuda_runtime.h"), "w") as f:
+                    f.write(shim)
+                path = os.path.join(tmp, "tl.cu")
+                with open(path, "w") as f:
+                    f.write(cu)
+                r = subprocess.run([gxx, "-x", "c++", "-std=c++17", "-fsyntax-only", "-I", tmp, path],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -15,8 +15,14 @@
 #include <string.h>
 #include <math.h>
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) || (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER))
 #include <immintrin.h>
+#endif
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && (!defined(__clang__) || __clang_major__ >= 7)
+#define XL_CAN_DISPATCH_AVX512 1
+#else
+#define XL_CAN_DISPATCH_AVX512 0
 #endif
 
 #ifndef XL_EXPORT
@@ -63,6 +69,118 @@ static inline int xl_popcount(uint64_t x) {
     while (x) { x &= x - 1; ++c; }
     return c;
 #endif
+}
+
+/* ---- branchless ternary logic LUT (M3: XL-TERNLOG, 32 samples/word) ----
+ * Truth table index m = 4*a + 2*b + c (T_a=0xF0, T_b=0xCC, T_c=0xAA).
+ * Common truth tables: 0x96 = a^b^c (CSA sum), 0xE8 = maj(a,b,c) (CSA carry),
+ * 0xCA = a ? b : c (mux).
+ */
+static inline uint32_t xl_ternlog_u32(uint32_t a, uint32_t b, uint32_t c, uint32_t imm8) {
+    uint32_t na = ~a, nb = ~b, nc = ~c;
+    uint32_t r = 0u;
+    r |= (na & nb & nc) & (0u - ((imm8 >> 0) & 1u));
+    r |= (na & nb &  c) & (0u - ((imm8 >> 1) & 1u));
+    r |= (na &  b & nc) & (0u - ((imm8 >> 2) & 1u));
+    r |= (na &  b &  c) & (0u - ((imm8 >> 3) & 1u));
+    r |= ( a & nb & nc) & (0u - ((imm8 >> 4) & 1u));
+    r |= ( a & nb &  c) & (0u - ((imm8 >> 5) & 1u));
+    r |= ( a &  b & nc) & (0u - ((imm8 >> 6) & 1u));
+    r |= ( a &  b &  c) & (0u - ((imm8 >> 7) & 1u));
+    return r;
+}
+static inline uint32_t xl_csa_sum_u32(uint32_t a, uint32_t b, uint32_t c) { return a ^ b ^ c; }
+static inline uint32_t xl_csa_carry_u32(uint32_t a, uint32_t b, uint32_t c) { return (a & b) | (a & c) | (b & c); }
+static inline uint32_t xl_mux_u32(uint32_t a, uint32_t b, uint32_t c) { return (a & b) | (~a & c); }
+
+static inline int xl_ternlog_has_avx512(void) {
+#if XL_CAN_DISPATCH_AVX512
+    return __builtin_cpu_supports("avx512f") ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+#if XL_CAN_DISPATCH_AVX512
+#define XL_TERNLOG_AVX512_CASE(IMM) \
+    case (IMM): \
+        for (; i + 16 <= n; i += 16) { \
+            __m512i va = _mm512_loadu_si512((const void *)(a + i)); \
+            __m512i vb = _mm512_loadu_si512((const void *)(b + i)); \
+            __m512i vc = _mm512_loadu_si512((const void *)(c + i)); \
+            __m512i vr = _mm512_ternarylogic_epi32(va, vb, vc, (IMM)); \
+            _mm512_storeu_si512((void *)(out + i), vr); \
+        } \
+        break;
+
+static __attribute__((noinline, unused, target("avx512f")))
+void xl_ternlog_batch_u32_avx512(
+    uint32_t *out, const uint32_t *a, const uint32_t *b, const uint32_t *c,
+    size_t n, uint8_t imm8
+) {
+    size_t i = 0;
+    switch (imm8) {
+        XL_TERNLOG_AVX512_CASE(0x96)
+        XL_TERNLOG_AVX512_CASE(0xE8)
+        XL_TERNLOG_AVX512_CASE(0xCA)
+        XL_TERNLOG_AVX512_CASE(0x80)
+        XL_TERNLOG_AVX512_CASE(0xFE)
+        XL_TERNLOG_AVX512_CASE(0x6A)
+        XL_TERNLOG_AVX512_CASE(0xB2)
+        XL_TERNLOG_AVX512_CASE(0xE0)
+        XL_TERNLOG_AVX512_CASE(0x00)
+        XL_TERNLOG_AVX512_CASE(0xFF)
+        default: {
+            const __m512i m0 = _mm512_set1_epi32((int)(0u - (((uint32_t)imm8 >> 0) & 1u)));
+            const __m512i m1 = _mm512_set1_epi32((int)(0u - (((uint32_t)imm8 >> 1) & 1u)));
+            const __m512i m2 = _mm512_set1_epi32((int)(0u - (((uint32_t)imm8 >> 2) & 1u)));
+            const __m512i m3 = _mm512_set1_epi32((int)(0u - (((uint32_t)imm8 >> 3) & 1u)));
+            const __m512i m4 = _mm512_set1_epi32((int)(0u - (((uint32_t)imm8 >> 4) & 1u)));
+            const __m512i m5 = _mm512_set1_epi32((int)(0u - (((uint32_t)imm8 >> 5) & 1u)));
+            const __m512i m6 = _mm512_set1_epi32((int)(0u - (((uint32_t)imm8 >> 6) & 1u)));
+            const __m512i m7 = _mm512_set1_epi32((int)(0u - (((uint32_t)imm8 >> 7) & 1u)));
+            const __m512i ones = _mm512_set1_epi32(-1);
+            for (; i + 16 <= n; i += 16) {
+                __m512i va = _mm512_loadu_si512((const void *)(a + i));
+                __m512i vb = _mm512_loadu_si512((const void *)(b + i));
+                __m512i vc = _mm512_loadu_si512((const void *)(c + i));
+                __m512i na = _mm512_xor_si512(va, ones);
+                __m512i nb = _mm512_xor_si512(vb, ones);
+                __m512i nc = _mm512_xor_si512(vc, ones);
+                __m512i r = _mm512_and_si512(_mm512_and_si512(_mm512_and_si512(na, nb), nc), m0);
+                r = _mm512_or_si512(r, _mm512_and_si512(_mm512_and_si512(_mm512_and_si512(na, nb), vc), m1));
+                r = _mm512_or_si512(r, _mm512_and_si512(_mm512_and_si512(_mm512_and_si512(na, vb), nc), m2));
+                r = _mm512_or_si512(r, _mm512_and_si512(_mm512_and_si512(_mm512_and_si512(na, vb), vc), m3));
+                r = _mm512_or_si512(r, _mm512_and_si512(_mm512_and_si512(_mm512_and_si512(va, nb), nc), m4));
+                r = _mm512_or_si512(r, _mm512_and_si512(_mm512_and_si512(_mm512_and_si512(va, nb), vc), m5));
+                r = _mm512_or_si512(r, _mm512_and_si512(_mm512_and_si512(_mm512_and_si512(va, vb), nc), m6));
+                r = _mm512_or_si512(r, _mm512_and_si512(_mm512_and_si512(_mm512_and_si512(va, vb), vc), m7));
+                _mm512_storeu_si512((void *)(out + i), r);
+            }
+            break;
+        }
+    }
+    for (; i < n; ++i) {
+        out[i] = xl_ternlog_u32(a[i], b[i], c[i], (uint32_t)imm8);
+    }
+}
+#undef XL_TERNLOG_AVX512_CASE
+#endif
+
+static inline void xl_ternlog_batch_u32(
+    uint32_t *out, const uint32_t *a, const uint32_t *b, const uint32_t *c,
+    size_t n, uint8_t imm8
+) {
+    if (n == 0 || !out || !a || !b || !c) return;
+#if XL_CAN_DISPATCH_AVX512
+    if (__builtin_cpu_supports("avx512f")) {
+        xl_ternlog_batch_u32_avx512(out, a, b, c, n, imm8);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = xl_ternlog_u32(a[i], b[i], c[i], (uint32_t)imm8);
+    }
 }
 
 /* ---- clamp ----

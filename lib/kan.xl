@@ -1,0 +1,40 @@
+// 1D Kolmogorov-Arnold Network (KAN) spline primitives in XL (M9 companion).
+// Provides:
+//   - kan_lut256_f32: 256-bin piecewise-linear LUT interpolation on [lo, hi]
+//   - kan_cubic_horner_f32: piecewise-cubic spline evaluation via Horner's rule
+
+const KAN_BINS: usize = 256
+
+fn kan_lut256_eval(lut: f32[256], x: f32, lo: f32, inv_step: f32) -> f32 {
+  let pos: f32 = clamp((x - lo) * inv_step, 0.0, 255.0)
+  let idx: usize = usize(pos)
+  let next: usize = idx < 255 ? idx + 1 : 255
+  let frac: f32 = pos - f32(idx)
+  let v0: f32 = lut[idx]
+  let v1: f32 = lut[next]
+  return v0 + frac * (v1 - v0)
+}
+
+@export
+fn kan_lut256_f32(out: f32[256], x: f32[256], lut: f32[256], lo: f32, inv_step: f32) -> void {
+  for i in 0..256 {
+    out[i] = kan_lut256_eval(lut, x[i], lo, inv_step)
+  }
+}
+
+// Piecewise-cubic Horner evaluation over 64 segments stored in SoA coefficient arrays:
+// p(t) = ((c3 * t + c2) * t + c1) * t + c0, with local segment parameter t in [0, 1].
+@export
+fn kan_cubic_horner_f32(
+  out: f32[256], x: f32[256],
+  c0: f32[64], c1: f32[64], c2: f32[64], c3: f32[64],
+  lo: f32, inv_step: f32
+) -> void {
+  for i in 0..256 {
+    let pos: f32 = clamp((x[i] - lo) * inv_step, 0.0, 63.9999)
+    let seg: usize = usize(pos)
+    let s: usize = seg < 64 ? seg : 63
+    let t: f32 = pos - f32(s)
+    out[i] = ((c3[s] * t + c2[s]) * t + c1[s]) * t + c0[s]
+  }
+}
