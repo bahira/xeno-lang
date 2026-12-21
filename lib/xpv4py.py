@@ -13,6 +13,7 @@ library, so repeated calls are cheap. Requires gcc on PATH and numpy.
 import ctypes
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,24 +26,74 @@ sys.path.insert(0, ROOT)
 
 import xlc  # noqa: E402
 
-_CACHE = os.path.join(tempfile.gettempdir(), "xpv4py")
 _LIBS = {}
 _F = ctypes.POINTER(ctypes.c_float)
 _I = ctypes.POINTER(ctypes.c_int32)
 
 
+def _uid():
+    return os.getuid() if hasattr(os, "getuid") else None
+
+
+def _ensure_private_dir(path, uid):
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"refusing symlink cache path: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"cache path is not a directory: {path}")
+    if uid is not None and st.st_uid != uid:
+        raise RuntimeError(f"cache directory owned by uid {st.st_uid}, expected {uid}: {path}")
+    if uid is not None and (st.st_mode & 0o777) != 0o700:
+        os.chmod(path, 0o700)
+
+
+def _private_cache_dir(name):
+    uid = _uid()
+    xdg = os.environ.get("XDG_CACHE_HOME", "")
+    tag = "xl-lang" if uid is None else f"xl-lang-{uid}"
+    if xdg and os.path.isabs(xdg):
+        if not os.path.exists(xdg):
+            os.makedirs(xdg, mode=0o700, exist_ok=True)
+        root = os.path.join(xdg, tag)
+    else:
+        root = os.path.join(tempfile.gettempdir(), tag)
+    sub = os.path.join(root, name)
+    _ensure_private_dir(root, uid)
+    _ensure_private_dir(sub, uid)
+    return sub
+
+
+def _check_safe_lib(path, uid):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"refusing unsafe shared library path: {path}")
+    if uid is not None and st.st_uid != uid:
+        raise RuntimeError(f"shared library owned by uid {st.st_uid}, expected {uid}: {path}")
+
+
 def _build(rows, pages, dim, k):
     """Compile lib/xpv4.xl for this shape and return the loaded CDLL."""
+    for label, v in (("rows", rows), ("pages", pages), ("dim", dim), ("k", k)):
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise ValueError(f"{label} must be a positive int, got {v!r}")
     key = f"{rows}_{pages}_{dim}_{k}"
     if key in _LIBS:
         return _LIBS[key]
 
-    d = os.path.join(_CACHE, key)
+    uid = _uid()
+    cache = _private_cache_dir("xpv4py")
+    d = os.path.join(cache, key)
+    _ensure_private_dir(d, uid)
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     lib_path = os.path.join(d, "xpv4" + ext)
-    if not os.path.exists(lib_path):  # disk cache: compile once across processes
-        _compile(rows, pages, dim, k, d, lib_path)
+    if not os.path.exists(lib_path) and not os.path.islink(lib_path):  # disk cache: compile once across processes
+        _compile(rows, pages, dim, k, d, lib_path, ext)
 
+    _check_safe_lib(lib_path, uid)
     lib = ctypes.CDLL(lib_path)
     lib.xl_xpv4_page_bounds.argtypes = [_F, _F, _F]
     lib.xl_xpv4_topk_prepared.argtypes = [_I, _F, _I, _F, _F, _F, _F]
@@ -52,7 +103,7 @@ def _build(rows, pages, dim, k):
     return lib
 
 
-def _compile(rows, pages, dim, k, d, lib_path):
+def _compile(rows, pages, dim, k, d, lib_path, ext):
     with open(os.path.join(HERE, "xpv4.xl"), encoding="utf-8") as fh:
         src = fh.read()
     for name, val in (("D", dim), ("ROWS", rows), ("PAGES", pages), ("K", k)):
@@ -60,25 +111,34 @@ def _compile(rows, pages, dim, k, d, lib_path):
         if n != 1:
             raise ValueError(f"expected exactly one 'const {name}', found {n}")
 
-    os.makedirs(d, exist_ok=True)
-    xl_path = os.path.join(d, "xpv4.xl")
-    with open(xl_path, "w", encoding="utf-8") as fh:
-        fh.write(src)
-    code, _manifest, _sources = xlc.compile_path(xl_path)
-    c_path = os.path.join(d, "xpv4.c")
-    with open(c_path, "w", encoding="utf-8") as fh:
-        fh.write(code)
+    fd_xl, xl_path = tempfile.mkstemp(prefix="xpv4-", suffix=".xl", dir=d)
+    fd_c, c_path = tempfile.mkstemp(prefix="xpv4-", suffix=".c", dir=d)
+    fd_l, tmp_lib = tempfile.mkstemp(prefix="xpv4-", suffix=ext, dir=d)
+    os.close(fd_l)
+    try:
+        with os.fdopen(fd_xl, "w", encoding="utf-8") as fh:
+            fh.write(src)
+        code, _manifest, _sources = xlc.compile_path(xl_path)
+        with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
+            fh.write(code)
 
-    cmd = ["gcc", "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", lib_path]
-    # Windows: export every symbol and link the runtime statically so the DLL
-    # has no MinGW dependencies to find on PATH. POSIX: -shared -fPIC.
-    if sys.platform == "win32":
-        cmd[1:1] = ["-shared", "-static", "-Wl,--export-all-symbols"]
-    else:
-        cmd[1:1] = ["-shared", "-fPIC"]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode:
-        raise RuntimeError(f"gcc failed for {rows}_{pages}_{dim}_{k}:\n{r.stderr[-2000:]}")
+        cmd = ["gcc", "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", tmp_lib]
+        # Windows: export every symbol and link the runtime statically so the DLL
+        # has no MinGW dependencies to find on PATH. POSIX: -shared -fPIC.
+        if sys.platform == "win32":
+            cmd[1:1] = ["-shared", "-static", "-Wl,--export-all-symbols"]
+        else:
+            cmd[1:1] = ["-shared", "-fPIC"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"gcc failed for {rows}_{pages}_{dim}_{k}:\n{r.stderr[-2000:]}")
+        os.replace(tmp_lib, lib_path)
+    finally:
+        for p in (xl_path, c_path, tmp_lib):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 def _fp(a):

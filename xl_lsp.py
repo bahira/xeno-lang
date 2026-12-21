@@ -30,24 +30,53 @@ sys.path.insert(0, ROOT)
 import xlc  # noqa: E402
 
 SUPPORTED_POS_KEYS = {"line", "character"}
+MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16 MiB safety cap
 
 
 def read_message() -> dict | None:
-    headers = {}
     while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
+        headers = {}
+        saw_header = False
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                return None
+            line = line.strip()
+            if not line:
+                break
+            saw_header = True
+            if b":" in line:
+                k, v = line.split(b":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if not saw_header:
             return None
-        line = line.strip()
-        if not line:
-            break
-        if b":" in line:
-            k, v = line.split(b":", 1)
-            headers[k.strip().lower()] = v.strip()
-    n = int(headers.get(b"content-length", b"0"))
-    if not n:
-        return None
-    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+        raw_len = headers.get(b"content-length")
+        if raw_len is None:
+            return None
+        try:
+            n = int(raw_len)
+        except ValueError:
+            send({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32700, "message": "invalid Content-Length header"}})
+            return None
+        if n <= 0 or n > MAX_CONTENT_LENGTH:
+            send({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32600, "message": f"Content-Length out of range (1..{MAX_CONTENT_LENGTH})"}})
+            return None
+        body = sys.stdin.buffer.read(n)
+        if len(body) != n:
+            return None
+        try:
+            msg = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as ex:
+            send({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32700, "message": f"parse error: {ex}"}})
+            continue
+        if not isinstance(msg, dict):
+            send({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32600, "message": "expected JSON object"}})
+            continue
+        return msg
 
 
 def send(msg: dict) -> None:

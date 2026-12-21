@@ -33,10 +33,26 @@ from typing import Any, Optional
 import xlc
 
 WGSL_TYPE = {
-    "f32": "f32", "f64": "f32",
-    "i8": "i32", "i16": "i32", "i32": "i32", "i64": "i32",
-    "u8": "u32", "u16": "u32", "u32": "u32", "u64": "u32",
+    "f32": "f32",
+    "i8": "i32", "i16": "i32", "i32": "i32",
+    "u8": "u32", "u16": "u32", "u32": "u32",
     "usize": "u32", "bool": "bool", "void": "void",
+}
+
+_PURE_BUILTINS = {
+    "fabs", "abs", "fmax", "fmin", "sqrt", "exp", "log", "sin", "cos", "tan",
+    "tanh", "sinh", "cosh", "asin", "acos", "atan", "atan2", "floor", "ceil",
+    "round", "trunc", "pow", "exp_fast", "tanh_fast", "silu_fast", "gelu_fast",
+    "sigmoid_fast", "sigmoid", "mish", "mish_fast", "softplus", "softplus_fast",
+    "swiglu", "swiglu_fast", "normcdf", "normcdf_fast", "log_fast", "erf_fast",
+    "clamp", "select", "spear_fast_silu", "spear_fast_gelu",
+    "spear_fast_sigmoid", "spear_fast_tanh", "spear_fast_softplus",
+    "spear_fast_mish", "spear_fast_normcdf", "spear_fast_swiglu",
+}
+
+_WGSL_MISSING_BUILTINS = {
+    "log_fast", "erf_fast", "softplus", "softplus_fast",
+    "normcdf", "normcdf_fast", "sinh", "cosh", "erff", "log1pf",
 }
 
 WGSL_WG = 64  # @workgroup_size
@@ -103,8 +119,12 @@ def _reads_of(node: xlc.Node, name: str) -> list[tuple[Optional[xlc.Node], str]]
         if isinstance(n, xlc.Index) and isinstance(n.base, xlc.Ident) and n.base.name == name:
             ix = n.indices[0] if len(n.indices) == 1 else None
             out.append((ix, _expr_key(ix)))
+            # Do not visit n.base again (that would look like a whole-array read).
+            stack.extend(n.indices)
+            continue
         if isinstance(n, xlc.Ident) and n.name == name:
             out.append((None, ""))
+            continue
         stack.extend(_children(n))
     return out
 
@@ -125,12 +145,62 @@ class ParMapper:
     """Mixin: classify the top-level loops of an @export kernel body."""
 
     prog: "xlc.Program"
+    ck: "xlc.Checker"
 
     def _user_fn(self, name: str) -> Optional["xlc.Fn"]:
         for d in self.prog.decls:
             if isinstance(d, xlc.Fn) and d.name == name and not d.extern:
                 return d
         return None
+
+    def _pos_const_int(self, e: xlc.Node) -> Optional[int]:
+        if isinstance(e, xlc.Num) and not xlc.num_is_float(e.raw):
+            v = int(e.raw, 0)
+            return v if v > 0 else None
+        if isinstance(e, xlc.Ident) and e.name in getattr(self, "ck", object()).__dict__.get("consts", {}):
+            v = self.ck.consts[e.name]
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                return v
+        return None
+
+    def _is_loop_invariant_scalar(self, e: xlc.Node, lv: str, mutated: set[str]) -> bool:
+        if isinstance(e, xlc.Num):
+            return not xlc.num_is_float(e.raw)
+        if isinstance(e, xlc.Ident):
+            return e.name != lv and e.name not in mutated
+        if isinstance(e, xlc.Un) and e.op in ("+", "-"):
+            return self._is_loop_invariant_scalar(e.expr, lv, mutated)
+        if isinstance(e, xlc.Bin) and e.op in ("+", "-", "*"):
+            return (self._is_loop_invariant_scalar(e.left, lv, mutated)
+                    and self._is_loop_invariant_scalar(e.right, lv, mutated))
+        return False
+
+    def _is_injective_index(self, ix: xlc.Node, lv: str, mutated: set[str]) -> bool:
+        """True only if `ix` is provably affine-injective in loop variable `lv`."""
+        if lv in mutated:
+            return False
+        if isinstance(ix, xlc.Ident):
+            return ix.name == lv
+        if isinstance(ix, xlc.Bin):
+            if ix.op in ("+", "-"):
+                l_has = lv in _names_in(ix.left)
+                r_has = lv in _names_in(ix.right)
+                if l_has and not r_has:
+                    return (self._is_injective_index(ix.left, lv, mutated)
+                            and self._is_loop_invariant_scalar(ix.right, lv, mutated))
+                if ix.op == "+" and r_has and not l_has:
+                    return (self._is_injective_index(ix.right, lv, mutated)
+                            and self._is_loop_invariant_scalar(ix.left, lv, mutated))
+                return False
+            if ix.op == "*":
+                l_pos = self._pos_const_int(ix.left)
+                r_pos = self._pos_const_int(ix.right)
+                if l_pos is not None:
+                    return self._is_injective_index(ix.right, lv, mutated)
+                if r_pos is not None:
+                    return self._is_injective_index(ix.left, lv, mutated)
+                return False
+        return False
 
     def _fn_writes_params(self, fn: "xlc.Fn", seen: Optional[set[str]] = None) -> bool:
         seen = seen or set()
@@ -140,21 +210,36 @@ class ParMapper:
         params = {p.name for p in fn.params}
         hit = [False]
 
+        def visit_expr(e):
+            if isinstance(e, xlc.Call):
+                if e.name not in _PURE_BUILTINS:
+                    callee = self._user_fn(e.name)
+                    if callee is None or self._fn_writes_params(callee, seen):
+                        hit[0] = True
+            for ch in _children(e):
+                visit_expr(ch)
+
         def visit(s):
-            if isinstance(s, xlc.Assign):
+            if isinstance(s, xlc.Let) and s.expr is not None:
+                visit_expr(s.expr)
+            elif isinstance(s, xlc.Assign):
                 t = s.target
                 if isinstance(t, xlc.Ident) and t.name in params:
                     hit[0] = True
                 if isinstance(t, xlc.Index) and isinstance(t.base, xlc.Ident) and t.base.name in params:
                     hit[0] = True
+                visit_expr(s.expr)
+            elif isinstance(s, xlc.ExprStmt):
+                visit_expr(s.expr)
+            elif isinstance(s, xlc.Return) and s.expr is not None:
+                visit_expr(s.expr)
             elif isinstance(s, xlc.Call):
-                callee = self._user_fn(s.name)
-                if callee is not None and self._fn_writes_params(callee, seen):
-                    hit[0] = True
+                visit_expr(s)
             elif isinstance(s, (xlc.For, xlc.While)):
                 for x in _stmts(s.body):
                     visit(x)
             elif isinstance(s, xlc.If):
+                visit_expr(s.cond)
                 for x in _stmts(s.then):
                     visit(x)
                 if isinstance(s.otherwise, xlc.If):
@@ -167,39 +252,61 @@ class ParMapper:
         return hit[0]
 
     def _call_is_pure(self, name: str) -> bool:
+        if name in _PURE_BUILTINS:
+            return True
         fn = self._user_fn(name)
-        return True if fn is None else not self._fn_writes_params(fn)
+        if fn is None:
+            return False  # unknown / extern function: assume impure
+        return not self._fn_writes_params(fn)
 
     def classify_loop(self, loop: "xlc.For", types: dict[str, "xlc.Type"]) -> Optional[ParInfo]:
         """Return a ParInfo if the loop is provably parallel, else None."""
         lv = loop.var
         local: set[str] = set()
+        mutated: set[str] = set()
         acc_updates: dict[str, list[tuple[xlc.Assign, Optional[xlc.If]]]] = {}
+        write_nodes: list[tuple[str, Optional[xlc.Node]]] = []
         writes: dict[str, list[str]] = {}          # array -> index keys
         bad = [False]
+
+        def check_calls(e: Optional[xlc.Node]) -> None:
+            if e is None:
+                return
+            stack = [e]
+            while stack:
+                n = stack.pop()
+                if isinstance(n, xlc.Call) and not self._call_is_pure(n.name):
+                    bad[0] = True
+                stack.extend(_children(n))
 
         def visit(s, guard=None):
             if isinstance(s, xlc.Let):
                 local.add(s.name)
+                check_calls(s.expr)
             elif isinstance(s, xlc.Assign):
+                check_calls(s.expr)
                 t = s.target
                 if isinstance(t, xlc.Ident):
+                    mutated.add(t.name)
                     if t.name in local:
                         return
                     acc_updates.setdefault(t.name, []).append((s, guard))
                 elif isinstance(t, xlc.Index) and isinstance(t.base, xlc.Ident):
+                    check_calls(t)
                     ix = t.indices[0] if len(t.indices) == 1 else None
-                    if lv not in _names_in(ix):
-                        bad[0] = True
-                        return
+                    write_nodes.append((t.base.name, ix))
                     writes.setdefault(t.base.name, []).append(_expr_key(ix))
                 else:
                     bad[0] = True
             elif isinstance(s, xlc.Return):
                 bad[0] = True
+            elif isinstance(s, xlc.ExprStmt):
+                check_calls(s.expr)
             elif isinstance(s, xlc.Call):
                 if not self._call_is_pure(s.name):
                     bad[0] = True
+            elif isinstance(s, xlc.If):
+                check_calls(s.cond)
 
         def visit_block(stmts, guard=None):
             for s in _stmts(stmts):
@@ -219,16 +326,26 @@ class ParMapper:
         if bad[0]:
             return None
 
-        # read-after-write across iterations is only allowed at the same index
+        # Every indexed write must be provably affine-injective in `lv`.
+        for _, ix in write_nodes:
+            if ix is None or not self._is_injective_index(ix, lv, mutated):
+                return None
+
+        # Read-after-write across iterations is only allowed at the exact same index;
+        # whole-array references (`ix is None`) are rejected conservatively.
         for name, wkeys in writes.items():
             for ix, key in _reads_of(loop.body, name):
-                if ix is not None and key not in wkeys:
+                if ix is None or key not in wkeys:
                     return None
 
+        # Also disallow aliasing writes if an array param or local alias overlaps.
+        kparams = getattr(self, "_kernel_params", set())
         if not acc_updates and writes:
             return ParInfo("elementwise", loop)
         if len(acc_updates) == 1 and not writes:
             acc, updates = next(iter(acc_updates.items()))
+            if acc in kparams:
+                return None
             op = self._reduction_op(acc, updates)
             if op is not None:
                 return ParInfo("reduction", loop, acc, op, types.get(acc))
@@ -265,6 +382,7 @@ class ParMapper:
 
     def _kernel_plan(self, body, env: dict[str, "xlc.Type"]) -> tuple[bool, str]:
         """(parallelizable, reason) for a whole @export kernel body."""
+        self._kernel_params = set(env.keys())
         for s in _stmts(body):
             if isinstance(s, xlc.For):
                 if self.classify_loop(s, env) is None:
@@ -567,6 +685,10 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
                 return f"xl_{n}({args[0]})"
             if n == "select":
                 return f"select({args[2]}, {args[1]}, {args[0]})"
+            if n in _WGSL_MISSING_BUILTINS:
+                raise xlc.XLError(f"wgsl target: builtin {n!r} is not implemented for WGSL")
+            if self._user_fn(n) is not None:
+                raise xlc.XLError(f"wgsl target: call to non-@export helper {n!r} is not supported (helpers are not emitted)")
             return f"{n}({', '.join(args)})"
         raise xlc.XLError(f"wgsl target: unhandled expr {type(e).__name__}")
 
@@ -639,10 +761,10 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "static __device__ __forceinline__ float xl_sigmoid_fast(float x) { return 1.0f / (1.0f + expf(-x)); }",
             "static __device__ __forceinline__ float xl_silu_fast(float x) { return x / (1.0f + expf(-x)); }",
             "static __device__ __forceinline__ float xl_gelu_fast(float x) { return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x))); }",
-            "static __device__ __forceinline__ float xl_mish(float x) { float sp = log1pf(expf(x)); return x * tanhf(sp); }",
-            "static __device__ __forceinline__ float xl_mish_fast(float x) { return xl_mish(x); }",
             "static __device__ __forceinline__ float xl_softplus(float x) { float ax = fabsf(x); return fmaxf(x, 0.0f) + log1pf(expf(-ax)); }",
             "static __device__ __forceinline__ float xl_softplus_fast(float x) { return xl_softplus(x); }",
+            "static __device__ __forceinline__ float xl_mish(float x) { return x * tanhf(xl_softplus(x)); }",
+            "static __device__ __forceinline__ float xl_mish_fast(float x) { return xl_mish(x); }",
             "static __device__ __forceinline__ float xl_swiglu(float g, float u) { return u * xl_silu_fast(g); }",
             "static __device__ __forceinline__ float xl_swiglu_fast(float g, float u) { return xl_swiglu(g, u); }",
             "static __device__ __forceinline__ float xl_normcdf(float x) { return 0.5f * (1.0f + erff(x * 0.7071067811865476f)); }",

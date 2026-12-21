@@ -12,6 +12,7 @@ exact for zeros. inf/nan are rejected by encode().
 """
 import ctypes
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,31 +29,86 @@ N = 32768                 # floats per block (lib/xeno.xl)
 ENC_N = (N // 8) * 9      # encoded bytes per block
 BITS_PER_WEIGHT = 9
 
-_CACHE = os.path.join(tempfile.gettempdir(), "xenopy")
 _LIB = None
 _F = ctypes.POINTER(ctypes.c_float)
 _U8 = ctypes.POINTER(ctypes.c_uint8)
+
+
+def _uid():
+    return os.getuid() if hasattr(os, "getuid") else None
+
+
+def _ensure_private_dir(path, uid):
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"refusing symlink cache path: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"cache path is not a directory: {path}")
+    if uid is not None and st.st_uid != uid:
+        raise RuntimeError(f"cache directory owned by uid {st.st_uid}, expected {uid}: {path}")
+    if uid is not None and (st.st_mode & 0o777) != 0o700:
+        os.chmod(path, 0o700)
+
+
+def _private_cache_dir(name):
+    uid = _uid()
+    xdg = os.environ.get("XDG_CACHE_HOME", "")
+    tag = "xl-lang" if uid is None else f"xl-lang-{uid}"
+    if xdg and os.path.isabs(xdg):
+        if not os.path.exists(xdg):
+            os.makedirs(xdg, mode=0o700, exist_ok=True)
+        root = os.path.join(xdg, tag)
+    else:
+        root = os.path.join(tempfile.gettempdir(), tag)
+    sub = os.path.join(root, name)
+    _ensure_private_dir(root, uid)
+    _ensure_private_dir(sub, uid)
+    return sub
+
+
+def _check_safe_lib(path, uid):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"refusing unsafe shared library path: {path}")
+    if uid is not None and st.st_uid != uid:
+        raise RuntimeError(f"shared library owned by uid {st.st_uid}, expected {uid}: {path}")
 
 
 def _lib():
     global _LIB
     if _LIB is not None:
         return _LIB
+    uid = _uid()
+    cache = _private_cache_dir("xenopy")
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
-    lib_path = os.path.join(_CACHE, "xeno" + ext)
-    if not os.path.exists(lib_path):
-        os.makedirs(_CACHE, exist_ok=True)
+    lib_path = os.path.join(cache, "xeno" + ext)
+    if not os.path.exists(lib_path) and not os.path.islink(lib_path):
         code, _manifest, _sources = xlc.compile_path(os.path.join(HERE, "xeno.xl"))
-        c_path = os.path.join(_CACHE, "xeno.c")
-        with open(c_path, "w", encoding="utf-8") as fh:
-            fh.write(code)
-        cmd = ["gcc", "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"),
-               c_path, "-lm", "-o", lib_path]
-        # Windows: export every symbol, static runtime (no MinGW deps on PATH).
-        cmd[1:1] = ["-shared", "-static", "-Wl,--export-all-symbols"] if sys.platform == "win32" else ["-shared", "-fPIC"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode:
-            raise RuntimeError(f"gcc failed:\n{r.stderr[-2000:]}")
+        fd_c, c_path = tempfile.mkstemp(prefix="xeno-", suffix=".c", dir=cache)
+        fd_l, tmp_lib = tempfile.mkstemp(prefix="xeno-", suffix=ext, dir=cache)
+        os.close(fd_l)
+        try:
+            with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
+                fh.write(code)
+            cmd = ["gcc", "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"),
+                   c_path, "-lm", "-o", tmp_lib]
+            # Windows: export every symbol, static runtime (no MinGW deps on PATH).
+            cmd[1:1] = ["-shared", "-static", "-Wl,--export-all-symbols"] if sys.platform == "win32" else ["-shared", "-fPIC"]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode:
+                raise RuntimeError(f"gcc failed:\n{r.stderr[-2000:]}")
+            os.replace(tmp_lib, lib_path)
+        finally:
+            for p in (c_path, tmp_lib):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+    _check_safe_lib(lib_path, uid)
     lib = ctypes.CDLL(lib_path)
     lib.xl_xeno_pack.argtypes = [_U8, _F]
     lib.xl_xeno_unpack.argtypes = [_F, _U8]

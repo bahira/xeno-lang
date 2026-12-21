@@ -59,8 +59,8 @@ py-modules = ["xlc", "xlc_gpu", "xl_lsp"]
 version = { attr = "xlc.__version__" }
 
 [tool.setuptools.data-files]
-"share/xl/runtime" = ["runtime/xl_runtime.h", "runtime/xl_v04.h"]
-"share/xl/lib" = ["lib/xl.h", "lib/xl.c", "lib/*.xl"]
+"share/xl/runtime" = ["runtime/xl_runtime.h", "runtime/xl_v04.h", "runtime/xl_v04_bucket_xpv4.h"]
+"share/xl/lib" = ["lib/xl.h", "lib/xl.c", "lib/xenopy.py", "lib/xpv4py.py", "lib/build_libxl.py", "lib/*.xl"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

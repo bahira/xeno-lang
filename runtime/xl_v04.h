@@ -46,6 +46,14 @@ static inline float xl_bf16_bits_to_f32(uint16_t h) {
 }
 
 static inline void xl_xeno_v7_encode_row(xl_xeno_v7_row *row, const float *weights, size_t n) {
+  if (!row || !row->packed_nibbles || !row->sign_mant || !row->escape_exps || (n > 0 && !weights)) {
+    return;
+  }
+  if (n == 0) {
+    row->n = 0;
+    memset(row->exp_lut, 0, sizeof(row->exp_lut));
+    return;
+  }
   uint32_t hist[256];
   memset(hist, 0, sizeof(hist));
   for (size_t j = 0; j < n; ++j) {
@@ -98,6 +106,9 @@ static inline void xl_xeno_v7_encode_row(xl_xeno_v7_row *row, const float *weigh
 }
 
 static inline float xl_xeno_v7_dot_row(const xl_xeno_v7_row *row, const float *x) {
+  if (!row || !x || row->n == 0 || !row->packed_nibbles || !row->sign_mant || !row->escape_exps) {
+    return 0.0f;
+  }
   const size_t n = row->n;
   float acc = 0.0f;
   size_t j = 0;
@@ -164,6 +175,7 @@ static inline float xl_xeno_v7_dot_row(const xl_xeno_v7_row *row, const float *x
 }
 
 static inline void xl_xeno_v7_gemv(float *y, const xl_xeno_v7_row *rows, size_t m, const float *x) {
+  if (!y || !rows || !x) return;
   for (size_t i = 0; i < m; ++i) {
     y[i] = xl_xeno_v7_dot_row(&rows[i], x);
   }
@@ -212,6 +224,10 @@ static inline size_t xl_xpv4_topk_pruned(
     int32_t *out_idx, float *out_val, size_t k,
     const float *db, const xl_xpv4_superpage *pages, size_t num_pages,
     const float *q, size_t d, size_t *out_eval_count) {
+  if (out_eval_count) *out_eval_count = 0;
+  if (k == 0 || !out_idx || !out_val || !q || (num_pages > 0 && (!db || !pages))) {
+    return 0;
+  }
   for (size_t i = 0; i < k; ++i) {
     out_idx[i] = -1;
     out_val[i] = -INFINITY;
@@ -223,18 +239,22 @@ static inline size_t xl_xpv4_topk_pruned(
   size_t evals = 0;
   for (size_t p = 0; p < num_pages; ++p) {
     const xl_xpv4_superpage *sp = &pages[p];
+    if (!sp->p_min || !sp->p_max || !sp->centroid) continue;
     float tau = out_val[k - 1];
     float ub_page = xl_xpv4_dual_ub(sp->p_min, sp->p_max, sp->centroid, sp->radius, q, q_norm, d);
     if (ub_page < tau) continue;
 
-    for (size_t c = 0; c < sp->num_chunks; ++c) {
+    size_t n_chunks = sp->num_chunks <= XL_XPV4_CHUNKS_PER_PAGE ? sp->num_chunks : XL_XPV4_CHUNKS_PER_PAGE;
+    for (size_t c = 0; c < n_chunks; ++c) {
       const xl_xpv4_chunk *ch = &sp->chunks[c];
+      if (!ch->b_min || !ch->b_max || !ch->centroid) continue;
       tau = out_val[k - 1];
       float ub_chunk = xl_xpv4_dual_ub(ch->b_min, ch->b_max, ch->centroid, ch->radius, q, q_norm, d);
       if (ub_chunk < tau) continue;
 
+      size_t ch_count = ch->count <= XL_XPV4_CHUNK_SIZE ? ch->count : XL_XPV4_CHUNK_SIZE;
       size_t base_vec = sp->vec_offset + c * XL_XPV4_CHUNK_SIZE;
-      for (size_t v = 0; v < ch->count; ++v) {
+      for (size_t v = 0; v < ch_count; ++v) {
         size_t vec_id = base_vec + v;
         const float *row = db + vec_id * d;
         float score = 0.0f;
