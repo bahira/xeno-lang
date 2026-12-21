@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 # Single source of truth for the release; pyproject reads it via attr.
-__version__ = "1.4.2"
+__version__ = "1.5.0"
 
 
 def default_simd_flags() -> list[str]:
@@ -48,6 +48,8 @@ def default_simd_flags() -> list[str]:
                             out.append("-mavx2")
                         if "fma" in toks:
                             out.append("-mfma")
+                        if os.environ.get("XL_AVX512") == "1" and "avx512f" in toks:
+                            out.append("-mavx512f")
                         return out
         except OSError:
             return []
@@ -71,6 +73,25 @@ def default_simd_flags() -> list[str]:
             pass
     return []
 
+
+def default_avx512_flags() -> list[str]:
+    """Return SIMD flags including `-mavx512f` when supported by the host CPU."""
+    flags = default_simd_flags()
+    if "-mavx512f" in flags:
+        return flags
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.startswith("flags"):
+                        toks = set(line.split(":", 1)[1].split())
+                        if "avx512f" in toks:
+                            return [*flags, "-mavx512f"]
+                        break
+        except OSError:
+            pass
+    return flags
+
 # --------------------------------------------------------------------------
 # Lexer
 # --------------------------------------------------------------------------
@@ -88,7 +109,10 @@ KEYWORDS = {
 }
 
 # The only attributes the compiler understands; anything else is a typo.
-ATTRS = {"export", "inline", "align", "stream"}
+ATTRS = {
+    "export", "inline", "align", "stream",
+    "spear_fast", "parallel_det", "verify_freivalds",
+}
 
 # Names XL would emit verbatim into C, so they cannot be identifiers.
 C_KEYWORDS = {
@@ -585,6 +609,12 @@ class Parser:
             raise XLError("@align applies to struct declarations, not functions", tok.line, tok.col)
         if attrs.get("stream"):
             raise XLError("@stream takes no arguments", tok.line, tok.col)
+        if attrs.get("spear_fast"):
+            raise XLError("@spear_fast takes no arguments", tok.line, tok.col)
+        if "parallel_det" in attrs and len(attrs["parallel_det"]) > 1:
+            raise XLError("@parallel_det takes at most 1 integer argument (shards)", tok.line, tok.col)
+        if "verify_freivalds" in attrs and len(attrs["verify_freivalds"]) not in (0, 3):
+            raise XLError("@verify_freivalds takes 0 args (2D tensors) or 3 args (M, K, N)", tok.line, tok.col)
         self.expect("fn")
         name = self.expect_id()
         generics = self.parse_generics()
@@ -1878,8 +1908,32 @@ def collect_names(node: Any) -> set[str]:
 # --------------------------------------------------------------------------
 
 # Emitted only when a loop was vectorized. Each ISA is guarded, so the same
-# translation unit compiles with AVX2, with NEON, or with neither (scalar).
+# translation unit compiles with AVX-512F, with AVX2, with NEON, or scalar.
 SIMD_PREAMBLE = [
+    "#if defined(__AVX512F__)",
+    "#include <immintrin.h>",
+    "static inline __m512 xl_vround_ps_512(__m512 v) {",
+    "    const __m512 h = _mm512_castsi512_ps(_mm512_or_si512(",
+    "        _mm512_and_si512(_mm512_castps_si512(v), _mm512_set1_epi32((int)0x80000000u)),",
+    "        _mm512_castps_si512(_mm512_set1_ps(0.5f))));",
+    "    return _mm512_roundscale_ps(_mm512_add_ps(v, h), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);",
+    "}",
+    "static inline __m512 xl_vspear_gelu_quintic_512(__m512 x) {",
+    "    const __m512 va = _mm512_set1_ps(0.200055340257f);",
+    "    const __m512 vhalf = _mm512_set1_ps(0.5f);",
+    "    const __m512 voff = _mm512_set1_ps(0.01104961f);",
+    "    const __m512 v0 = _mm512_setzero_ps();",
+    "    const __m512 v1 = _mm512_set1_ps(1.0f);",
+    "    const __m512 vc6 = _mm512_set1_ps(6.0f);",
+    "    const __m512 vc15 = _mm512_set1_ps(15.0f);",
+    "    const __m512 vc10 = _mm512_set1_ps(10.0f);",
+    "    __m512 t = _mm512_min_ps(_mm512_max_ps(_mm512_fmadd_ps(va, x, vhalf), v0), v1);",
+    "    __m512 t2 = _mm512_mul_ps(t, t);",
+    "    __m512 p = _mm512_fmadd_ps(vc6, t2, _mm512_fnmadd_ps(vc15, t, vc10));",
+    "    __m512 s = _mm512_mul_ps(_mm512_mul_ps(t2, t), p);",
+    "    return _mm512_fmsub_ps(x, s, voff);",
+    "}",
+    "#endif",
     "#if defined(__AVX2__)",
     "#include <immintrin.h>",
     "/* roundf for 8 lanes. Adding copysign(0.5) then truncating is exact",
@@ -1901,7 +1955,7 @@ SIMD_PREAMBLE = [
 ]
 
 # lanes per vector register for the f32/i32 element types
-VLANES = {"avx2": 8, "neon": 4}
+VLANES = {"avx512": 16, "avx2": 8, "neon": 4}
 
 
 class Codegen:
@@ -1914,6 +1968,9 @@ class Codegen:
         self.fn_attrs: dict[str, Any] = {}
         self.used_stream = False
         self.simd = False  # some loop was vectorized: emit the SIMD preamble
+        self._in_parallel_det = False
+        self._freivalds_info: Optional[tuple[str, str, str, int, int, int]] = None
+        self._fn_ret = Type("void")
         self.fn_asts: dict[str, Fn] = {
             d.name: d for d in prog.decls
             if isinstance(d, Fn) and not d.extern and not d.generics
@@ -2123,6 +2180,37 @@ class Codegen:
             out.append("")
         return "\n".join(out) + "\n"
 
+    def _freivalds_spec(self, fn: Fn, params: list[tuple[str, Type]]) -> Optional[tuple[str, str, str, int, int, int]]:
+        if "verify_freivalds" not in fn.attrs:
+            return None
+        f32_2d = [(n, t) for n, t in params if t.is_array and t.base == "f32" and len(t.dims) == 2]
+        if len(f32_2d) < 3:
+            raise XLError("@verify_freivalds requires 3 2-D f32 tensor parameters (C, A, B)", fn.line, fn.col)
+        (cn, ct), (an, at), (bn, bt) = f32_2d[0], f32_2d[1], f32_2d[2]
+        args = fn.attrs["verify_freivalds"]
+        if len(args) == 3:
+            m = self.ck.eval_const(args[0])
+            k = self.ck.eval_const(args[1])
+            n = self.ck.eval_const(args[2])
+        else:
+            m, n = ct.dims
+            m2, k = at.dims
+            k2, n2 = bt.dims
+            if m != m2 or k != k2 or n != n2:
+                raise XLError(
+                    f"@verify_freivalds shape mismatch: C[{m},{n}] vs A[{m2},{k}] * B[{k2},{n2}]",
+                    fn.line, fn.col,
+                )
+        if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (m, k, n)):
+            raise XLError("@verify_freivalds dimensions must be positive integers", fn.line, fn.col)
+        return (cn, an, bn, m, k, n)
+
+    def _emit_freivalds_check(self) -> None:
+        if self._freivalds_info is None:
+            return
+        cn, an, bn, m, k, n = self._freivalds_info
+        self.emit(f"xl_freivalds_verify_f32({cn}, {an}, {bn}, {m}, {k}, {n}, 2, 2e-6f);")
+
     def gen_fn(self, fn: Fn, cname: Optional[str] = None,
                params: Optional[list[tuple[str, Type]]] = None,
                ret: Optional[Type] = None) -> list[str]:
@@ -2138,13 +2226,19 @@ class Codegen:
         env = {n: t for n, t in params}
         self.fn_attrs = fn.attrs
         self.used_stream = False
+        self._in_parallel_det = False
+        self._freivalds_info = self._freivalds_spec(fn, params)
+        self._fn_ret = ret
         self.gen_block(fn.body, env, top=True)
         if self.used_stream:
             # non-temporal stores are unordered until fenced: make every write
             # visible before the function returns
-            self.emit("#if defined(__AVX2__)")
+            self.emit("#if defined(__AVX2__) || defined(__AVX512F__)")
             self.emit("_mm_sfence();")
             self.emit("#endif")
+        if ret.base == "void" and self._freivalds_info is not None:
+            self._emit_freivalds_check()
+        self._freivalds_info = None
         self.ind -= 1
         self.emit("}")
         return self.lines
@@ -2200,6 +2294,11 @@ class Codegen:
                 self.emit(f"{self.ctype(bt)} *{tmp} = {addr};")
                 self.emit(f"memset({tmp}, 0, (size_t){count} * sizeof(*{tmp}));")
                 return
+            if "parallel_det" in self.fn_attrs and not self._in_parallel_det:
+                if self.gen_parallel_det_for(s, env):
+                    return
+            if self.gen_ternlog_vec_for(s, env):
+                return
             if self.gen_vec_for(s, env):
                 return
             if self.gen_guarded_call_for(s, env):
@@ -2238,6 +2337,16 @@ class Codegen:
             self.emit("}")
             return
         if isinstance(s, Return):
+            if self._freivalds_info is not None:
+                if s.expr is not None:
+                    rv = self.fresh("_fv_ret")
+                    self.emit(f"{self.ctype(self._fn_ret)} {rv} = {self.expr(s.expr)};")
+                    self._emit_freivalds_check()
+                    self.emit(f"return {rv};")
+                else:
+                    self._emit_freivalds_check()
+                    self.emit("return;")
+                return
             self.emit("return" + (f" {self.expr(s.expr)}" if s.expr else "") + ";")
             return
         if isinstance(s, Break):
@@ -2281,25 +2390,36 @@ class Codegen:
     # ------------------------------------------------------------------
 
     def vtype(self, isa: str, kind: str) -> str:
+        if isa == "avx512":
+            return {"f32": "__m512", "i32": "__m512i"}[kind]
         if isa == "avx2":
             return {"f32": "__m256", "i32": "__m256i"}[kind]
         return {"f32": "float32x4_t", "i32": "int32x4_t"}[kind]
 
     def vset1(self, isa: str, kind: str, s: str) -> str:
+        if isa == "avx512":
+            return f"_mm512_set1_ps({s})" if kind == "f32" else f"_mm512_set1_epi32({s})"
         if isa == "avx2":
             return f"_mm256_set1_ps({s})" if kind == "f32" else f"_mm256_set1_epi32({s})"
         return f"vdupq_n_f32({s})" if kind == "f32" else f"vdupq_n_s32({s})"
 
     def vbin(self, isa: str, op: str, kind: str, a: str, b: str) -> Optional[str]:
         if kind == "f32":
-            ops = ({"+": "_mm256_add_ps", "-": "_mm256_sub_ps",
-                    "*": "_mm256_mul_ps", "/": "_mm256_div_ps"} if isa == "avx2" else
-                   {"+": "vaddq_f32", "-": "vsubq_f32",
-                    "*": "vmulq_f32", "/": "vdivq_f32"})
+            if isa == "avx512":
+                ops = {"+": "_mm512_add_ps", "-": "_mm512_sub_ps",
+                       "*": "_mm512_mul_ps", "/": "_mm512_div_ps"}
+            elif isa == "avx2":
+                ops = {"+": "_mm256_add_ps", "-": "_mm256_sub_ps",
+                       "*": "_mm256_mul_ps", "/": "_mm256_div_ps"}
+            else:
+                ops = {"+": "vaddq_f32", "-": "vsubq_f32",
+                       "*": "vmulq_f32", "/": "vdivq_f32"}
             fn = ops.get(op)
             return f"{fn}({a}, {b})" if fn else None
         if op in ("+", "-"):
-            if isa == "avx2":
+            if isa == "avx512":
+                fn = "_mm512_add_epi32" if op == "+" else "_mm512_sub_epi32"
+            elif isa == "avx2":
                 fn = "_mm256_add_epi32" if op == "+" else "_mm256_sub_epi32"
             else:
                 fn = "vaddq_s32" if op == "+" else "vsubq_s32"
@@ -2307,6 +2427,9 @@ class Codegen:
         return None
 
     def vload(self, isa: str, kind: str, addr: str) -> str:
+        if isa == "avx512":
+            return (f"_mm512_loadu_ps({addr})" if kind == "f32"
+                    else f"_mm512_loadu_si512((const __m512i *)({addr}))")
         if isa == "avx2":
             return (f"_mm256_loadu_ps({addr})" if kind == "f32"
                     else f"_mm256_loadu_si256((const __m256i *)({addr}))")
@@ -2316,22 +2439,31 @@ class Codegen:
         """One vector store to `addr`, or None when the kinds do not fit."""
         kind, c = v
         # @stream: non-temporal stores for write-only output (the author
-        # guarantees the destination is 32-byte aligned and never read back)
-        stream = isa == "avx2" and "stream" in self.fn_attrs
+        # guarantees the destination is 32/64-byte aligned and never read back)
+        stream = isa in ("avx512", "avx2") and "stream" in self.fn_attrs
         if elem == "f32" and kind == "f32":
             if stream:
                 self.used_stream = True
-                return f"_mm256_stream_ps({addr}, {c});"
+                return (f"_mm512_stream_ps({addr}, {c});" if isa == "avx512"
+                        else f"_mm256_stream_ps({addr}, {c});")
+            if isa == "avx512":
+                return f"_mm512_storeu_ps({addr}, {c});"
             return (f"_mm256_storeu_ps({addr}, {c});" if isa == "avx2"
                     else f"vst1q_f32({addr}, {c});")
         if elem == "i32" and kind == "i32":
             if stream:
                 self.used_stream = True
-                return f"_mm256_stream_si256((__m256i *)({addr}), {c});"
+                return (f"_mm512_stream_si512((__m512i *)({addr}), {c});" if isa == "avx512"
+                        else f"_mm256_stream_si256((__m256i *)({addr}), {c});")
+            if isa == "avx512":
+                return f"_mm512_storeu_si512((__m512i *)({addr}), {c});"
             return (f"_mm256_storeu_si256((__m256i *)({addr}), {c});" if isa == "avx2"
                     else f"vst1q_s32({addr}, {c});")
         if elem == "i8" and kind in ("i8", "i32"):
             c = v[1]
+            if isa == "avx512":
+                # pure AVX-512F truncating narrow: 16 x i32 -> 16 x i8
+                return f"_mm_storeu_si128((__m128i *)({addr}), _mm512_cvtepi32_epi8({c}));"
             if isa == "avx2":
                 # exact C (int8_t) truncation, then a two-step pack: the lane
                 # order of _mm256_packs_* would interleave, so pack the two
@@ -2357,10 +2489,15 @@ class Codegen:
         """`dst op= v` as a vector load-op-store (element order is unchanged)."""
         kind, c = v
         if elem == "f32" and kind == "f32":
+            if isa == "avx512":
+                return f"_mm512_storeu_ps({addr}, _mm512_add_ps(_mm512_loadu_ps({addr}), {c}));"
             return (f"_mm256_storeu_ps({addr}, _mm256_add_ps(_mm256_loadu_ps({addr}), {c}));"
                     if isa == "avx2" else
                     f"vst1q_f32({addr}, vaddq_f32(vld1q_f32({addr}), {c}));")
         if elem == "i32" and kind == "i32":
+            if isa == "avx512":
+                return (f"_mm512_storeu_si512((__m512i *)({addr}), _mm512_add_epi32("
+                        f"_mm512_loadu_si512((const __m512i *)({addr})), {c}));")
             return (f"_mm256_storeu_si256((__m256i *)({addr}), _mm256_add_epi32("
                     f"_mm256_loadu_si256((const __m256i *)({addr})), {c}));"
                     if isa == "avx2" else
@@ -2452,17 +2589,23 @@ class Codegen:
                 if kind == "f32":
                     return v
                 if kind == "i32":
+                    if isa == "avx512":
+                        return ("f32", f"_mm512_cvtepi32_ps({c})")
                     return ("f32", f"_mm256_cvtepi32_ps({c})" if isa == "avx2"
                             else f"vcvtq_f32_s32({c})")
             if t.base == "i32":
                 if kind == "i32":
                     return v
                 if kind == "f32":
-                    # C truncates toward zero, and both intrinsics do too
+                    # C truncates toward zero, and all three intrinsics do too
+                    if isa == "avx512":
+                        return ("i32", f"_mm512_cvttps_epi32({c})")
                     return ("i32", f"_mm256_cvttps_epi32({c})" if isa == "avx2"
                             else f"vcvtq_s32_f32({c})")
             if t.base == "i8" and kind == "f32":
                 # the i8 store packs from i32 (vstore); cvttps truncates like C
+                if isa == "avx512":
+                    return ("i32", f"_mm512_cvttps_epi32({c})")
                 return ("i32", f"_mm256_cvttps_epi32({c})" if isa == "avx2"
                         else f"vcvtq_s32_f32({c})")
             if t.base == "i8" and kind == "i32":
@@ -2481,7 +2624,10 @@ class Codegen:
                         lp = self.fresh("_lp")
                         lv = self.fresh("_lv")
                         pre.append(f"const uint8_t *{lp} = {addr};")
-                        if isa == "avx2":
+                        if isa == "avx512":
+                            elems = ", ".join(f"{lut_var}[{lp}[{j}]]" for j in range(16))
+                            pre.append(f"__m512 {lv} = _mm512_setr_ps({elems});")
+                        elif isa == "avx2":
                             pre.append(
                                 f"__m256 {lv} = _mm256_setr_ps("
                                 f"{lut_var}[{lp}[0]], {lut_var}[{lp}[1]], "
@@ -2511,6 +2657,10 @@ class Codegen:
                             and not ix.ty.is_array and not ix.ty.ptr):
                         addr = self.vaddr(ix, var, off)
                         if addr is not None:
+                            if isa == "avx512":
+                                return ("f32",
+                                        f"_mm512_castsi512_ps(_mm512_slli_epi32("
+                                        f"_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)({addr}))), 16))")
                             if isa == "avx2":
                                 return ("f32",
                                         f"_mm256_castsi256_ps(_mm256_slli_epi32("
@@ -2524,22 +2674,35 @@ class Codegen:
                 return None
             kinds = [a[0] for a in args]  # type: ignore[index]
             cs = [a[1] for a in args]  # type: ignore[index]
+            if ("spear_fast" in self.fn_attrs and isa == "avx512"
+                    and n in ("gelu_fast", "spear_fast_gelu") and kinds[0] == "f32"):
+                return ("f32", f"xl_vspear_gelu_quintic_512({cs[0]})")
             if n == "fabs" and kinds[0] == "f32":
+                if isa == "avx512":
+                    return ("f32",
+                            f"_mm512_castsi512_ps(_mm512_andnot_si512("
+                            f"_mm512_set1_epi32((int)0x80000000u), _mm512_castps_si512({cs[0]})))")
                 return ("f32", f"_mm256_andnot_ps(_mm256_set1_ps(-0.0f), {cs[0]})"
                         if isa == "avx2" else f"vabsq_f32({cs[0]})")
             if n == "round" and kinds[0] == "f32":
+                if isa == "avx512":
+                    return ("f32", f"xl_vround_ps_512({cs[0]})")
                 return ("f32", f"xl_vround_ps({cs[0]})" if isa == "avx2"
                         else f"xl_vround_f32({cs[0]})")
             if n == "clamp" and len(kinds) == 3:
                 # max(lo, min(hi, x)): the intrinsic returns the second operand
                 # on a NaN, so NaN in gives NaN out, like xl_clamp_f
                 if all(k == "f32" for k in kinds):
+                    if isa == "avx512":
+                        return ("f32", f"_mm512_max_ps({cs[1]}, _mm512_min_ps({cs[2]}, {cs[0]}))")
                     mn = (f"_mm256_min_ps({cs[2]}, {cs[0]})" if isa == "avx2"
                           else f"vminq_f32({cs[2]}, {cs[0]})")
                     mx = (f"_mm256_max_ps({cs[1]}, {mn})" if isa == "avx2"
                           else f"vmaxq_f32({cs[1]}, {mn})")
                     return ("f32", mx)
                 if all(k == "i32" for k in kinds):
+                    if isa == "avx512":
+                        return ("i32", f"_mm512_max_epi32(_mm512_min_epi32({cs[0]}, {cs[2]}), {cs[1]})")
                     if isa == "avx2":
                         return ("i32", f"_mm256_max_epi32(_mm256_min_epi32({cs[0]}, {cs[2]}), {cs[1]})")
                     return ("i32", f"vmaxq_s32(vminq_s32({cs[0]}, {cs[2]}), {cs[1]})")
@@ -2770,12 +2933,327 @@ class Codegen:
             "thresh_expr": f"{out_arr}[{int(parr_ref.indices[0].raw, 0)}]",
         }
 
+    def _const_int_or_none(self, e: Node) -> Optional[int]:
+        try:
+            v = self.ck.eval_const(e)
+        except XLError:
+            return None
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+    def _vexpr_u32_512(self, e: Node, vmap: dict[str, str], var: str,
+                        found: list[bool]) -> Optional[str]:
+        if isinstance(e, Num):
+            v = self._const_int_or_none(e)
+            if v is None:
+                return None
+            return f"_mm512_set1_epi32((int)((uint32_t){v & 0xFFFFFFFF}u))"
+        if isinstance(e, Ident):
+            if e.name == var:
+                return None
+            if e.name in vmap:
+                return vmap[e.name]
+            t = e.ty
+            if t is not None and not t.is_array and not t.ptr and t.base in ("u32", "i32"):
+                return f"_mm512_set1_epi32((int)((uint32_t)({self.expr(e)})))"
+            return None
+        if isinstance(e, Index):
+            addr = self.vaddr(e, var, "0")
+            t = e.ty
+            if addr is None or t is None or t.is_array or t.ptr or t.base not in ("u32", "i32"):
+                return None
+            return f"_mm512_loadu_si512((const __m512i *)({addr}))"
+        if isinstance(e, Un) and e.op == "~":
+            a = self._vexpr_u32_512(e.expr, vmap, var, found)
+            return f"_mm512_xor_si512({a}, _mm512_set1_epi32(-1))" if a else None
+        if isinstance(e, Bin) and e.op in ("&", "|", "^"):
+            a = self._vexpr_u32_512(e.left, vmap, var, found)
+            b = self._vexpr_u32_512(e.right, vmap, var, found)
+            if a is None or b is None:
+                return None
+            fn = {"&": "_mm512_and_si512", "|": "_mm512_or_si512", "^": "_mm512_xor_si512"}[e.op]
+            return f"{fn}({a}, {b})"
+        if isinstance(e, Call) and e.name == "ternlog_u32" and len(e.args) == 4:
+            imm = self._const_int_or_none(e.args[3])
+            if imm is None or not (0 <= imm <= 255):
+                return None
+            va = self._vexpr_u32_512(e.args[0], vmap, var, found)
+            vb = self._vexpr_u32_512(e.args[1], vmap, var, found)
+            vc = self._vexpr_u32_512(e.args[2], vmap, var, found)
+            if va is None or vb is None or vc is None:
+                return None
+            found[0] = True
+            return f"_mm512_ternarylogic_epi32({va}, {vb}, {vc}, {imm})"
+        return None
+
+    def gen_ternlog_vec_for(self, s: For, env: dict[str, Type]) -> bool:
+        """Lower constant-imm8 ternlog_u32 loops directly to 16-word vpternlogd."""
+        if self._const_int_or_none(s.start) != 0:
+            return False
+        vmap: dict[str, str] = {}
+        pre: list[str] = []
+        stores: list[str] = []
+        found = [False]
+        for st in s.body.stmts:
+            if isinstance(st, Let):
+                if st.expr is None:
+                    return False
+                if st.type_ref is not None:
+                    lt = self.ck.resolve(st.type_ref)
+                    if lt.is_array or lt.ptr or lt.base not in ("u32", "i32"):
+                        return False
+                ve = self._vexpr_u32_512(st.expr, vmap, s.var, found)
+                if ve is None:
+                    return False
+                tmp = self.fresh(f"_vt{st.name}")
+                pre.append(f"__m512i {tmp} = {ve};")
+                vmap[st.name] = tmp
+            elif (isinstance(st, Assign) and st.op == "="
+                  and isinstance(st.target, Index) and st.target.ty is not None
+                  and st.target.ty.base in ("u32", "i32")):
+                addr = self.vaddr(st.target, s.var, "0")
+                ve = self._vexpr_u32_512(st.expr, vmap, s.var, found)
+                if addr is None or ve is None:
+                    return False
+                stores.append(f"_mm512_storeu_si512((__m512i *)({addr}), {ve});")
+            else:
+                return False
+        if not found[0] or not stores:
+            return False
+        self.simd = True
+        var = s.var
+        end = self.fresh("_end")
+        vn = self.fresh("_vn")
+        inner = dict(env)
+        inner[var] = Type("usize")
+        self.emit(f"const size_t {end} = (size_t)({self.expr(s.end)});")
+        self.emit("#if defined(__AVX512F__)")
+        self.emit("{")
+        self.ind += 1
+        self.emit(f"size_t {var} = 0;")
+        self.emit(f"const size_t {vn} = {end} & ~(size_t)15;")
+        self.emit(f"for (; {var} < {vn}; {var} += 16) {{")
+        self.ind += 1
+        for line in pre + stores:
+            self.emit(line)
+        self.ind -= 1
+        self.emit("}")
+        self.emit(f"for (; {var} < {end}; ++{var}) {{")
+        self.ind += 1
+        self.gen_block(s.body, inner)
+        self.ind -= 1
+        self.emit("}")
+        self.ind -= 1
+        self.emit("}")
+        self.emit("#else")
+        self.emit(f"for (size_t {var} = 0; {var} < {end}; ++{var}) {{")
+        self.ind += 1
+        self.gen_block(s.body, inner)
+        self.ind -= 1
+        self.emit("}")
+        self.emit("#endif")
+        return True
+
+    def _is_parallel_safe_outer(self, s: For, outer_locals: set[str]) -> bool:
+        """True when iterations of `s` write only to disjoint `arr[..., var, ...]` slices or local lets."""
+        local_vars = {s.var}
+        wrote_array = False
+
+        def check_stmt(st: Node) -> bool:
+            nonlocal wrote_array
+            if isinstance(st, Let):
+                if st.name in outer_locals:
+                    return False
+                local_vars.add(st.name)
+                return check_expr(st.expr) if st.expr is not None else True
+            if isinstance(st, Assign):
+                if not check_expr(st.expr):
+                    return False
+                if isinstance(st.target, Ident):
+                    return st.target.name in local_vars
+                if isinstance(st.target, Index):
+                    if any(isinstance(ix, Ident) and ix.name == s.var for ix in st.target.indices):
+                        wrote_array = True
+                        return True
+                    return False
+                return False
+            if isinstance(st, For):
+                if st.var in outer_locals:
+                    return False
+                local_vars.add(st.var)
+                ok = check_expr(st.start) and check_expr(st.end)
+                for inner_st in st.body.stmts:
+                    if not check_stmt(inner_st):
+                        ok = False
+                local_vars.discard(st.var)
+                return ok
+            if isinstance(st, If):
+                ok = check_expr(st.cond) and all(check_stmt(x) for x in st.then.stmts)
+                if st.otherwise is not None:
+                    if isinstance(st.otherwise, If):
+                        ok = ok and check_stmt(st.otherwise)
+                    else:
+                        ok = ok and all(check_stmt(x) for x in st.otherwise.stmts)
+                return ok
+            return False
+
+        def check_expr(e: Node) -> bool:
+            if isinstance(e, Call):
+                if e.name in ("print", "newline", "alloc", "free") or e.name in STR_FNS:
+                    return False
+                return all(check_expr(a) for a in e.args)
+            if isinstance(e, Node):
+                for v in vars(e).values():
+                    if isinstance(v, Node) and not check_expr(v):
+                        return False
+                    if isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, Node) and not check_expr(item):
+                                return False
+            return True
+
+        ok = all(check_stmt(st) for st in s.body.stmts)
+        return ok and wrote_array
+
+    def _emit_shard_f32_sum(self, s: For, lo: str, hi: str, sa: str, acc_name: str,
+                            inner: dict[str, Type], isa: str) -> None:
+        p = self.vplan(s.body, isa, s.var)
+        lanes = VLANES[isa]
+        vn = self.fresh("_svn")
+        va = self.fresh("_sva")
+        self.emit(f"size_t {s.var} = {lo};")
+        if p is not None and p["red"] is not None and p["red"]["kind"] == "sum":
+            self.emit(f"const size_t {vn} = {lo} + (({hi} - {lo}) & ~(size_t){lanes - 1});")
+            self.emit(f"{self.vtype(isa, 'f32')} {va} = {self.vset1(isa, 'f32', '0')};")
+            self.emit(f"for (; {s.var} < {vn}; {s.var} += {lanes}) {{")
+            self.ind += 1
+            for line in p["pre"]:
+                self.emit(line)
+            self.emit(f"{va} = {self.vbin(isa, '+', 'f32', va, p['red']['vexpr'])};")
+            self.ind -= 1
+            self.emit("}")
+            if isa == "avx512":
+                self.emit(f"{sa} = _mm512_reduce_add_ps({va});")
+            else:
+                tl = self.fresh("_sl")
+                self.emit(f"float {tl}[{lanes}];")
+                store = (f"_mm256_storeu_ps({tl}, {va});" if isa == "avx2"
+                         else f"vst1q_f32({tl}, {va});")
+                self.emit(store)
+                for k in range(lanes):
+                    self.emit(f"{sa} += {tl}[{k}];")
+        self.emit(f"for (; {s.var} < {hi}; ++{s.var}) {{")
+        self.ind += 1
+        # substitute target accumulator inside shard loop by emitting scalar statements
+        for st in s.body.stmts:
+            if isinstance(st, Assign) and isinstance(st.target, Ident) and st.op == "+=" and st.target.name == acc_name:
+                self.emit(f"{sa} += {self.expr(st.expr)};")
+            else:
+                self.gen_stmt(st, inner)
+        self.ind -= 1
+        self.emit("}")
+
+    def gen_parallel_det_for(self, s: For, env: dict[str, Type]) -> bool:
+        """Emit deterministic fixed-shard OpenMP parallel loop (1T == 4T SHA-256)."""
+        attr_args = self.fn_attrs["parallel_det"]
+        shards = 4
+        if len(attr_args) == 1:
+            sv = self._const_int_or_none(attr_args[0])
+            if sv is None or not (1 <= sv <= 64):
+                raise XLError("@parallel_det shard count must be a constant integer in 1..64")
+            shards = sv
+        inner = dict(env)
+        inner[s.var] = Type("usize")
+
+        # Case A: deterministic fixed-shard f32 scalar sum reduction
+        p512 = self.vplan(s.body, "avx512", s.var)
+        p_any = p512 or self.vplan(s.body, "avx2", s.var)
+        if p_any is not None and p_any["red"] is not None and p_any["red"]["kind"] == "sum":
+            acc_name = p_any["red"]["acc"]
+            self.simd = True
+            start_v = self.fresh("_pstart")
+            end_v = self.fresh("_pend")
+            span_v = self.fresh("_pspan")
+            sh_acc = self.fresh("_sh_acc")
+            sh_i = self.fresh("_sh")
+            lo_v = self.fresh("_slo")
+            hi_v = self.fresh("_shi")
+            sa_v = self.fresh("_sa")
+            self.emit(f"const size_t {start_v} = (size_t)({self.expr(s.start)});")
+            self.emit(f"const size_t {end_v} = (size_t)({self.expr(s.end)});")
+            self.emit(f"const size_t {span_v} = ({end_v} > {start_v}) ? ({end_v} - {start_v}) : 0;")
+            self.emit(f"float {sh_acc}[{shards}] = {{0}};")
+            self.emit("#ifdef _OPENMP")
+            self.emit("#pragma omp parallel for schedule(static)")
+            self.emit("#endif")
+            self.emit(f"for (int {sh_i} = 0; {sh_i} < {shards}; ++{sh_i}) {{")
+            self.ind += 1
+            self.emit(f"const size_t {lo_v} = {start_v} + ((size_t){sh_i} * {span_v}) / {shards};")
+            self.emit(f"const size_t {hi_v} = {start_v} + ((size_t)({sh_i} + 1) * {span_v}) / {shards};")
+            self.emit(f"float {sa_v} = 0.0f;")
+            self._in_parallel_det = True
+            try:
+                self.emit("#if defined(__AVX512F__)")
+                self._emit_shard_f32_sum(s, lo_v, hi_v, sa_v, acc_name, inner, "avx512")
+                self.emit("#elif defined(__AVX2__)")
+                self._emit_shard_f32_sum(s, lo_v, hi_v, sa_v, acc_name, inner, "avx2")
+                self.emit("#else")
+                self.emit(f"for (size_t {s.var} = {lo_v}; {s.var} < {hi_v}; ++{s.var}) {{")
+                self.ind += 1
+                for st in s.body.stmts:
+                    if isinstance(st, Assign) and isinstance(st.target, Ident) and st.op == "+=" and st.target.name == acc_name:
+                        self.emit(f"{sa_v} += {self.expr(st.expr)};")
+                    else:
+                        self.gen_stmt(st, inner)
+                self.ind -= 1
+                self.emit("}")
+                self.emit("#endif")
+            finally:
+                self._in_parallel_det = False
+            self.emit(f"{sh_acc}[{sh_i}] = {sa_v};")
+            self.ind -= 1
+            self.emit("}")
+            self.emit(f"for (int {sh_i} = 0; {sh_i} < {shards}; ++{sh_i}) {acc_name} += {sh_acc}[{sh_i}];")
+            return True
+
+        # Case B: independent outer row / map loop with fixed shard partitioning
+        if self._is_parallel_safe_outer(s, set(env.keys())):
+            start_v = self.fresh("_pstart")
+            end_v = self.fresh("_pend")
+            span_v = self.fresh("_pspan")
+            sh_i = self.fresh("_sh")
+            lo_v = self.fresh("_slo")
+            hi_v = self.fresh("_shi")
+            self.emit(f"const size_t {start_v} = (size_t)({self.expr(s.start)});")
+            self.emit(f"const size_t {end_v} = (size_t)({self.expr(s.end)});")
+            self.emit(f"const size_t {span_v} = ({end_v} > {start_v}) ? ({end_v} - {start_v}) : 0;")
+            self.emit("#ifdef _OPENMP")
+            self.emit("#pragma omp parallel for schedule(static)")
+            self.emit("#endif")
+            self.emit(f"for (int {sh_i} = 0; {sh_i} < {shards}; ++{sh_i}) {{")
+            self.ind += 1
+            self.emit(f"const size_t {lo_v} = {start_v} + ((size_t){sh_i} * {span_v}) / {shards};")
+            self.emit(f"const size_t {hi_v} = {start_v} + ((size_t)({sh_i} + 1) * {span_v}) / {shards};")
+            self.emit(f"for (size_t {s.var} = {lo_v}; {s.var} < {hi_v}; ++{s.var}) {{")
+            self.ind += 1
+            self._in_parallel_det = True
+            try:
+                self.gen_block(s.body, inner)
+            finally:
+                self._in_parallel_det = False
+            self.ind -= 1
+            self.emit("}")
+            self.ind -= 1
+            self.emit("}")
+            return True
+
+        return False
+
     def gen_guarded_call_for(self, s: For, env: dict[str, Type]) -> bool:
         info = self._match_guarded_call(s)
         if info is None:
             return False
         plans: dict[str, list[tuple[list[str], str]]] = {}
-        for isa in ("avx2", "neon"):
+        for isa in ("avx512", "avx2", "neon"):
             chunks: list[tuple[list[str], str]] = []
             for k in range(4):
                 pre: list[str] = []
@@ -2793,9 +3271,9 @@ class Codegen:
         self.emit(f"const size_t {end} = (size_t)({self.expr(s.end)});")
         inner = dict(env)
         inner[var] = Type("usize")
-        for k, isa in enumerate([x for x in ("avx2", "neon") if x in plans]):
-            cond = "__AVX2__" if isa == "avx2" else "__ARM_NEON"
-            self.emit(f"#{'if' if k == 0 else 'elif'} defined({cond})")
+        isa_macros = {"avx512": "__AVX512F__", "avx2": "__AVX2__", "neon": "__ARM_NEON"}
+        for k, isa in enumerate([x for x in ("avx512", "avx2", "neon") if x in plans]):
+            self.emit(f"#{'if' if k == 0 else 'elif'} defined({isa_macros[isa]})")
             chunks = plans[isa]
             step = VLANES[isa] * len(chunks)
             vns = self.fresh("_vns")
@@ -2810,7 +3288,13 @@ class Codegen:
             for pre, _ in chunks:
                 for line in pre:
                     self.emit(line)
-            if isa == "avx2":
+            if isa == "avx512":
+                cmps = [f"(unsigned)_mm512_cmp_ps_mask({vc}, {vth}, _CMP_GT_OQ)"
+                        for _, vc in chunks]
+                mvar = self.fresh("_gm")
+                self.emit(f"unsigned {mvar} = {' | '.join(cmps)};")
+                hit_cond = mvar
+            elif isa == "avx2":
                 cmps = [f"_mm256_movemask_ps(_mm256_cmp_ps({vc}, {vth}, _CMP_GT_OQ))"
                         for _, vc in chunks]
                 mvar = self.fresh("_gm")
@@ -2864,7 +3348,7 @@ class Codegen:
                 and int(s.start.raw, 0) == 0):
             return False
         plans: dict[str, list[dict[str, Any]]] = {}
-        for isa in ("avx2", "neon"):
+        for isa in ("avx512", "avx2", "neon"):
             luts: dict[str, str] = {}
             p = self.vplan(s.body, isa, s.var, luts=luts)
             if p is None:
@@ -2887,9 +3371,9 @@ class Codegen:
         self.emit(f"const size_t {end} = (size_t)({self.expr(s.end)});")
         inner = dict(env)
         inner[s.var] = Type("usize")
-        for k, isa in enumerate([x for x in ("avx2", "neon") if x in plans]):
-            cond = "__AVX2__" if isa == "avx2" else "__ARM_NEON"
-            self.emit(f"#{'if' if k == 0 else 'elif'} defined({cond})")
+        isa_macros = {"avx512": "__AVX512F__", "avx2": "__AVX2__", "neon": "__ARM_NEON"}
+        for k, isa in enumerate([x for x in ("avx512", "avx2", "neon") if x in plans]):
+            self.emit(f"#{'if' if k == 0 else 'elif'} defined({isa_macros[isa]})")
             self.emit_plan(plans[isa], s, end, inner, isa)
         self.emit("#else")
         self.emit(f"for (size_t {s.var} = 0; {s.var} < {end}; ++{s.var}) {{")
@@ -2908,7 +3392,13 @@ class Codegen:
         for p in chunks:
             for line in p["pre"]:
                 self.emit(line)
-        if isa == "avx2":
+        if isa == "avx512":
+            cmps = [f"(unsigned)_mm512_cmp_ps_mask({p['red']['vexpr']}, {acc}, _CMP_GT_OQ)"
+                    for p in chunks]
+            mvar = self.fresh("_am")
+            self.emit(f"unsigned {mvar} = {' | '.join(cmps)};")
+            hit_cond = mvar
+        elif isa == "avx2":
             cmps = [f"_mm256_movemask_ps(_mm256_cmp_ps({p['red']['vexpr']}, {acc}, _CMP_GT_OQ))"
                     for p in chunks]
             mvar = self.fresh("_am")
@@ -2929,9 +3419,12 @@ class Codegen:
         self.emit(f"float {chunk_arr}[{step}];")
         for ci, p in enumerate(chunks):
             off = ci * lanes
-            self.emit(f"_mm256_storeu_ps({chunk_arr} + {off}, {p['red']['vexpr']});"
-                      if isa == "avx2"
-                      else f"vst1q_f32({chunk_arr} + {off}, {p['red']['vexpr']});")
+            if isa == "avx512":
+                self.emit(f"_mm512_storeu_ps({chunk_arr} + {off}, {p['red']['vexpr']});")
+            else:
+                self.emit(f"_mm256_storeu_ps({chunk_arr} + {off}, {p['red']['vexpr']});"
+                          if isa == "avx2"
+                          else f"vst1q_f32({chunk_arr} + {off}, {p['red']['vexpr']});")
         ak = self.fresh("_ak")
         self.emit(f"for (size_t {ak} = 0; {ak} < {step}; ++{ak}) {{")
         self.ind += 1
@@ -2996,15 +3489,19 @@ class Codegen:
                 else:
                     # max(v, m): on a NaN v the second operand (m) survives, which
                     # is exactly what `if (v > m) m = v` does
-                    fn = "_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"
+                    fn = ("_mm512_max_ps" if isa == "avx512"
+                          else ("_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"))
                     self.emit(f"{acc} = {fn}({red['vexpr']}, {acc});")
         self.ind -= 1
         self.emit("}")
         if red is not None and red["kind"] != "argmax":
             tmp = self.fresh("_lane")
             self.emit(f"float {tmp}[{lanes}];")
-            self.emit(f"_mm256_storeu_ps({tmp}, {acc});" if isa == "avx2"
-                      else f"vst1q_f32({tmp}, {acc});")
+            if isa == "avx512":
+                self.emit(f"_mm512_storeu_ps({tmp}, {acc});")
+            else:
+                self.emit(f"_mm256_storeu_ps({tmp}, {acc});" if isa == "avx2"
+                          else f"vst1q_f32({tmp}, {acc});")
             for k in range(lanes):
                 if red["kind"] == "sum":
                     self.emit(f"{red['acc']} += {tmp}[{k}];")
@@ -3135,6 +3632,11 @@ class Codegen:
         f32 = any(a.ty and a.ty.base == "f32" for a in e.args)
         suff = "" if f64 else ("f" if f32 else "")
         if n in MATH1:
+            if "spear_fast" in self.fn_attrs and not f64:
+                if n == "tanh":
+                    return f"xl_spear_tanh_v2_f32({args[0]})"
+                if n == "erf":
+                    return f"xl_spear_erf_v2_f32({args[0]})"
             if n == "rsqrt":
                 return f"(1.0f/({('sqrtf' if suff else 'sqrt')}({args[0]})))"
             if n == "sigmoid":
@@ -3158,6 +3660,8 @@ class Codegen:
         if n in SPEAR1 or n in SPEAR2:
             return f"xl_{n}{'_d' if f64 else ''}({', '.join(args)})"
         if n in FAST1 or n in FAST2:
+            if "spear_fast" in self.fn_attrs and not f64 and n in ("gelu_fast", "spear_fast_gelu"):
+                return f"xl_spear_gelu_quintic_f32({args[0]})"
             return f"xl_{n}({', '.join(args)})"
         if n in ("min", "max"):
             op = "<" if n == "min" else ">"
