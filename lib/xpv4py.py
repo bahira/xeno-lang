@@ -122,7 +122,7 @@ def _compile(rows, pages, dim, k, d, lib_path, ext):
         with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
             fh.write(code)
 
-        cmd = ["gcc", "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", tmp_lib]
+        cmd = ["gcc", "-O3", *xlc.default_simd_flags(), "-std=c11", "-I", os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", tmp_lib]
         # Windows: export every symbol and link the runtime statically so the DLL
         # has no MinGW dependencies to find on PATH. POSIX: -shared -fPIC.
         if sys.platform == "win32":

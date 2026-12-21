@@ -11,9 +11,12 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import xlc  # noqa: E402
+
 SRC = os.path.join(ROOT, "examples")
 OUT = os.path.join(ROOT, "build", "examples")
-CFLAGS = ["-std=c11", "-O3", "-mavx2", "-mfma", "-Wall", "-Wextra"]
+CFLAGS = ["-std=c11", "-O3", *xlc.default_simd_flags(), "-Wall", "-Wextra"]
 
 
 def main(name: str) -> int:

@@ -108,6 +108,10 @@ static inline bool xl_str_eq(xl_str a, xl_str b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);
 }
 static inline xl_str xl_str_concat(xl_str a, xl_str b) {
+    if (a.len > SIZE_MAX - b.len || a.len + b.len > SIZE_MAX - 1) {
+        xl_str e = {NULL, 0, false};
+        return e;
+    }
     uint8_t *buf = (uint8_t *)malloc(a.len + b.len + 1);
     if (!buf) { xl_str e = {NULL, 0, false}; return e; }
     if (a.len) memcpy(buf, a.data, a.len);
@@ -504,9 +508,11 @@ static inline void xl_rt_fill_f32(float *dst, size_t n, float v) {
     for (size_t i = 0; i < n; ++i) dst[i] = v;
 }
 static inline void xl_rt_copy_f32(float *dst, float *src, size_t n) {
+    if (n == 0 || !dst || !src) return;
     memcpy(dst, src, n * sizeof *dst);  /* non-overlapping, see xl_rt_move_f32 */
 }
 static inline void xl_rt_move_f32(float *dst, float *src, size_t n) {
+    if (n == 0 || !dst || !src) return;
     memmove(dst, src, n * sizeof *dst);
 }
 /* dst is cols x rows, src is rows x cols */

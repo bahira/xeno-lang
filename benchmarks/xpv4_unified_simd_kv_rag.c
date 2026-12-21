@@ -1,4 +1,4 @@
-/* xpv4_unified_simd_kv_rag.c - Multi-Head GQA OpenMP + AVX-512F/AVX2/C99 Dual-Bound Pruning */
+/* xpv4_unified_simd_kv_rag.c - Scalar single-threaded C99 Dual-Bound Pruning reference (no SIMD/OpenMP kernels) */
 #define _POSIX_C_SOURCE 200809L /* clock_gettime / CLOCK_MONOTONIC under -std=c99 */
 #include <stdio.h>
 #include <stdlib.h>

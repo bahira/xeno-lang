@@ -22,6 +22,55 @@ from typing import Any, Optional
 # Single source of truth for the release; pyproject reads it via attr.
 __version__ = "1.4.2"
 
+
+def default_simd_flags() -> list[str]:
+    """Return compiler SIMD flags supported by the current host CPU.
+
+    Avoids hardcoding `-mavx2 -mfma` on ARM64 or older x86_64 hosts; callers
+    can override with `XL_AVX2=1` or `XL_AVX2=0`.
+    """
+    env = os.environ.get("XL_AVX2")
+    if env == "0":
+        return []
+    import platform
+    if platform.machine().lower() not in ("x86_64", "amd64", "x64"):
+        return []
+    if env == "1":
+        return ["-mavx2", "-mfma"]
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.startswith("flags"):
+                        toks = set(line.split(":", 1)[1].split())
+                        out = []
+                        if "avx2" in toks:
+                            out.append("-mavx2")
+                        if "fma" in toks:
+                            out.append("-mfma")
+                        return out
+        except OSError:
+            return []
+        return []
+    if sys.platform == "darwin":
+        import subprocess
+        try:
+            r = subprocess.run(["sysctl", "-n", "machdep.cpu.leaf7_features"],
+                               capture_output=True, text=True, timeout=2)
+            toks = set(r.stdout.upper().split())
+            return ["-mavx2", "-mfma"] if "AVX2" in toks else []
+        except (OSError, subprocess.SubprocessError):
+            return []
+    if os.name == "nt":
+        try:
+            import ctypes
+            # PF_AVX2_INSTRUCTIONS_AVAILABLE == 40
+            if ctypes.windll.kernel32.IsProcessorFeaturePresent(40):
+                return ["-mavx2", "-mfma"]
+        except (AttributeError, OSError):
+            pass
+    return []
+
 # --------------------------------------------------------------------------
 # Lexer
 # --------------------------------------------------------------------------
@@ -3297,11 +3346,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     except Exception as ex:  # never leak a traceback on bad input
         print(f"xlc: internal error: {type(ex).__name__}: {ex}", file=sys.stderr)
         return 2
-    with open(args.output, "w", encoding="utf-8") as f:
-        f.write(code)
-    if args.manifest:
-        with open(args.manifest, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+    try:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(code)
+        if args.manifest:
+            with open(args.manifest, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2)
+    except OSError as ex:
+        print(f"xlc: error: {ex}", file=sys.stderr)
+        return 1
     print(f"xlc: {args.input} -> {args.output} ({len(manifest)} exported kernels)")
     return 0
 

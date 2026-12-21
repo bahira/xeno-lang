@@ -2,7 +2,7 @@
   "name": "xeno-lang",
   "owner": "bahira",
   "visibility": "public",
-  "version": "1.2.0",
+  "version": "1.4.2",
   "role": "Statically shaped AI-native language compiling to C99 with SIMD and experimental CUDA/WGSL code generation",
   "test_cmd": "python tests/test_xlc.py && python bench/verify_codex.py",
   "bench_cmd": "python bench/run_bench.py",

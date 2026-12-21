@@ -94,7 +94,7 @@ def _lib():
         try:
             with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
                 fh.write(code)
-            cmd = ["gcc", "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"),
+            cmd = ["gcc", "-O3", *xlc.default_simd_flags(), "-std=c11", "-I", os.path.join(ROOT, "runtime"),
                    c_path, "-lm", "-o", tmp_lib]
             # Windows: export every symbol, static runtime (no MinGW deps on PATH).
             cmd[1:1] = ["-shared", "-static", "-Wl,--export-all-symbols"] if sys.platform == "win32" else ["-shared", "-fPIC"]

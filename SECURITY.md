@@ -4,11 +4,13 @@
 
 | Version | Supported |
 |---|---|
-| 1.2.x | yes |
+| 1.4.x | yes |
+| 1.3.x | no |
+| 1.2.x | no |
 | 1.1.x | no |
 | 1.0.x | no |
 
-Security fixes are developed against the latest 1.2.x release. Users should
+Security fixes are developed against the latest 1.4.x release (`1.4.2`). Users should
 upgrade before reporting issues against older releases.
 
 ## Trust boundary

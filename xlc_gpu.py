@@ -1023,26 +1023,7 @@ def emit_wgsl_reduce2pass(op: str = "sum", kernel_prefix: str = "xl_reduce2pass"
 
 # --------------------------------------------------------------------------
 
-def compile_gpu_source(
-    src: str,
-    target: str = "wgsl",
-    host: bool = False,
-    reduce2pass: Optional[str] = None,
-) -> tuple[str, list[dict[str, Any]]]:
-    prog = xlc.Parser(xlc.lex(src)).parse()
-    ck = xlc.Checker(prog)
-    ck.check()
-    if target == "wgsl":
-        cg: xlc.Codegen = WGSLCodegen(prog, ck)
-    elif target == "cuda":
-        cg = CUDACodegen(prog, ck)
-        cg.host = host
-    else:
-        raise xlc.XLError(f"unknown GPU target {target!r} (expected 'wgsl' or 'cuda')")
-    code = cg.generate()
-    if reduce2pass:
-        r2p = emit_cuda_reduce2pass(reduce2pass) if target == "cuda" else emit_wgsl_reduce2pass(reduce2pass)
-        code = code + "\n" + r2p
+def _build_gpu_manifest(prog: "xlc.Program", ck: "xlc.Checker", target: str) -> list[dict[str, Any]]:
     manifest = []
     for d in prog.decls:
         if isinstance(d, xlc.Fn) and "export" in d.attrs and not d.generics:
@@ -1058,6 +1039,62 @@ def compile_gpu_source(
                     for n, t in params
                 ],
             })
+    return manifest
+
+
+def compile_gpu_source(
+    src: str = "",
+    target: str = "wgsl",
+    host: bool = False,
+    reduce2pass: Optional[str] = None,
+    path: Optional[str] = None,
+    source_dir: Optional[str] = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    sources: dict[str, str] = {}
+    if path is not None:
+        prog = xlc.load_modules(path, sources)
+    else:
+        parsed = xlc.Parser(xlc.lex(src)).parse()
+        imports = [d for d in parsed.decls if isinstance(d, xlc.Import)]
+        if imports:
+            if source_dir is None:
+                imp = imports[0]
+                raise xlc.XLError(
+                    "import needs a file to resolve against: pass path=... or source_dir=...",
+                    imp.line, imp.col,
+                )
+            import os
+            decls: list[Any] = []
+            seen_files: set[str] = set()
+            for imp in imports:
+                mod_path = os.path.normpath(os.path.join(source_dir, imp.name + ".xl"))
+                mod_sources: dict[str, str] = {}
+                mod_prog = xlc.load_modules(mod_path, mod_sources)
+                for md in mod_prog.decls:
+                    f_key = os.path.normcase(os.path.abspath(md.file)) if getattr(md, "file", None) else None
+                    if f_key is not None and f_key in seen_files:
+                        continue
+                    decls.append(md)
+                for p in mod_sources:
+                    seen_files.add(os.path.normcase(os.path.abspath(p)))
+            decls.extend(d for d in parsed.decls if not isinstance(d, xlc.Import))
+            prog = xlc.Program(decls)
+        else:
+            prog = parsed
+    ck = xlc.Checker(prog)
+    ck.check()
+    if target == "wgsl":
+        cg: xlc.Codegen = WGSLCodegen(prog, ck)
+    elif target == "cuda":
+        cg = CUDACodegen(prog, ck)
+        cg.host = host
+    else:
+        raise xlc.XLError(f"unknown GPU target {target!r} (expected 'wgsl' or 'cuda')")
+    code = cg.generate()
+    if reduce2pass:
+        r2p = emit_cuda_reduce2pass(reduce2pass) if target == "cuda" else emit_wgsl_reduce2pass(reduce2pass)
+        code = code + "\n" + r2p
+    manifest = _build_gpu_manifest(prog, ck, target)
     return code, manifest
 
 
@@ -1072,23 +1109,16 @@ def main(argv: list[str]) -> int:
                     help="also emit 2-pass cross-workgroup reduction kernels (issue #38)")
     ap.add_argument("--manifest")
     args = ap.parse_args(argv)
-    sources: dict[str, str] = {}
-    prog = xlc.load_modules(args.input, sources)
-    ck = xlc.Checker(prog)
-    ck.check()
-    cg: xlc.Codegen = WGSLCodegen(prog, ck) if args.target == "wgsl" else CUDACodegen(prog, ck)
-    if args.host:
-        if args.target != "cuda":
-            raise xlc.XLError("--host is implemented for the cuda target only (the WebGPU host side would be JavaScript)")
-        cg.host = True
-    code = cg.generate()
-    if args.reduce2pass:
-        code = code + "\n" + (emit_cuda_reduce2pass(args.reduce2pass) if args.target == "cuda" else emit_wgsl_reduce2pass(args.reduce2pass))
+    if args.host and args.target != "cuda":
+        raise xlc.XLError("--host is implemented for the cuda target only (the WebGPU host side would be JavaScript)")
+    code, manifest = compile_gpu_source(
+        target=args.target, host=args.host, reduce2pass=args.reduce2pass, path=args.input
+    )
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(code)
     if args.manifest:
         with open(args.manifest, "w", encoding="utf-8") as f:
-            json.dump({"target": args.target, "output": args.output}, f, indent=2)
+            json.dump({"target": args.target, "output": args.output, "kernels": manifest}, f, indent=2)
     print(f"xlc_gpu: {args.input} -> {args.output} [{args.target}]")
     return 0
 

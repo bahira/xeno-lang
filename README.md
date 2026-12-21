@@ -55,14 +55,16 @@ Every number below comes from GitHub Actions runs (`ubuntu-latest`, 4 vCPUs, `gc
 | Parity failures (XL vs the C reference) | **0** (79/79 rows, run `50812888165`) |
 | Special-value parity failures | **0** (over 50 float kernels, run `50812888165`) |
 | Compiler tests | **65**, all green |
-| Speedup vs C `-O2` (geomean) | **4.98x** (76/79 win) |
-| Speedup vs C at the *same* flags (geomean) | **1.59x** (54/79 win) |
+| Speedup vs C `-O2` (geomean) | **4.98x** (76/79 win — baseline omits `-O3 -mavx2 -mfma -ffast-math`) |
+| Speedup vs C at the *same* flags (geomean) | **1.59x** (54/79 win — includes algorithmic/layout diffs in `cref.c`) |
 | Speedup vs C++ (same source, g++) (geomean) | **1.59x** (49/79 win) |
 | Speedup vs hand-written AVX2 asm (3-kernel subset) | **1.02x** (2/3 win) |
-| Speedup vs C native control (geomean) | **5.90x** (77/77 win, archived 77-kernel run `49662063428`) |
-| Median run-to-run spread | **0%** (1 round, 3 trials, GitHub runner) |
+| Speedup vs C native control (geomean) | **5.90x** (77/77 win, archived 77-kernel run `49662063428`; autovectorization disabled via `-fno-tree-vectorize -fno-tree-slp-vectorize`) |
+| Median run-to-run spread | **0%** (CI `--rounds 1 --trials 3`, so spread is tautologically 0%; a 3-round Linux Xeon re-run measured **7%** median spread) |
 
-The 79-kernel run is archived verbatim in [`docs/ci/ci_results_run50812888165_e842e85.md`](https://github.com/bahira/xeno-lang/blob/main/docs/ci/ci_results_run50812888165_e842e85.md) (Auto-Improve & Parity Loop run `50812888165`, commit `e842e85`): `dropout_f32` **52.65x**, `fp8_dequant_f32` **31.16x**, `rope_f32` **23.51x**, `gemm_f32` **18.89x**, `decode_hist_softmax_f64` **7.55x** vs C `-O2`; only 3 kernels are below 1.05x (`bf16_unpack_f32` 0.96x, `radix_sort_f32` 0.98x, `multinomial_f32` 1.00x). The push CI run `50811169063` on the same commit measured **5.55x** (78/79) ? runner noise, reported rather than hidden. [`docs/RESULTS_50.md`](https://github.com/bahira/xeno-lang/blob/main/docs/RESULTS_50.md) remains the archived 77-kernel table and the source of the native-control row.
+The 79-kernel run is archived verbatim in [`docs/ci/ci_results_run50812888165_e842e85.md`](https://github.com/bahira/xeno-lang/blob/main/docs/ci/ci_results_run50812888165_e842e85.md) (Auto-Improve & Parity Loop run `50812888165`, commit `e842e85`): `dropout_f32` **52.65x**, `fp8_dequant_f32` **31.16x**, `rope_f32` **23.51x**, `gemm_f32` **18.89x**, `decode_hist_softmax_f64` **7.55x** vs C `-O2`; only 3 kernels are below 1.05x (`bf16_unpack_f32` 0.96x, `radix_sort_f32` 0.98x, `multinomial_f32` 1.00x). The push CI run `50811169063` on the same commit measured **5.55x** (78/79) — runner noise, reported rather than hidden. [`docs/RESULTS_50.md`](https://github.com/bahira/xeno-lang/blob/main/docs/RESULTS_50.md) remains the archived 77-kernel table and the source of the native-control row.
+
+> **Reading the speedups honestly:** Most of the gap against C `-O2` (e.g., `dropout_f32` 52.65x vs `-O2`, 1.04x at equal flags) comes from compiler flags (`-O3 -mavx2 -mfma -ffast-math -fopenmp-simd`). Part of the equal-flags geomean (`1.59x` in CI, `1.60x` on a 3-round Linux Xeon re-run) also reflects algorithmic/loop-order differences between `bench/kernels.xl` and `bench/cref.c` (`rope_f32` precomputes sin/cos vs recomputing `powf/cosf/sinf`; `gemm_f32` uses `i-k-j` vs `i-j-k`; `online_softmax_f32` uses 2-pass `exp_fast` vs serial `expf`; `decode_hist_softmax_f64` prunes tails `< e^-28` vs brute force). Genuine `xlc.py` codegen wins at equal flags include `fp8_dequant_f32` (u8->f32 LUT hoisting) and `top_k_f32` / `top_k16_f32` (AVX2 threshold pre-filter); on matched-algorithm scalar/elementwise kernels, XL typically tracks GCC `-O3 -mavx2 -mfma -ffast-math` at ~0.95–1.09x.
 
 See [`docs/RESULTS_50.md`](https://github.com/bahira/xeno-lang/blob/main/docs/RESULTS_50.md), [`docs/ci/2026-12-15_RUNS.md`](https://github.com/bahira/xeno-lang/blob/main/docs/ci/2026-12-15_RUNS.md), [`docs/XPv4_CONTEXT.md`](https://github.com/bahira/xeno-lang/blob/main/docs/XPv4_CONTEXT.md), and the [Interactive Showcase](https://bahira.github.io/xeno-lang/) for full leaderboards, XPv4 retrieval benchmarks, and reproducibility instructions.
 
@@ -84,7 +86,7 @@ Latest green run `50833217892` (commit `dbfb2c1`, 23s):
 | GCC O3 AVX2 D=128 | 27.4x | 4.2x | PASS |
 | Clang O3 AVX2 D=64 | 41.6x | 5.3x | PASS |
 
-This is a synthetic 16,384-token workload with planted needles, not an end-to-end benchmark: pruning gains depend on score distribution. Local MinGW GCC 15.2.0 on the author's laptop measured 39.4x vs brute force and 8.7x vs AoS (D=64 AVX2); ASan/UBSan and Clang were verified in CI, not locally. See [`docs/CI.md`](https://github.com/bahira/xeno-lang/blob/main/docs/CI.md) for the live snapshot.
+This is a synthetic 16,384-token workload with 8 planted high-SNR needles (and a cold 1-shot BF loop vs 200 warm `SoA3` iterations), not an end-to-end benchmark: pruning gains depend strongly on score distribution. On isotropic uniform `[-1, 1)` vectors at `D=128, N=65,536` (`benchmarks/xpv4_unified_simd_kv_rag.c`), dual-bound pruning drops to **0/256 pages and 0/4,096 chunks pruned (0%)** due to high-dimensional concentration. Local MinGW GCC 15.2.0 on the author's laptop measured 39.4x vs brute force and 8.7x vs AoS (D=64 AVX2); ASan/UBSan and Clang were verified in CI, not locally. See [`docs/CI.md`](https://github.com/bahira/xeno-lang/blob/main/docs/CI.md) for the live snapshot.
 
 ## Showcase
 

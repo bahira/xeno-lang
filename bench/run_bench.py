@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """XL 50-kernel benchmark runner.
 
 Compiles bench/kernels.xl with xlc, generates a C driver from the manifest,
@@ -874,9 +874,10 @@ def main() -> int:
               "NaN and/or inf are left out for kernels where `-ffast-math` (which assumes finite "
               "math) or an int cast makes them undefined; see `SPECIAL*` in `run_bench.py`. "
               "`int8_dot_i32` has no float inputs and gets no special pass.",
-              "- Streaming kernels (`stream_*`) use 16 MB buffers, so their working set is far "
-              "beyond the 4 MB L3 and they measure DRAM bandwidth, not cache bandwidth "
-              "(`STREAM_N` in `bench/kernels.xl`).",
+              "- Streaming kernels (`stream_*`) use 16 MiB per buffer (`STREAM_N` in "
+              "`bench/kernels.xl`; up to 48 MiB total for `stream_add_f32`), intended "
+              "to exercise memory bandwidth on typical laptop L3 caches; larger server "
+              "L3 caches may hold part of the working set.",
               ""]
     (report).write_text("\n".join(lines), encoding="utf-8")
     print(f"      wins vs C -O2: {wins}/{len(sp)}  geomean {geo(sp):.2f}x")
