@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 # Single source of truth for the release; pyproject reads it via attr.
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 
 def default_simd_flags() -> list[str]:
@@ -2707,6 +2707,39 @@ class Codegen:
                         return ("i32", f"_mm256_max_epi32(_mm256_min_epi32({cs[0]}, {cs[2]}), {cs[1]})")
                     return ("i32", f"vmaxq_s32(vminq_s32({cs[0]}, {cs[2]}), {cs[1]})")
             return None
+        if isinstance(e, Ternary):
+            c = e.cond
+            if not (isinstance(c, Bin) and c.op in ("<", "<=", ">", ">=", "==", "!=")):
+                return None
+            vl = self.vexpr(c.left, isa, vmap, var, off, pre, luts)
+            vr = self.vexpr(c.right, isa, vmap, var, off, pre, luts)
+            va = self.vexpr(e.a, isa, vmap, var, off, pre, luts)
+            vb = self.vexpr(e.b, isa, vmap, var, off, pre, luts)
+            if (vl is None or vr is None or va is None or vb is None
+                    or vl[0] != "f32" or vr[0] != "f32"
+                    or va[0] != "f32" or vb[0] != "f32"):
+                return None
+            preds = {
+                "<": "_CMP_LT_OQ", "<=": "_CMP_LE_OQ",
+                ">": "_CMP_GT_OQ", ">=": "_CMP_GE_OQ",
+                "==": "_CMP_EQ_OQ", "!=": "_CMP_NEQ_UQ",
+            }
+            if isa == "avx512":
+                return ("f32",
+                        f"_mm512_mask_mov_ps({vb[1]}, _mm512_cmp_ps_mask({vl[1]}, {vr[1]}, {preds[c.op]}), {va[1]})")
+            if isa == "avx2":
+                return ("f32",
+                        f"_mm256_blendv_ps({vb[1]}, {va[1]}, _mm256_cmp_ps({vl[1]}, {vr[1]}, {preds[c.op]}))")
+            if c.op == "!=":
+                mask = f"vmvnq_u32(vceqq_f32({vl[1]}, {vr[1]}))"
+            else:
+                neon_cmps = {
+                    "<": "vcltq_f32", "<=": "vcleq_f32",
+                    ">": "vcgtq_f32", ">=": "vcgeq_f32",
+                    "==": "vceqq_f32",
+                }
+                mask = f"{neon_cmps[c.op]}({vl[1]}, {vr[1]})"
+            return ("f32", f"vbslq_f32({mask}, {va[1]}, {vb[1]})")
         if isinstance(e, Index):
             addr = self.vaddr(e, var, off)
             t = e.ty
@@ -2721,20 +2754,26 @@ class Codegen:
 
     def vplan(self, body: Block, isa: str, var: str, off: str = "0",
               luts: Optional[dict[str, str]] = None) -> Optional[dict[str, Any]]:
-        """Match a loop body as one reduction or one set of vector stores."""
+        """Match a loop body as one or more sum reductions, one max/argmax, or vector stores."""
         vmap: dict[str, tuple[str, str]] = {}
         pre: list[str] = []
         lines: list[str] = []
-        red: Optional[dict[str, Any]] = None
+        reds: list[dict[str, Any]] = []
+        sum_accs: set[str] = set()
         seen_names: set[str] = set()
         for st in body.stmts:
             if isinstance(st, Let):
                 if st.type_ref is not None and self.ck.resolve(st.type_ref).is_array:
                     return None
+                if st.name in sum_accs:
+                    return None
+                rhs_names = collect_names(st.expr)
+                if rhs_names & sum_accs:
+                    return None
                 v = self.vexpr(st.expr, isa, vmap, var, off, pre, luts)
                 if v is None:
                     return None
-                seen_names |= collect_names(st.expr)
+                seen_names |= rhs_names
                 # bind a real temporary: the scalar `let` reads once, and a
                 # later store in the same iteration must not change its value
                 tmp = self.fresh(f"_v{st.name}")
@@ -2742,12 +2781,20 @@ class Codegen:
                 vmap[st.name] = (v[0], tmp)
                 continue
             if isinstance(st, Assign) and isinstance(st.target, Ident) and st.op == "+=":
-                if red is not None or luts:
+                if luts or any(r["kind"] != "sum" for r in reds):
+                    return None
+                acc_name = st.target.name
+                if acc_name == var or acc_name in vmap or acc_name in sum_accs:
+                    return None
+                rhs_names = collect_names(st.expr)
+                if acc_name in seen_names or acc_name in rhs_names or (rhs_names & sum_accs):
                     return None
                 v = self.vexpr(st.expr, isa, vmap, var, off, pre)
                 if v is None or v[0] != "f32":
                     return None
-                red = {"kind": "sum", "acc": st.target.name, "vexpr": v[1]}
+                seen_names |= rhs_names
+                sum_accs.add(acc_name)
+                reds.append({"kind": "sum", "acc": acc_name, "vexpr": v[1]})
                 continue
             if (isinstance(st, Assign) and isinstance(st.target, Index)
                     and st.op in ("=", "+=")):
@@ -2775,12 +2822,12 @@ class Codegen:
                             and a.target.name == c.right.name
                             and a.expr == c.left):
                         return None
-                    if red is not None or luts:
+                    if reds or luts:
                         return None
                     v = self.vexpr(c.left, isa, vmap, var, off, pre)
                     if v is None or v[0] != "f32":
                         return None
-                    red = {"kind": "max", "acc": c.right.name, "vexpr": v[1]}
+                    reds.append({"kind": "max", "acc": c.right.name, "vexpr": v[1]})
                     continue
                 if len(st.then.stmts) == 2:
                     a0, a1 = st.then.stmts[0], st.then.stmts[1]
@@ -2809,28 +2856,30 @@ class Codegen:
                     rhs_names = seen_names | collect_names(c.left)
                     if bv_name in rhs_names or bi_name in rhs_names:
                         return None
-                    if red is not None or luts:
+                    if reds or luts:
                         return None
                     v = self.vexpr(c.left, isa, vmap, var, off, pre)
                     if v is None or v[0] != "f32":
                         return None
-                    red = {
+                    reds.append({
                         "kind": "argmax",
                         "acc": bv_name,
                         "idx": bi_name,
                         "idx_cast": idx_cast,
                         "vexpr": v[1],
-                    }
+                    })
                     continue
                 return None
             return None
-        if red is None and not lines:
+        if not reds and not lines:
             return None
-        if red is not None and lines:
+        if reds and lines:
             # a store and a running reduction in one body: the store would see
             # the whole vector's value, not the per-lane running value
             return None
-        return {"lanes": VLANES[isa], "pre": pre, "lines": lines, "red": red,
+        red = reds[0] if len(reds) == 1 else None
+        return {"lanes": VLANES[isa], "pre": pre, "lines": lines,
+                "red": red, "reds": reds,
                 "luts": dict(luts) if luts is not None else {}}
 
     def zero_fill(self, s: For) -> Optional[tuple[str, Type, int]]:
@@ -3354,7 +3403,8 @@ class Codegen:
             if p is None:
                 continue
             ps = [p]
-            if p["red"] is None or p["red"]["kind"] == "argmax":
+            reds = p.get("reds", [])
+            if not reds or (len(reds) == 1 and reds[0]["kind"] == "argmax"):
                 # map / argmax loops are independent per chunk: four vectors per
                 # iteration give the back end room to overlap the work
                 for k in range(1, 4):
@@ -3438,6 +3488,9 @@ class Codegen:
     def emit_plan(self, plans: list[dict[str, Any]], s: For, end: str,
                   env: dict[str, Type], isa: str) -> None:
         var, lanes, red = s.var, VLANES[isa], plans[0]["red"]
+        reds = plans[0].get("reds") or ([red] if red is not None else [])
+        is_sum = bool(reds) and all(r["kind"] == "sum" for r in reds)
+        is_argmax = len(reds) == 1 and reds[0]["kind"] == "argmax"
         luts = plans[0].get("luts", {})
         if luts:
             self.emit(f"if ({end} >= 512) {{")
@@ -3449,27 +3502,28 @@ class Codegen:
         self.emit("{")
         self.ind += 1
         self.emit(f"size_t {var} = 0;")
-        acc = ""
-        if red is not None:
+        accs: list[str] = []
+        for r in reds:
             acc = self.fresh("_vacc")
-            if red["kind"] == "argmax":
-                init = red["acc"]
+            if r["kind"] == "argmax":
+                init = r["acc"]
             else:
-                init = "0" if red["kind"] == "sum" else "-INFINITY"
+                init = "0" if r["kind"] == "sum" else "-INFINITY"
             self.emit(f"{self.vtype(isa, 'f32')} {acc} = {self.vset1(isa, 'f32', init)};")
+            accs.append(acc)
         # the trip count is rounded down to a whole number of vectors: a plain
         # `var + lanes <= end` lets the optimizer assume var can reach SIZE_MAX
         # (unsigned wrap) and then flags the scalar tail as out-of-bounds UB
         vn = self.fresh("_vn")
         self.emit(f"const size_t {vn} = {end} & ~(size_t){lanes - 1};")
-        if (red is None or red["kind"] == "argmax") and len(plans) > 1:
+        if (not reds or is_argmax) and len(plans) > 1:
             step = lanes * len(plans)
             vns = self.fresh("_vns")
             self.emit(f"const size_t {vns} = {end} & ~(size_t){step - 1};")
             self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
             self.ind += 1
-            if red is not None and red["kind"] == "argmax":
-                self._emit_argmax_step(plans, var, acc, isa, lanes)
+            if is_argmax:
+                self._emit_argmax_step(plans, var, accs[0], isa, lanes)
             else:
                 for p in plans:
                     for line in p["pre"] + p["lines"]:
@@ -3478,35 +3532,36 @@ class Codegen:
             self.emit("}")
         self.emit(f"for (; {var} < {vn}; {var} += {lanes}) {{")
         self.ind += 1
-        if red is not None and red["kind"] == "argmax":
-            self._emit_argmax_step([plans[0]], var, acc, isa, lanes)
+        if is_argmax:
+            self._emit_argmax_step([plans[0]], var, accs[0], isa, lanes)
         else:
             for line in plans[0]["pre"] + plans[0]["lines"]:
                 self.emit(line)
-            if red is not None:
-                if red["kind"] == "sum":
-                    self.emit(f"{acc} = {self.vbin(isa, '+', 'f32', acc, red['vexpr'])};")
-                else:
-                    # max(v, m): on a NaN v the second operand (m) survives, which
-                    # is exactly what `if (v > m) m = v` does
-                    fn = ("_mm512_max_ps" if isa == "avx512"
-                          else ("_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"))
-                    self.emit(f"{acc} = {fn}({red['vexpr']}, {acc});")
+            if is_sum:
+                for acc, r in zip(accs, reds):
+                    self.emit(f"{acc} = {self.vbin(isa, '+', 'f32', acc, r['vexpr'])};")
+            elif reds:
+                # max(v, m): on a NaN v the second operand (m) survives, which
+                # is exactly what `if (v > m) m = v` does
+                fn = ("_mm512_max_ps" if isa == "avx512"
+                      else ("_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"))
+                self.emit(f"{accs[0]} = {fn}({reds[0]['vexpr']}, {accs[0]});")
         self.ind -= 1
         self.emit("}")
-        if red is not None and red["kind"] != "argmax":
-            tmp = self.fresh("_lane")
-            self.emit(f"float {tmp}[{lanes}];")
-            if isa == "avx512":
-                self.emit(f"_mm512_storeu_ps({tmp}, {acc});")
-            else:
-                self.emit(f"_mm256_storeu_ps({tmp}, {acc});" if isa == "avx2"
-                          else f"vst1q_f32({tmp}, {acc});")
-            for k in range(lanes):
-                if red["kind"] == "sum":
-                    self.emit(f"{red['acc']} += {tmp}[{k}];")
+        if reds and not is_argmax:
+            for acc, r in zip(accs, reds):
+                tmp = self.fresh("_lane")
+                self.emit(f"float {tmp}[{lanes}];")
+                if isa == "avx512":
+                    self.emit(f"_mm512_storeu_ps({tmp}, {acc});")
                 else:
-                    self.emit(f"{red['acc']} = ({tmp}[{k}] > {red['acc']}) ? {tmp}[{k}] : {red['acc']};")
+                    self.emit(f"_mm256_storeu_ps({tmp}, {acc});" if isa == "avx2"
+                              else f"vst1q_f32({tmp}, {acc});")
+                for k in range(lanes):
+                    if r["kind"] == "sum":
+                        self.emit(f"{r['acc']} += {tmp}[{k}];")
+                    else:
+                        self.emit(f"{r['acc']} = ({tmp}[{k}] > {r['acc']}) ? {tmp}[{k}] : {r['acc']};")
         self.emit(f"for (; {var} < {end}; ++{var}) {{")
         self.ind += 1
         self.gen_block(s.body, env)
