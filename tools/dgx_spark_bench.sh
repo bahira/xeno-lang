@@ -19,9 +19,14 @@ if command -v nvidia-smi >/dev/null 2>&1; then
 fi
 nvcc --version | head -n4
 
-echo "[1/2] xlc_gpu.py verify (--arch native)..."
+echo "[1/3] xlc_gpu.py verify (--arch native)..."
 python3 notebooks/t4_gpu_verify.py --arch native --out /tmp/xl_dgx_out
 
-echo "[2/2] tools/reduce2pass.cu..."
+echo "[2/3] tools/reduce2pass.cu..."
 nvcc -O3 -std=c++17 -arch=native tools/reduce2pass.cu -o /tmp/xl_reduce2pass
 /tmp/xl_reduce2pass
+
+echo "[3/3] Blood-inspired verify_suite + @pure/@soa tests..."
+mkdir -p /tmp/xl_dgx_out
+python3 tools/verify_suite.py --emit-receipt /tmp/xl_dgx_out/blood_synergies_dgx_receipt.json
+python3 tests/test_blood_synergies.py
