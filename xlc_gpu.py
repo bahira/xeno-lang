@@ -1244,7 +1244,8 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             else:
                 expr = _red_expr(info.op, xlc.is_float(at), "cuda", at.base)
                 shfl = f"__shfl_down_sync(_wmask{k}, _acc{k}, _off, {width})"
-                self.emit(f"_acc{k} = {expr};".replace("_a", f"_acc{k}").replace("_b", shfl))
+                rhs_expr = expr.replace("_a", f"_acc{k}").replace("_b", shfl)
+                self.emit(f"_acc{k} = {rhs_expr};")
             self.ind -= 1
             self.emit("}")
             self.emit("#endif")
@@ -1272,7 +1273,8 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             else:
                 expr = _red_expr(info.op, xlc.is_float(at), "cuda", at.base)
                 shfl = f"__shfl_down_sync(_wmask{k}, _acc{k}, _off, {width})"
-                self.emit(f"_acc{k} = {expr};".replace("_a", f"_acc{k}").replace("_b", shfl))
+                rhs_expr = expr.replace("_a", f"_acc{k}").replace("_b", shfl)
+                self.emit(f"_acc{k} = {rhs_expr};")
             self.ind -= 1
             self.emit("}")
             self.emit("#endif")

@@ -359,6 +359,8 @@ console.log(JSON.stringify(out));
         ):
             self.assertIn(needle, cu, f"missing {needle!r} in CUDA output")
         self.assertIn("<<<dim3(", cu)
+        self.assertNotIn("_acc0cc0", cu)
+        self.assertIn("_acc0 = fmaxf(_acc0, __shfl_down_sync(_wmask0, _acc0, _off, 16));", cu)
         self.assertTrue(any(k.get("cuda_graph") for k in man))
 
         gxx = shutil.which("g++")
