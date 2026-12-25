@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Protocol test for xl_lsp.py: initialize, diagnostics on open/change, shutdown.
+"""Protocol test for xl_lsp.py v2: diagnostics, multi-file imports, hover, completion, definition, documentSymbol.
 
 Run: python tests/test_lsp.py
 """
@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,8 +48,22 @@ class Client:
                 s.close()
 
 
-GOOD = "fn add(a: f32[8], b: f32[8]) -> f32 {\n  let s: f32 = 0.0\n  for i in 0..8 { s += a[i] + b[i] }\n  return s\n}\n"
-BAD = "fn add(a: f32[8], b: f32[8]) -> f32 {\n  let s: f32 = 0.0\n  for i in 0..8 { s += a[i] + c[i] }\n  return s\n}\n"
+GOOD = (
+    "@pure\n"
+    "@export\n"
+    "fn add(a: f32[8], b: f32[8]) -> f32 {\n"
+    "  let s: f32 = 0.0\n"
+    "  for i in 0..8 { s += a[i] + b[i] }\n"
+    "  return s\n"
+    "}\n"
+)
+BAD = (
+    "fn add(a: f32[8], b: f32[8]) -> f32 {\n"
+    "  let s: f32 = 0.0\n"
+    "  for i in 0..8 { s += a[i] + c[i] }\n"
+    "  return s\n"
+    "}\n"
+)
 
 
 class TestLsp(unittest.TestCase):
@@ -60,7 +75,11 @@ class TestLsp(unittest.TestCase):
             init = c.recv()
             self.assertEqual(init["id"], 1)
             self.assertEqual(init["result"]["serverInfo"]["name"], "xl_lsp")
-            self.assertEqual(init["result"]["capabilities"]["textDocumentSync"], 1)
+            caps = init["result"]["capabilities"]
+            self.assertEqual(caps["textDocumentSync"], 1)
+            self.assertTrue(caps["hoverProvider"])
+            self.assertTrue(caps["definitionProvider"])
+            self.assertTrue(caps["documentSymbolProvider"])
             c.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
             uri = "file:///tmp/test.xl"
@@ -70,6 +89,40 @@ class TestLsp(unittest.TestCase):
             good = c.recv()
             self.assertEqual(good["method"], "textDocument/publishDiagnostics")
             self.assertEqual(good["params"]["diagnostics"], [])
+
+            # Hover on @pure attribute
+            c.send({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+                    "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 2}}})
+            hv = c.recv()
+            self.assertEqual(hv["id"], 2)
+            self.assertIn("@pure", hv["result"]["contents"]["value"])
+
+            # Hover on function name `add`
+            c.send({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+                    "params": {"textDocument": {"uri": uri}, "position": {"line": 2, "character": 4}}})
+            hv2 = c.recv()
+            self.assertIn("fn add(a: f32[8], b: f32[8]) -> f32", hv2["result"]["contents"]["value"])
+
+            # Completion after '@'
+            c.send({"jsonrpc": "2.0", "id": 4, "method": "textDocument/completion",
+                    "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 1}}})
+            comp = c.recv()
+            labels = {item["label"] for item in comp["result"]["items"]}
+            self.assertIn("certified", labels)
+            self.assertIn("pure", labels)
+            self.assertIn("soa", labels)
+
+            # Document symbols
+            c.send({"jsonrpc": "2.0", "id": 5, "method": "textDocument/documentSymbol",
+                    "params": {"textDocument": {"uri": uri}}})
+            ds = c.recv()
+            self.assertTrue(any(s["name"] == "add" for s in ds["result"]))
+
+            # Go-to-definition
+            c.send({"jsonrpc": "2.0", "id": 6, "method": "textDocument/definition",
+                    "params": {"textDocument": {"uri": uri}, "position": {"line": 2, "character": 4}}})
+            df = c.recv()
+            self.assertEqual(df["result"]["range"]["start"]["line"], 2)
 
             c.send({"jsonrpc": "2.0", "method": "textDocument/didChange",
                     "params": {"textDocument": {"uri": uri, "version": 2},
@@ -88,6 +141,35 @@ class TestLsp(unittest.TestCase):
             self.assertEqual(closed["params"]["diagnostics"], [])
         finally:
             c.close()
+
+    def test_multifile_import_diagnostics_and_definition(self):
+        with tempfile.TemporaryDirectory() as td:
+            helper = os.path.join(td, "helper.xl")
+            main_xl = os.path.join(td, "main.xl")
+            with open(helper, "w", encoding="utf-8") as f:
+                f.write("fn double_it(x: f32) -> f32 { return x * 2.0 }\n")
+            src = "import helper\nfn run(x: f32) -> f32 { return double_it(x) }\n"
+            with open(main_xl, "w", encoding="utf-8") as f:
+                f.write(src)
+            uri = "file://" + main_xl
+            c = Client()
+            try:
+                c.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"processId": None, "rootUri": None, "capabilities": {}}})
+                c.recv()
+                c.send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+                        "params": {"textDocument": {"uri": uri, "languageId": "xl",
+                                                    "version": 1, "text": src}}})
+                diag_msg = c.recv()
+                self.assertEqual(diag_msg["params"]["diagnostics"], [], diag_msg)
+
+                c.send({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
+                        "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 33}}})
+                loc = c.recv()["result"]
+                self.assertTrue(loc["uri"].endswith("helper.xl"), loc)
+                self.assertEqual(loc["range"]["start"]["line"], 0)
+            finally:
+                c.close()
 
 
 if __name__ == "__main__":

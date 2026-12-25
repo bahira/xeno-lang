@@ -64,7 +64,7 @@ def _available_backends() -> list[tuple[str, list[str]]]:
 
 
 def test_v16_version():
-    assert xlc.__version__ == "1.6.0"
+    assert tuple(int(p) for p in xlc.__version__.split(".")[:2]) >= (1, 6)
 
 
 @pytest.mark.parametrize(

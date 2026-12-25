@@ -52,6 +52,7 @@ xlc-gpu = "xlc_gpu:cli"
 xl-lsp = "xl_lsp:main"
 
 [tool.setuptools]
+packages = ["xlc_core"]
 py-modules = ["xlc", "xlc_gpu", "xl_lsp"]
 
 # `dynamic = ["version"]` needs this: without it the wheel is 0.0.0

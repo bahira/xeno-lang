@@ -20,7 +20,19 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 # Single source of truth for the release; pyproject reads it via attr.
-__version__ = "1.6.0"
+__version__ = "1.7.0"
+
+from xlc_core import (  # noqa: E402
+    emit_cert_c,
+    emit_cert_wgsl,
+    eval_superspear_ast,
+    has_wasm_toolchain as _has_wasm_toolchain,
+    load_and_verify_cert,
+    lower_superspear_to_xl,
+    safe_cert_symbol,
+    verify_cert_payload,
+    verify_wasm_zero_imports as _verify_wasm_zero_imports,
+)
 
 
 def default_simd_flags() -> list[str]:
@@ -114,7 +126,7 @@ ATTRS = {
     "spear_fast", "parallel_det", "verify_freivalds", "persistent",
     "packed", "warp_reduce", "kulisch", "certified", "pure", "soa",
 }
-PACKED_FORMATS = {"raw", "xbt1", "tcq8", "b243", "int4"}
+PACKED_FORMATS = {"raw", "xbt1", "tcq8", "b243", "int4", "fitq2", "exl3"}
 
 # Names XL would emit verbatim into C, so they cannot be identifiers.
 C_KEYWORDS = {
@@ -128,6 +140,7 @@ C_KEYWORDS = {
 BASE_TYPES = {
     "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
     "usize", "bool", "void", "str",
+    "view1d_f32", "view2d_f32", "view1d_f64", "view2d_f64",
 }
 
 CTYPE = {
@@ -135,6 +148,8 @@ CTYPE = {
     "i8": "int8_t", "i16": "int16_t", "i32": "int32_t", "i64": "int64_t",
     "u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
     "usize": "size_t", "bool": "bool", "void": "void", "str": "xl_str",
+    "view1d_f32": "xl_view1d_f32", "view2d_f32": "xl_view2d_f32",
+    "view1d_f64": "xl_view1d_f64", "view2d_f64": "xl_view2d_f64",
 }
 
 
@@ -630,6 +645,8 @@ class Parser:
             raise XLError("@warp_reduce takes at most 1 integer argument (16 or 32)", tok.line, tok.col)
         if attrs.get("kulisch"):
             raise XLError("@kulisch takes no arguments", tok.line, tok.col)
+        if "certified" in attrs and len(attrs["certified"]) > 1:
+            raise XLError("@certified takes at most 1 string cert-name argument", tok.line, tok.col)
         if "soa" in attrs:
             raise XLError("@soa applies to struct declarations, not functions", tok.line, tok.col)
         if attrs.get("pure"):
@@ -683,6 +700,15 @@ class Parser:
     def parse_type(self) -> TypeRef:
         ptr = self.eat("&")
         base = self.expect_id()
+        if base in ("view1d", "view2d") and self.eat("<"):
+            elem_tok = self.peek()
+            elem = self.expect_id()
+            self.expect(">")
+            if elem not in ("f32", "f64"):
+                raise XLError(
+                    f"{base}<{elem}>: unsupported view element type (expected f32 or f64)",
+                    elem_tok.line, elem_tok.col)
+            base = f"{base}_{elem}"
         dims = []
         while self.at("["):
             self.expect("[")
@@ -924,16 +950,20 @@ STR_FNS = {"str_len", "str_eq", "str_cmp", "str_concat", "str_free"}
 HEAP_FNS = {"alloc", "free"}
 PACKED_FNS = {
     "b243_pack5", "b243_unpack", "int4_pack2", "int4_lo", "int4_hi",
-    "bf16_to_f32", "f32_to_bf16",
+    "bf16_to_f32", "f32_to_bf16", "dp4a_s8", "dp4a_u8s8", "fitq2_hash_u32",
+}
+VIEW_FNS = {
+    "view1d_make", "view1d_slice", "view1d_get", "view1d_set",
+    "view2d_make", "view2d_transpose", "view2d_subview", "view2d_get", "view2d_set",
 }
 WARP_FNS = {"warp_reduce_sum_f32", "warp_reduce_max_f32", "warp_reduce_sum_f64"}
 # Names a user function cannot take: they would collide with runtime symbols.
 RESERVED_FNS = (
     MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | FAST2 | STR_FNS | HEAP_FNS
-    | PACKED_FNS | WARP_FNS
+    | PACKED_FNS | VIEW_FNS | WARP_FNS
     | {
         "min", "max", "select", "bits_f32", "from_bits_f32", "lcg_next", "popcount",
-        "ternlog_u32", "print", "newline",
+        "ternlog_u32", "cert_eval", "print", "newline",
     }
 )
 
@@ -1082,6 +1112,8 @@ class Checker:
         self.cur_decl: Any = None
         # first declaration of each global name -> file, for duplicate errors
         self.origin: dict[str, Optional[str]] = {}
+        self.used_certs: set[str] = set()
+        self.fn_cert_names: dict[str, Optional[str]] = {}
 
     def dup(self, what: str, name: str, d: Any) -> XLError:
         """A duplicate-definition error, naming the other file when there is one."""
@@ -1227,6 +1259,8 @@ class Checker:
                     raise XLError("@warp_reduce applies to functions, not structs", d.line, d.col)
                 if "kulisch" in d.attrs:
                     raise XLError("@kulisch applies to functions, not structs", d.line, d.col)
+                if "certified" in d.attrs:
+                    raise XLError("@certified applies to functions, not structs", d.line, d.col)
                 if "pure" in d.attrs:
                     raise XLError("@pure applies to functions, not structs", d.line, d.col)
                 if "soa" in d.attrs:
@@ -1302,6 +1336,18 @@ class Checker:
                         if not isinstance(wv, int) or isinstance(wv, bool) or wv not in (16, 32):
                             raise XLError(
                                 f"@warp_reduce width must be 16 or 32, got {wv!r}", d.line, d.col)
+                if "certified" in d.attrs:
+                    cargs = d.attrs["certified"]
+                    if len(cargs) > 1:
+                        raise XLError("@certified takes at most 1 string cert-name argument", d.line, d.col)
+                    if len(cargs) == 1:
+                        if not isinstance(cargs[0], StrLit):
+                            raise XLError("@certified cert name must be a string literal", d.line, d.col)
+                        cname = cargs[0].value
+                        self.fn_cert_names[d.name] = cname
+                        self.used_certs.add(safe_cert_symbol(cname))
+                    else:
+                        self.fn_cert_names[d.name] = None
                 if d.generics:
                     # a generic function has no single signature: it is checked
                     # once per concrete instantiation (monomorphization)
@@ -1686,12 +1732,26 @@ class Checker:
             bt = self.infer(e.base, env)
             if bt.is_array:
                 raise XLError("field access on an array; index it first")
-            if bt.base not in self.structs:
-                raise XLError(f"field access on non-struct {bt}")
-            fields = self.structs[bt.base]
-            if e.name not in fields:
-                raise XLError(f"{bt.base} has no field {e.name!r}")
-            t = fields[e.name]
+            if bt.base in ("view1d_f32", "view1d_f64"):
+                vfields = {"len": Type("usize"), "stride": Type("i64")}
+                if e.name not in vfields:
+                    raise XLError(f"{bt.base} has no field {e.name!r}")
+                t = vfields[e.name]
+            elif bt.base in ("view2d_f32", "view2d_f64"):
+                vfields = {
+                    "rows": Type("usize"), "cols": Type("usize"),
+                    "row_stride": Type("i64"), "col_stride": Type("i64"),
+                }
+                if e.name not in vfields:
+                    raise XLError(f"{bt.base} has no field {e.name!r}")
+                t = vfields[e.name]
+            else:
+                if bt.base not in self.structs:
+                    raise XLError(f"field access on non-struct {bt}")
+                fields = self.structs[bt.base]
+                if e.name not in fields:
+                    raise XLError(f"{bt.base} has no field {e.name!r}")
+                t = fields[e.name]
         elif isinstance(e, Index):
             bt = self.infer(e.base, env)
             if is_str(bt):
@@ -1885,6 +1945,133 @@ class Checker:
                 raise XLError("f32_to_bf16: expected 1 arg")
             self.scalar(e.args[0], env, "f32_to_bf16")
             return Type("u16")
+        if e.name in ("dp4a_s8", "dp4a_u8s8"):
+            if n != 3:
+                raise XLError(f"{e.name}: expected 3 args (a, b, acc)")
+            for arg in e.args:
+                at = self.scalar(arg, env, e.name)
+                if not is_int(at):
+                    raise XLError(f"{e.name}: expected integer scalar, got {at}")
+            return Type("i32")
+        if e.name == "fitq2_hash_u32":
+            if n != 2:
+                raise XLError("fitq2_hash_u32: expected 2 args (state, lane)")
+            for arg in e.args:
+                at = self.scalar(arg, env, "fitq2_hash_u32")
+                if not is_int(at):
+                    raise XLError(f"fitq2_hash_u32: expected integer scalar, got {at}")
+            return Type("u32")
+        if e.name == "cert_eval":
+            if n != 2:
+                raise XLError("cert_eval: expected 2 args (cert_name, x)")
+            if not isinstance(e.args[0], StrLit):
+                raise XLError("cert_eval: first argument must be a string literal cert name")
+            xt = self.scalar(e.args[1], env, "cert_eval")
+            if not is_float(xt):
+                raise XLError(f"cert_eval: expected f32 or f64 argument, got {xt}")
+            self.used_certs.add(safe_cert_symbol(e.args[0].value))
+            return Type(xt.base)
+        if e.name == "view1d_make":
+            if n != 3:
+                raise XLError("view1d_make: expected 3 args (arr, len, stride)")
+            at = self.infer(e.args[0], env)
+            if not (at.is_array or at.ptr) or at.base not in ("f32", "f64"):
+                raise XLError(f"view1d_make: expected f32/f64 array or ptr, got {at}")
+            lt = self.scalar(e.args[1], env, "view1d_make")
+            st = self.scalar(e.args[2], env, "view1d_make")
+            if not is_int(lt) or not is_int(st):
+                raise XLError("view1d_make: len and stride must be integers")
+            return Type(f"view1d_{at.base}")
+        if e.name == "view1d_slice":
+            if n != 5:
+                raise XLError("view1d_slice: expected 5 args (v, start, len, step, out)")
+            vt = self.infer(e.args[0], env)
+            if vt.base not in ("view1d_f32", "view1d_f64") or vt.ptr or vt.is_array:
+                raise XLError(f"view1d_slice: expected view1d<f32|f64>, got {vt}")
+            for ix in (1, 2, 3):
+                it = self.scalar(e.args[ix], env, "view1d_slice")
+                if not is_int(it):
+                    raise XLError("view1d_slice: start, len, step must be integers")
+            ot = self.infer(e.args[4], env)
+            if ot.base != vt.base or not ot.ptr or ot.is_array:
+                raise XLError(f"view1d_slice: out must be &{vt.base}, got {ot}")
+            return Type("i32")
+        if e.name == "view1d_get":
+            if n != 2:
+                raise XLError("view1d_get: expected 2 args (v, i)")
+            vt = self.infer(e.args[0], env)
+            if vt.base not in ("view1d_f32", "view1d_f64") or vt.ptr or vt.is_array:
+                raise XLError(f"view1d_get: expected view1d<f32|f64>, got {vt}")
+            it = self.scalar(e.args[1], env, "view1d_get")
+            if not is_int(it):
+                raise XLError("view1d_get: index must be an integer")
+            return Type("f64" if vt.base.endswith("f64") else "f32")
+        if e.name == "view1d_set":
+            if n != 3:
+                raise XLError("view1d_set: expected 3 args (v, i, val)")
+            vt = self.infer(e.args[0], env)
+            if vt.base not in ("view1d_f32", "view1d_f64") or vt.ptr or vt.is_array:
+                raise XLError(f"view1d_set: expected view1d<f32|f64>, got {vt}")
+            it = self.scalar(e.args[1], env, "view1d_set")
+            if not is_int(it):
+                raise XLError("view1d_set: index must be an integer")
+            self.scalar(e.args[2], env, "view1d_set")
+            return Type("void")
+        if e.name == "view2d_make":
+            if n != 5:
+                raise XLError("view2d_make: expected 5 args (arr, rows, cols, rstride, cstride)")
+            at = self.infer(e.args[0], env)
+            if not (at.is_array or at.ptr) or at.base not in ("f32", "f64"):
+                raise XLError(f"view2d_make: expected f32/f64 array or ptr, got {at}")
+            for ix in (1, 2, 3, 4):
+                it = self.scalar(e.args[ix], env, "view2d_make")
+                if not is_int(it):
+                    raise XLError("view2d_make: rows, cols, and strides must be integers")
+            return Type(f"view2d_{at.base}")
+        if e.name == "view2d_transpose":
+            if n != 1:
+                raise XLError("view2d_transpose: expected 1 arg (v)")
+            vt = self.infer(e.args[0], env)
+            if vt.base not in ("view2d_f32", "view2d_f64") or vt.ptr or vt.is_array:
+                raise XLError(f"view2d_transpose: expected view2d<f32|f64>, got {vt}")
+            return Type(vt.base)
+        if e.name == "view2d_subview":
+            if n != 6:
+                raise XLError("view2d_subview: expected 6 args (v, r0, c0, rows, cols, out)")
+            vt = self.infer(e.args[0], env)
+            if vt.base not in ("view2d_f32", "view2d_f64") or vt.ptr or vt.is_array:
+                raise XLError(f"view2d_subview: expected view2d<f32|f64>, got {vt}")
+            for ix in (1, 2, 3, 4):
+                it = self.scalar(e.args[ix], env, "view2d_subview")
+                if not is_int(it):
+                    raise XLError("view2d_subview: r0, c0, rows, cols must be integers")
+            ot = self.infer(e.args[5], env)
+            if ot.base != vt.base or not ot.ptr or ot.is_array:
+                raise XLError(f"view2d_subview: out must be &{vt.base}, got {ot}")
+            return Type("i32")
+        if e.name == "view2d_get":
+            if n != 3:
+                raise XLError("view2d_get: expected 3 args (v, r, c)")
+            vt = self.infer(e.args[0], env)
+            if vt.base not in ("view2d_f32", "view2d_f64") or vt.ptr or vt.is_array:
+                raise XLError(f"view2d_get: expected view2d<f32|f64>, got {vt}")
+            for ix in (1, 2):
+                it = self.scalar(e.args[ix], env, "view2d_get")
+                if not is_int(it):
+                    raise XLError("view2d_get: r and c must be integers")
+            return Type("f64" if vt.base.endswith("f64") else "f32")
+        if e.name == "view2d_set":
+            if n != 4:
+                raise XLError("view2d_set: expected 4 args (v, r, c, val)")
+            vt = self.infer(e.args[0], env)
+            if vt.base not in ("view2d_f32", "view2d_f64") or vt.ptr or vt.is_array:
+                raise XLError(f"view2d_set: expected view2d<f32|f64>, got {vt}")
+            for ix in (1, 2):
+                it = self.scalar(e.args[ix], env, "view2d_set")
+                if not is_int(it):
+                    raise XLError("view2d_set: r and c must be integers")
+            self.scalar(e.args[3], env, "view2d_set")
+            return Type("void")
         if e.name in ("warp_reduce_sum_f32", "warp_reduce_max_f32"):
             if n != 1:
                 raise XLError(f"{e.name}: expected 1 arg")
@@ -2368,6 +2555,8 @@ class Codegen:
                '#include "xl_runtime.h"']
         if self.simd:
             out.extend(SIMD_PREAMBLE)
+        if getattr(self, "certs", None):
+            out.append(emit_cert_c(self.certs, cuda=False))
         out.append("")
         # record types first: parameters, returns and locals may use them
         for d in self.prog.decls:
@@ -4348,6 +4537,46 @@ class Codegen:
             return f"xl_bf16_to_f32((uint16_t)({args[0]}))"
         if n == "f32_to_bf16":
             return f"xl_f32_to_bf16((float)({args[0]}))"
+        if n in ("dp4a_s8", "dp4a_u8s8"):
+            return f"xl_{n}((uint32_t)({args[0]}), (uint32_t)({args[1]}), (int32_t)({args[2]}))"
+        if n == "fitq2_hash_u32":
+            return f"xl_fitq2_hash_u32((uint32_t)({args[0]}), (uint32_t)({args[1]}))"
+        if n == "cert_eval":
+            sym = safe_cert_symbol(e.args[0].value)
+            sfx = "f64" if (e.args[1].ty is not None and e.args[1].ty.base == "f64") else "f32"
+            ct = "double" if sfx == "f64" else "float"
+            return f"xl_cert_eval_{sym}_{sfx}(({ct})({args[1]}))"
+        if n == "view1d_make":
+            elem = "f64" if (e.args[0].ty is not None and e.args[0].ty.base == "f64") else "f32"
+            return f"xl_view1d_{elem}_make({args[0]}, (size_t)({args[1]}), (ptrdiff_t)({args[2]}))"
+        if n == "view1d_slice":
+            vb = e.args[0].ty.base if e.args[0].ty is not None else "view1d_f32"
+            return f"xl_{vb}_slice({args[0]}, (size_t)({args[1]}), (size_t)({args[2]}), (ptrdiff_t)({args[3]}), {args[4]})"
+        if n == "view1d_get":
+            vb = e.args[0].ty.base if e.args[0].ty is not None else "view1d_f32"
+            return f"xl_{vb}_get({args[0]}, (size_t)({args[1]}))"
+        if n == "view1d_set":
+            vb = e.args[0].ty.base if e.args[0].ty is not None else "view1d_f32"
+            ct = "double" if vb.endswith("f64") else "float"
+            return f"xl_{vb}_set({args[0]}, (size_t)({args[1]}), ({ct})({args[2]}))"
+        if n == "view2d_make":
+            elem = "f64" if (e.args[0].ty is not None and e.args[0].ty.base == "f64") else "f32"
+            return (f"xl_view2d_{elem}_make({args[0]}, (size_t)({args[1]}), (size_t)({args[2]}), "
+                    f"(ptrdiff_t)({args[3]}), (ptrdiff_t)({args[4]}))")
+        if n == "view2d_transpose":
+            vb = e.args[0].ty.base if e.args[0].ty is not None else "view2d_f32"
+            return f"xl_{vb}_transpose({args[0]})"
+        if n == "view2d_subview":
+            vb = e.args[0].ty.base if e.args[0].ty is not None else "view2d_f32"
+            return (f"xl_{vb}_subview({args[0]}, (size_t)({args[1]}), (size_t)({args[2]}), "
+                    f"(size_t)({args[3]}), (size_t)({args[4]}), {args[5]})")
+        if n == "view2d_get":
+            vb = e.args[0].ty.base if e.args[0].ty is not None else "view2d_f32"
+            return f"xl_{vb}_get({args[0]}, (size_t)({args[1]}), (size_t)({args[2]}))"
+        if n == "view2d_set":
+            vb = e.args[0].ty.base if e.args[0].ty is not None else "view2d_f32"
+            ct = "double" if vb.endswith("f64") else "float"
+            return f"xl_{vb}_set({args[0]}, (size_t)({args[1]}), (size_t)({args[2]}), ({ct})({args[3]}))"
         if n in ("warp_reduce_sum_f32", "warp_reduce_max_f32"):
             return f"xl_{n}((float)({args[0]}))"
         if n == "warp_reduce_sum_f64":
@@ -4611,6 +4840,57 @@ WASM_PREAMBLE = [
     "static inline float xl_warp_reduce_sum_f32(float v) { return v; }",
     "static inline float xl_warp_reduce_max_f32(float v) { return v; }",
     "static inline double xl_warp_reduce_sum_f64(double v) { return v; }",
+    "/* FITQ 2.0 / EXL3 dp4a & frozen hash helpers (freestanding) */",
+    "static inline int32_t xl_dp4a_s8(uint32_t a, uint32_t b, int32_t acc) {",
+    "    int32_t sum = acc;",
+    "    for (int k = 0; k < 4; ++k) {",
+    "        uint32_t ba = (a >> (k * 8)) & 0xFFu;",
+    "        uint32_t bb = (b >> (k * 8)) & 0xFFu;",
+    "        int32_t sa = (ba >= 128u) ? ((int32_t)ba - 256) : (int32_t)ba;",
+    "        int32_t sb = (bb >= 128u) ? ((int32_t)bb - 256) : (int32_t)bb;",
+    "        sum += sa * sb;",
+    "    }",
+    "    return sum;",
+    "}",
+    "static inline int32_t xl_dp4a_u8s8(uint32_t a, uint32_t b, int32_t acc) {",
+    "    int32_t sum = acc;",
+    "    for (int k = 0; k < 4; ++k) {",
+    "        int32_t ua = (int32_t)((a >> (k * 8)) & 0xFFu);",
+    "        uint32_t bb = (b >> (k * 8)) & 0xFFu;",
+    "        int32_t sb = (bb >= 128u) ? ((int32_t)bb - 256) : (int32_t)bb;",
+    "        sum += ua * sb;",
+    "    }",
+    "    return sum;",
+    "}",
+    "static inline uint32_t xl_fitq2_hash_u32(uint32_t st, uint32_t lane) {",
+    "    static const uint32_t k0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};",
+    "    static const uint32_t k1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};",
+    "    uint32_t ph = lane & 3u;",
+    "    return (lane & 4u) ? (st * k1[ph]) : (st * k0[ph]);",
+    "}",
+    "/* dynamic & strided views (freestanding, 0 imports) */",
+    "typedef struct { float *data; size_t len; ptrdiff_t stride; } xl_view1d_f32;",
+    "typedef struct { float *data; size_t rows; size_t cols; ptrdiff_t row_stride; ptrdiff_t col_stride; } xl_view2d_f32;",
+    "static inline xl_view1d_f32 xl_view1d_f32_make(float *data, size_t len, ptrdiff_t stride) { xl_view1d_f32 v = {data, len, stride}; return v; }",
+    "static inline int xl_view1d_f32_slice(xl_view1d_f32 src, size_t start, size_t len, ptrdiff_t step, xl_view1d_f32 *out) { if (!out || step == 0) return -1; if (len == 0) { out->data = src.data; out->len = 0; out->stride = src.stride * step; return 0; } if (start >= src.len) return -1; ptrdiff_t last = (ptrdiff_t)start + (ptrdiff_t)(len - 1) * step; if (last < 0 || (size_t)last >= src.len) return -1; out->data = src.data + (ptrdiff_t)start * src.stride; out->len = len; out->stride = src.stride * step; return 0; }",
+    "static inline float xl_view1d_f32_get(xl_view1d_f32 v, size_t i) { return v.data[(ptrdiff_t)i * v.stride]; }",
+    "static inline void xl_view1d_f32_set(xl_view1d_f32 v, size_t i, float val) { v.data[(ptrdiff_t)i * v.stride] = val; }",
+    "static inline xl_view2d_f32 xl_view2d_f32_make(float *data, size_t rows, size_t cols, ptrdiff_t rs, ptrdiff_t cs) { xl_view2d_f32 v = {data, rows, cols, rs, cs}; return v; }",
+    "static inline xl_view2d_f32 xl_view2d_f32_transpose(xl_view2d_f32 v) { xl_view2d_f32 t = {v.data, v.cols, v.rows, v.col_stride, v.row_stride}; return t; }",
+    "static inline int xl_view2d_f32_subview(xl_view2d_f32 src, size_t r0, size_t c0, size_t rows, size_t cols, xl_view2d_f32 *out) { if (!out || r0 + rows > src.rows || c0 + cols > src.cols) return -1; out->data = src.data + (ptrdiff_t)r0 * src.row_stride + (ptrdiff_t)c0 * src.col_stride; out->rows = rows; out->cols = cols; out->row_stride = src.row_stride; out->col_stride = src.col_stride; return 0; }",
+    "static inline float xl_view2d_f32_get(xl_view2d_f32 v, size_t r, size_t c) { return v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride]; }",
+    "static inline void xl_view2d_f32_set(xl_view2d_f32 v, size_t r, size_t c, float val) { v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride] = val; }",
+    "typedef struct { double *data; size_t len; ptrdiff_t stride; } xl_view1d_f64;",
+    "typedef struct { double *data; size_t rows; size_t cols; ptrdiff_t row_stride; ptrdiff_t col_stride; } xl_view2d_f64;",
+    "static inline xl_view1d_f64 xl_view1d_f64_make(double *data, size_t len, ptrdiff_t stride) { xl_view1d_f64 v = {data, len, stride}; return v; }",
+    "static inline int xl_view1d_f64_slice(xl_view1d_f64 src, size_t start, size_t len, ptrdiff_t step, xl_view1d_f64 *out) { if (!out || step == 0) return -1; if (len == 0) { out->data = src.data; out->len = 0; out->stride = src.stride * step; return 0; } if (start >= src.len) return -1; ptrdiff_t last = (ptrdiff_t)start + (ptrdiff_t)(len - 1) * step; if (last < 0 || (size_t)last >= src.len) return -1; out->data = src.data + (ptrdiff_t)start * src.stride; out->len = len; out->stride = src.stride * step; return 0; }",
+    "static inline double xl_view1d_f64_get(xl_view1d_f64 v, size_t i) { return v.data[(ptrdiff_t)i * v.stride]; }",
+    "static inline void xl_view1d_f64_set(xl_view1d_f64 v, size_t i, double val) { v.data[(ptrdiff_t)i * v.stride] = val; }",
+    "static inline xl_view2d_f64 xl_view2d_f64_make(double *data, size_t rows, size_t cols, ptrdiff_t rs, ptrdiff_t cs) { xl_view2d_f64 v = {data, rows, cols, rs, cs}; return v; }",
+    "static inline xl_view2d_f64 xl_view2d_f64_transpose(xl_view2d_f64 v) { xl_view2d_f64 t = {v.data, v.cols, v.rows, v.col_stride, v.row_stride}; return t; }",
+    "static inline int xl_view2d_f64_subview(xl_view2d_f64 src, size_t r0, size_t c0, size_t rows, size_t cols, xl_view2d_f64 *out) { if (!out || r0 + rows > src.rows || c0 + cols > src.cols) return -1; out->data = src.data + (ptrdiff_t)r0 * src.row_stride + (ptrdiff_t)c0 * src.col_stride; out->rows = rows; out->cols = cols; out->row_stride = src.row_stride; out->col_stride = src.col_stride; return 0; }",
+    "static inline double xl_view2d_f64_get(xl_view2d_f64 v, size_t r, size_t c) { return v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride]; }",
+    "static inline void xl_view2d_f64_set(xl_view2d_f64 v, size_t r, size_t c, double val) { v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride] = val; }",
     "",
 ]
 
@@ -4641,6 +4921,8 @@ class WasmCodegen(Codegen):
                 fns.extend(self.gen_fn(d))
                 fns.append("")
         out = list(WASM_PREAMBLE)
+        if getattr(self, "certs", None):
+            out.append(emit_cert_c(self.certs, cuda=False))
         for d in self.prog.decls:
             if isinstance(d, StructDecl):
                 out.extend(self.gen_struct(d))
@@ -4730,45 +5012,49 @@ def _read_uleb128(data: bytes, pos: int) -> tuple[int, int]:
 
 def verify_wasm_zero_imports(wasm_bytes: bytes) -> dict[str, Any]:
     """Parse a WASM binary and verify magic/version, imports == 0, exports, SIMD128."""
-    if len(wasm_bytes) < 8 or wasm_bytes[:4] != b"\x00asm":
-        raise XLError("invalid WASM binary: missing \\0asm magic")
-    version = int.from_bytes(wasm_bytes[4:8], "little")
-    if version != 1:
-        raise XLError(f"unsupported WASM version {version}")
-    pos = 8
-    imports = 0
-    exports: list[str] = []
-    has_simd128 = False
-    while pos < len(wasm_bytes):
-        sec_id = wasm_bytes[pos]
-        pos += 1
-        sec_size, pos = _read_uleb128(wasm_bytes, pos)
-        sec_end = pos + sec_size
-        if sec_id == 2:  # import section
-            cnt, _ = _read_uleb128(wasm_bytes, pos)
-            imports += cnt
-        elif sec_id == 7:  # export section
-            cnt, ep = _read_uleb128(wasm_bytes, pos)
-            for _ in range(cnt):
-                nlen, ep = _read_uleb128(wasm_bytes, ep)
-                exports.append(wasm_bytes[ep:ep + nlen].decode("utf-8", errors="replace"))
-                ep += nlen + 1  # kind byte
-                _, ep = _read_uleb128(wasm_bytes, ep)  # index
-        elif sec_id == 10:  # code section
-            if b"\xfd" in wasm_bytes[pos:sec_end]:
-                has_simd128 = True
-        pos = sec_end
-    return {
-        "bytes": len(wasm_bytes),
-        "version": version,
-        "imports": imports,
-        "exports": exports,
-        "has_simd128": has_simd128,
-    }
+    return _verify_wasm_zero_imports(wasm_bytes, error_cls=XLError)
+
+
+def has_wasm_toolchain(clang: str = "clang") -> tuple[bool, str]:
+    """Return (available, detail) for freestanding wasm32 -msimd128 linking."""
+    return _has_wasm_toolchain(clang=clang)
+
+
+def _validate_program_certs(
+    ck: Checker,
+    certs: Optional[list[dict[str, Any]]],
+    *,
+    require_if_used: bool = False,
+) -> list[dict[str, Any]]:
+    verified: list[dict[str, Any]] = []
+    by_sym: dict[str, dict[str, Any]] = {}
+    if certs:
+        for raw in certs:
+            vc = verify_cert_payload(raw, error_cls=XLError)
+            sym = safe_cert_symbol(vc["name"])
+            if sym in by_sym:
+                raise XLError(f"duplicate certificate name {vc['name']!r}")
+            by_sym[sym] = vc
+            verified.append(vc)
+    has_cert_attr = bool(ck.fn_cert_names)
+    has_cert_eval = bool(ck.used_certs)
+    if require_if_used and (has_cert_attr or has_cert_eval) and not verified:
+        raise XLError("@certified / cert_eval requires at least one verified --cert-json")
+    if verified or require_if_used:
+        for sym in sorted(ck.used_certs):
+            if sym not in by_sym:
+                raise XLError(f"missing verified --cert-json for certificate {sym!r}")
+    return verified
 
 
 def _manifest_entries(prog: Program, ck: Checker, cg: Codegen,
-                      target: str = "c") -> list[dict[str, Any]]:
+                      target: str = "c",
+                      certs: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
+    cert_map: dict[str, dict[str, Any]] = {}
+    if certs:
+        for raw in certs:
+            vc = verify_cert_payload(raw, error_cls=XLError)
+            cert_map[safe_cert_symbol(vc["name"])] = vc
     manifest = []
 
     def entry(name: str, params: list[tuple[str, Type]], ret: Type,
@@ -4799,6 +5085,21 @@ def _manifest_entries(prog: Program, ck: Checker, cg: Codegen,
             e["kulisch"] = True
         if "pure" in d.attrs:
             e["pure"] = True
+        if "certified" in d.attrs and cert_map:
+            cname = ck.fn_cert_names.get(d.name)
+            if cname is not None:
+                vc = cert_map[safe_cert_symbol(cname)]
+            elif len(cert_map) == 1:
+                vc = next(iter(cert_map.values()))
+            else:
+                vc = None
+            if vc is not None:
+                e["certified"] = {
+                    "name": vc["name"],
+                    "sha256": vc["sha256"],
+                    "sup_bound": vc["sup_bound"],
+                    "domain": vc["domain"],
+                }
         return e
 
     for d in prog.decls:
@@ -4818,48 +5119,62 @@ def _manifest_entries(prog: Program, ck: Checker, cg: Codegen,
 # Driver
 # --------------------------------------------------------------------------
 
-def generate(prog: Program) -> tuple[str, list[dict[str, Any]]]:
+def generate(prog: Program, *,
+             certs: Optional[list[dict[str, Any]]] = None,
+             require_certs: bool = False) -> tuple[str, list[dict[str, Any]]]:
     """Check a merged program, emit one C translation unit and its manifest."""
     ck = Checker(prog)
     ck.check()
+    verified = _validate_program_certs(ck, certs, require_if_used=require_certs)
     c = Codegen(prog, ck)
+    c.certs = verified
     code = c.generate()
-    return code, _manifest_entries(prog, ck, c, target="c")
+    return code, _manifest_entries(prog, ck, c, target="c", certs=verified)
 
 
-def generate_wasm(prog: Program) -> tuple[str, list[dict[str, Any]]]:
+def generate_wasm(prog: Program, *,
+                  certs: Optional[list[dict[str, Any]]] = None,
+                  require_certs: bool = False) -> tuple[str, list[dict[str, Any]]]:
     """Check a merged program and emit freestanding 0-import WASM32 SIMD128 C99."""
     ck = Checker(prog)
     ck.check()
+    verified = _validate_program_certs(ck, certs, require_if_used=require_certs)
     c = WasmCodegen(prog, ck)
+    c.certs = verified
     code = c.generate()
-    return code, _manifest_entries(prog, ck, c, target="wasm")
+    return code, _manifest_entries(prog, ck, c, target="wasm", certs=verified)
 
 
-def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
+def compile_source(src: str, *,
+                   certs: Optional[list[dict[str, Any]]] = None,
+                   require_certs: bool = False) -> tuple[str, list[dict[str, Any]]]:
     prog = Parser(lex(src)).parse()
     for d in prog.decls:
         if isinstance(d, Import):
             raise XLError("import needs a file to resolve against: compile the file",
                           d.line, d.col)
-    return generate(prog)
+    return generate(prog, certs=certs, require_certs=require_certs)
 
 
-def compile_wasm_source(src: str) -> tuple[str, list[dict[str, Any]]]:
+def compile_wasm_source(src: str, *,
+                        certs: Optional[list[dict[str, Any]]] = None,
+                        require_certs: bool = False) -> tuple[str, list[dict[str, Any]]]:
     prog = Parser(lex(src)).parse()
     for d in prog.decls:
         if isinstance(d, Import):
             raise XLError("import needs a file to resolve against: compile the file",
                           d.line, d.col)
-    return generate_wasm(prog)
+    return generate_wasm(prog, certs=certs, require_certs=require_certs)
 
 
 def compile_wasm_binary(src: str, out_wasm: str, *, clang: str = "clang",
-                        extra_flags: tuple[str, ...] = ()) -> dict[str, Any]:
+                        extra_flags: tuple[str, ...] = (),
+                        certs: Optional[list[dict[str, Any]]] = None,
+                        require_certs: bool = False) -> dict[str, Any]:
     """Compile XL source -> freestanding wasm32 -msimd128 binary, assert imports == 0."""
     import subprocess
     import tempfile
-    c_code, manifest = compile_wasm_source(src)
+    c_code, manifest = compile_wasm_source(src, certs=certs, require_certs=require_certs)
     with tempfile.TemporaryDirectory() as tmp:
         c_path = os.path.join(tmp, "module.c")
         with open(c_path, "w", encoding="utf-8") as f:
@@ -4934,11 +5249,13 @@ def load_modules(root: str, sources: dict[str, str]) -> Program:
     return Program(decls)
 
 
-def compile_path(path: str) -> tuple[str, list[dict[str, Any]], dict[str, str]]:
+def compile_path(path: str, *,
+                 certs: Optional[list[dict[str, Any]]] = None,
+                 require_certs: bool = False) -> tuple[str, list[dict[str, Any]], dict[str, str]]:
     """Compile a .xl file and its imports. Returns C, manifest and sources."""
     sources: dict[str, str] = {}
     prog = load_modules(path, sources)
-    code, manifest = generate(prog)
+    code, manifest = generate(prog, certs=certs, require_certs=require_certs)
     return code, manifest, sources
 
 
@@ -4957,6 +5274,7 @@ def render_error(ex: XLError, src: Optional[str],
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    import tempfile
     ap = argparse.ArgumentParser(description="XL compiler")
     ap.add_argument("--version", action="version", version=f"xlc {__version__}")
     ap.add_argument("input")
@@ -4964,61 +5282,79 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--target", choices=["c", "wasm", "cuda", "wgsl", "all"], default="c")
     ap.add_argument("--host", action="store_true", help="cuda: emit host launchers")
     ap.add_argument("--cuda-graph", action="store_true", help="cuda: emit CUDA Graphs capture/replay wrappers")
-    ap.add_argument("--cert-json", help="kernel-forge Bernstein cert JSON to embed into emitted C99 (@certified)")
+    ap.add_argument("--cert-json", action="append", default=[],
+                    help="kernel-forge Bernstein cert JSON to verify and embed (repeatable)")
+    ap.add_argument("--from-superspear", action="store_true",
+                    help="treat input as a superspear ledger/AST JSON and lower to XL before compiling")
+    ap.add_argument("--spear-fast", action="store_true",
+                    help="superspear: select fastTree (when present) and emit @spear_fast")
+    ap.add_argument("--spear-n", type=int, default=256,
+                    help="superspear: static vector length N (default: 256)")
+    ap.add_argument("--emit-xl", help="superspear: optionally save lowered .xl source to this path")
     ap.add_argument("--manifest")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
     sources: dict[str, str] = {}
+    tmp_dir_obj = None
     try:
-        prog = load_modules(args.input, sources)
+        verified_certs = [load_and_verify_cert(p, error_cls=XLError) for p in args.cert_json]
+        input_path = args.input
+        spear_meta: Optional[dict[str, Any]] = None
+        if args.from_superspear:
+            with open(args.input, "r", encoding="utf-8") as sf:
+                payload = json.load(sf)
+            try:
+                xl_src, spear_meta = lower_superspear_to_xl(
+                    payload, fast=args.spear_fast, n=args.spear_n, spear_fast=args.spear_fast
+                )
+            except ValueError as vex:
+                raise XLError(f"--from-superspear: {vex}") from None
+            if args.emit_xl:
+                with open(args.emit_xl, "w", encoding="utf-8") as xf:
+                    xf.write(xl_src)
+                input_path = args.emit_xl
+            else:
+                tmp_dir_obj = tempfile.TemporaryDirectory(prefix="xl_spear_")
+                input_path = os.path.join(tmp_dir_obj.name, f"{spear_meta['fn_name']}.xl")
+                with open(input_path, "w", encoding="utf-8") as xf:
+                    xf.write(xl_src)
+
+        prog = load_modules(input_path, sources)
+        certs_arg = verified_certs or None
         if args.target == "c":
-            code, manifest = generate(prog)
-            if args.cert_json:
-                with open(args.cert_json, "r", encoding="utf-8") as cf:
-                    cert = json.load(cf)
-                sha = str(cert["sha256"])
-                if len(sha) != 64:
-                    raise XLError(f"--cert-json: invalid sha256 length {len(sha)}")
-                nm = str(cert["name"]).upper().replace("-", "_")
-                dom = cert["domain"]
-                hdr = "\n".join([
-                    f"/* @certified via kernel-forge ({cert.get('schema', 'bernstein_cert')}) */",
-                    f'#define XL_CERT_{nm}_SHA256 "{sha}"',
-                    f"#define XL_CERT_{nm}_SUP_BOUND {repr(float(cert['sup_bound']))}",
-                    f"#define XL_CERT_{nm}_DOMAIN_LO {repr(float(dom[0]))}",
-                    f"#define XL_CERT_{nm}_DOMAIN_HI {repr(float(dom[1]))}",
-                    "",
-                ])
-                code = hdr + code
-                manifest_cert = {"name": cert["name"], "sha256": sha, "sup_bound": float(cert["sup_bound"]), "domain": dom}
-                for entry in manifest:
-                    entry["certified"] = manifest_cert
+            code, manifest = generate(prog, certs=certs_arg, require_certs=True)
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(code)
         elif args.target == "wasm":
             if args.output.endswith(".wasm"):
-                with open(args.input, "r", encoding="utf-8") as f:
+                with open(input_path, "r", encoding="utf-8") as f:
                     src = f.read()
-                info = compile_wasm_binary(src, args.output)
+                info = compile_wasm_binary(src, args.output, certs=certs_arg, require_certs=True)
                 manifest = info["manifest"]
             else:
-                code, manifest = generate_wasm(prog)
+                code, manifest = generate_wasm(prog, certs=certs_arg, require_certs=True)
                 with open(args.output, "w", encoding="utf-8") as f:
                     f.write(code)
         elif args.target in ("cuda", "wgsl"):
             import xlc_gpu
+            # enforce strict required cert check for CLI
+            ck_tmp = Checker(prog)
+            ck_tmp.check()
+            _validate_program_certs(ck_tmp, certs_arg, require_if_used=True)
             code, manifest = xlc_gpu.compile_gpu_source(
-                target=args.target, host=args.host, cuda_graph=args.cuda_graph, path=args.input
+                target=args.target, host=args.host, cuda_graph=args.cuda_graph,
+                path=input_path, certs=certs_arg,
             )
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(code)
         else:  # all: args.output is an output directory
             import xlc_gpu
             os.makedirs(args.output, exist_ok=True)
-            stem = os.path.splitext(os.path.basename(args.input))[0]
-            c_code, c_man = generate(prog)
-            w_code, w_man = generate_wasm(prog)
+            stem = os.path.splitext(os.path.basename(input_path))[0]
+            c_code, c_man = generate(prog, certs=certs_arg, require_certs=True)
+            w_code, w_man = generate_wasm(prog, certs=certs_arg, require_certs=True)
             cu_code, cu_man = xlc_gpu.compile_gpu_source(
-                target="cuda", host=args.host, cuda_graph=args.cuda_graph, path=args.input
+                target="cuda", host=args.host, cuda_graph=args.cuda_graph,
+                path=input_path, certs=certs_arg,
             )
             with open(os.path.join(args.output, f"{stem}.c"), "w", encoding="utf-8") as f:
                 f.write(c_code)
@@ -5028,7 +5364,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f.write(cu_code)
             manifest = {"c": c_man, "wasm": w_man, "cuda": cu_man}
             try:
-                wgsl_code, wgsl_man = xlc_gpu.compile_gpu_source(target="wgsl", path=args.input)
+                wgsl_code, wgsl_man = xlc_gpu.compile_gpu_source(
+                    target="wgsl", path=input_path, certs=certs_arg,
+                )
                 with open(os.path.join(args.output, f"{stem}.wgsl"), "w", encoding="utf-8") as f:
                     f.write(wgsl_code)
                 manifest["wgsl"] = wgsl_man
@@ -5053,6 +5391,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except Exception as ex:  # never leak a traceback on bad input
         print(f"xlc: internal error: {type(ex).__name__}: {ex}", file=sys.stderr)
         return 2
+    finally:
+        if tmp_dir_obj is not None:
+            tmp_dir_obj.cleanup()
     n_k = len(manifest) if isinstance(manifest, list) else len(manifest.get("c", []))
     print(f"xlc: {args.input} -> {args.output} [{args.target}] ({n_k} exported kernels)")
     return 0

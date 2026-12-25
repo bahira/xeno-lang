@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="XL v1.4.2 compiler, 79-kernel suite, XL-TERNLOG vpternlogd/lop3, XPv4-ADAPTIVE, and fair benchmarks.">
-  <title>XL v1.4.2 — AI-Native Language Compiling to C99, AVX-512 &amp; CUDA</title>
+  <meta name="description" content="XL v1.7.0 compiler, 79-kernel suite, cryptographic @certified, dynamic view1d/view2d, superspear bridge, FITQ 2.0 dp4a, and 0-import WASM32 SIMD128 Playground.">
+  <title>XL v1.7.0 — AI-Native Language Compiling to C99, AVX-512, WASM32 &amp; CUDA</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
 :root {
@@ -410,14 +410,15 @@ footer a { color: var(--text-muted); }
   <main class="wrap" id="top">
     
 <section class="hero" style="margin-top:0">
-  <div class="eyebrow">XL v1.4.2 &middot; AI-Native Compiler &middot; C99 / AVX-512 / CUDA / WGSL</div>
+  <div class="eyebrow">XL v1.7.0 &middot; AI-Native Compiler &middot; C99 / AVX-512 / WASM32 / CUDA / WGSL</div>
   <h1>Compile Statically Shaped <span class="grad">AI Kernels</span> to Fast C99 &amp; Silicon</h1>
   <p class="hero-sub">
-    79-kernel parity suite, Hugging Face <code>tiny1m</code> KV-cache parity, runtime-dispatched <strong>XL-TERNLOG (M3)</strong> (<code>vpternlogd</code> / CUDA <code>lop3.b32</code> / WGSL),
-    <strong>XPv4-ADAPTIVE (M10)</strong>, and zero-dependency PostScript/OpenType compilers.
+    79-kernel parity suite, cryptographic <code>@certified</code> Bernstein proofs, dynamic strided <code>view1d</code>/<code>view2d</code>,
+    <code>--from-superspear</code> AST lowering, <strong>FITQ 2.0 <code>dp4a</code></strong>, <code>xl_lsp</code> v2, and zero-import freestanding <strong>WASM32 SIMD128</strong>.
   </p>
   <div class="cta-row">
-    <a class="btn btn-primary" href="https://pypi.org/project/xl-lang/">PyPI: xl-lang 1.4.2</a>
+    <a class="btn btn-primary" href="playground.html">Live WASM Playground</a>
+    <a class="btn" href="https://pypi.org/project/xl-lang/">PyPI: xl-lang 1.7.0</a>
     <a class="btn" href="xeno-stack.html">XENO Stack</a>
     <a class="btn" href="monetization_showcase.html">Showcase</a>
     <a class="btn" href="https://doi.org/10.5281/zenodo.25120894">DOI 25120894</a>
@@ -429,8 +430,8 @@ footer a { color: var(--text-muted); }
   <div class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">Python Test Suite</div>
-      <div class="kpi-val c2">133 / 133</div>
-      <div class="kpi-note"><code>verify_codex 31/31</code> &middot; 6/6 CI workflows green</div>
+      <div class="kpi-val c2">220 passed</div>
+      <div class="kpi-note"><code>verify_codex 31/31</code> &middot; <code>wasm32</code> 0-import gate</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">XL-TERNLOG (M3)</div>

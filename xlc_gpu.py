@@ -49,8 +49,9 @@ _PURE_BUILTINS = {
     "spear_fast_sigmoid", "spear_fast_tanh", "spear_fast_softplus",
     "spear_fast_mish", "spear_fast_normcdf", "spear_fast_swiglu", "ternlog_u32",
     "b243_pack5", "b243_unpack", "int4_pack2", "int4_lo", "int4_hi",
-    "bf16_to_f32", "f32_to_bf16",
+    "bf16_to_f32", "f32_to_bf16", "dp4a_s8", "dp4a_u8s8", "fitq2_hash_u32",
     "warp_reduce_sum_f32", "warp_reduce_max_f32", "warp_reduce_sum_f64",
+    "cert_eval",
 }
 
 _WGSL_MISSING_BUILTINS = {
@@ -429,6 +430,8 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             raise xlc.XLError(f"wgsl target: unsupported type {t.base!r}")
         return WGSL_TYPE[t.base]
 
+    certs: Optional[list[dict[str, Any]]] = None
+
     def generate(self) -> str:
         self._wg_globals: list[str] = []
         self._red = 0
@@ -452,8 +455,13 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             "fn xl_int4_hi(b: u32) -> i32 { let v = i32((b >> 4u) & 0xFu); return select(v, v - 16, v >= 8); }",
             "fn xl_bf16_to_f32(bits: u32) -> f32 { return bitcast<f32>(bits << 16u); }",
             "fn xl_f32_to_bf16(x: f32) -> u32 { let u = bitcast<u32>(x); if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) { return (u >> 16u) | 0x0040u; } return (u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u; }",
+            "fn xl_dp4a_s8(a: u32, b: u32, acc: i32) -> i32 { var s = acc; for (var k: u32 = 0u; k < 4u; k = k + 1u) { let sh = k * 8u; let ba = i32((a >> sh) & 0xFFu); let bb = i32((b >> sh) & 0xFFu); let sa = select(ba, ba - 256, ba >= 128); let sb = select(bb, bb - 256, bb >= 128); s = s + sa * sb; } return s; }",
+            "fn xl_dp4a_u8s8(a: u32, b: u32, acc: i32) -> i32 { var s = acc; for (var k: u32 = 0u; k < 4u; k = k + 1u) { let sh = k * 8u; let ua = i32((a >> sh) & 0xFFu); let bb = i32((b >> sh) & 0xFFu); let sb = select(bb, bb - 256, bb >= 128); s = s + ua * sb; } return s; }",
+            "fn xl_fitq2_hash_u32(st: u32, lane: u32) -> u32 { let ph = lane & 3u; var k = 0xA4B0A0D3u; if ((lane & 4u) == 0u) { if (ph == 1u) { k = 0x56A38BFBu; } else if (ph == 2u) { k = 0x67BC822Du; } else if (ph == 3u) { k = 0xED744423u; } } else { k = 0xCA260199u; if (ph == 1u) { k = 0xE0A3BAE7u; } else if (ph == 2u) { k = 0x30541CA5u; } else if (ph == 3u) { k = 0x6764AA37u; } } return st * k; }",
             "",
         ]
+        if self.certs:
+            header.append(xlc.emit_cert_wgsl(self.certs))
         fns: list[str] = []
         exported = [
             d for d in self.prog.decls
@@ -689,8 +697,13 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             ptr = getattr(self, "_ren", {}).get(ptr, ptr)
             return f"{ptr}[{off}]"
         if isinstance(e, xlc.Call):
-            args = [self.expr(a) for a in e.args]
             n = e.name
+            if n == "cert_eval":
+                if e.args[1].ty is not None and e.args[1].ty.base == "f64":
+                    raise xlc.XLError("wgsl target: cert_eval does not support f64")
+                sym = xlc.safe_cert_symbol(e.args[0].value)
+                return f"xl_cert_eval_{sym}_f32(f32({self.expr(e.args[1])}))"
+            args = [self.expr(a) for a in e.args]
             if n in ("fabs", "abs"):
                 return f"abs({args[0]})"
             if n == "fmax":
@@ -731,6 +744,10 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
                 return f"xl_bf16_to_f32(u32({args[0]}))"
             if n == "f32_to_bf16":
                 return f"xl_f32_to_bf16(f32({args[0]}))"
+            if n in ("dp4a_s8", "dp4a_u8s8"):
+                return f"xl_{n}(u32({args[0]}), u32({args[1]}), i32({args[2]}))"
+            if n == "fitq2_hash_u32":
+                return f"xl_fitq2_hash_u32(u32({args[0]}), u32({args[1]}))"
             if n in ("warp_reduce_sum_f32", "warp_reduce_max_f32"):
                 return f"({args[0]})"
             if n in _WGSL_MISSING_BUILTINS:
@@ -979,9 +996,47 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "  return xl_ternlog_u32(a, b, c, (uint32_t)IMM);",
             "#endif",
             "}",
+            "/* FITQ 2.0 / EXL3 dp4a & frozen hash helpers */",
+            "static __device__ __forceinline__ int32_t xl_dp4a_s8(uint32_t a, uint32_t b, int32_t acc) {",
+            "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610",
+            "  return __dp4a((int)a, (int)b, acc);",
+            "#else",
+            "  int32_t sum = acc;",
+            "  for (int k = 0; k < 4; ++k) {",
+            "    uint32_t ba = (a >> (k * 8)) & 0xFFu;",
+            "    uint32_t bb = (b >> (k * 8)) & 0xFFu;",
+            "    int32_t sa = (ba >= 128u) ? ((int32_t)ba - 256) : (int32_t)ba;",
+            "    int32_t sb = (bb >= 128u) ? ((int32_t)bb - 256) : (int32_t)bb;",
+            "    sum += sa * sb;",
+            "  }",
+            "  return sum;",
+            "#endif",
+            "}",
+            "static __device__ __forceinline__ int32_t xl_dp4a_u8s8(uint32_t a, uint32_t b, int32_t acc) {",
+            "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610",
+            "  return __dp4a((unsigned int)a, (int)b, acc);",
+            "#else",
+            "  int32_t sum = acc;",
+            "  for (int k = 0; k < 4; ++k) {",
+            "    int32_t ua = (int32_t)((a >> (k * 8)) & 0xFFu);",
+            "    uint32_t bb = (b >> (k * 8)) & 0xFFu;",
+            "    int32_t sb = (bb >= 128u) ? ((int32_t)bb - 256) : (int32_t)bb;",
+            "    sum += ua * sb;",
+            "  }",
+            "  return sum;",
+            "#endif",
+            "}",
+            "static __device__ __forceinline__ uint32_t xl_fitq2_hash_u32(uint32_t st, uint32_t lane) {",
+            "  const uint32_t k0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};",
+            "  const uint32_t k1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};",
+            "  uint32_t ph = lane & 3u;",
+            "  return (lane & 4u) ? (st * k1[ph]) : (st * k0[ph]);",
+            "}",
             "#endif",
             "",
         ]
+        if getattr(self, "certs", None):
+            out.append(xlc.emit_cert_c(self.certs, cuda=True))
         for d in self.prog.decls:
             if isinstance(d, xlc.StructDecl):
                 out.extend(self.gen_struct(d))
@@ -1506,7 +1561,13 @@ def emit_wgsl_reduce2pass(op: str = "sum", kernel_prefix: str = "xl_reduce2pass"
 # --------------------------------------------------------------------------
 
 def _build_gpu_manifest(prog: "xlc.Program", ck: "xlc.Checker", target: str,
-                        cuda_graph: bool = False) -> list[dict[str, Any]]:
+                        cuda_graph: bool = False,
+                        certs: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
+    cert_map: dict[str, dict[str, Any]] = {}
+    if certs:
+        for raw in certs:
+            vc = xlc.verify_cert_payload(raw, error_cls=xlc.XLError)
+            cert_map[xlc.safe_cert_symbol(vc["name"])] = vc
     manifest = []
     for d in prog.decls:
         if isinstance(d, xlc.Fn) and "export" in d.attrs and not d.generics:
@@ -1528,6 +1589,23 @@ def _build_gpu_manifest(prog: "xlc.Program", ck: "xlc.Checker", target: str,
                 entry["warp_reduce"] = int(ck.eval_const(d.attrs["warp_reduce"][0])) if d.attrs["warp_reduce"] else 32
             if "kulisch" in d.attrs:
                 entry["kulisch"] = True
+            if "pure" in d.attrs:
+                entry["pure"] = True
+            if "certified" in d.attrs and cert_map:
+                cname = ck.fn_cert_names.get(d.name)
+                if cname is not None:
+                    vc = cert_map[xlc.safe_cert_symbol(cname)]
+                elif len(cert_map) == 1:
+                    vc = next(iter(cert_map.values()))
+                else:
+                    vc = None
+                if vc is not None:
+                    entry["certified"] = {
+                        "name": vc["name"],
+                        "sha256": vc["sha256"],
+                        "sup_bound": vc["sup_bound"],
+                        "domain": vc["domain"],
+                    }
             if cuda_graph and target == "cuda":
                 entry["cuda_graph"] = True
             manifest.append(entry)
@@ -1542,6 +1620,7 @@ def compile_gpu_source(
     reduce2pass: Optional[str] = None,
     path: Optional[str] = None,
     source_dir: Optional[str] = None,
+    certs: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     sources: dict[str, str] = {}
     if path is not None:
@@ -1576,19 +1655,22 @@ def compile_gpu_source(
             prog = parsed
     ck = xlc.Checker(prog)
     ck.check()
+    verified_certs = xlc._validate_program_certs(ck, certs, require_if_used=False)
     if target == "wgsl":
         cg: xlc.Codegen = WGSLCodegen(prog, ck)
+        cg.certs = verified_certs
     elif target == "cuda":
         cg = CUDACodegen(prog, ck)
         cg.host = host
         cg.cuda_graph = cuda_graph
+        cg.certs = verified_certs
     else:
         raise xlc.XLError(f"unknown GPU target {target!r} (expected 'wgsl' or 'cuda')")
     code = cg.generate()
     if reduce2pass:
         r2p = emit_cuda_reduce2pass(reduce2pass) if target == "cuda" else emit_wgsl_reduce2pass(reduce2pass)
         code = code + "\n" + r2p
-    manifest = _build_gpu_manifest(prog, ck, target, cuda_graph=cuda_graph)
+    manifest = _build_gpu_manifest(prog, ck, target, cuda_graph=cuda_graph, certs=verified_certs)
     return code, manifest
 
 
@@ -1603,15 +1685,18 @@ def main(argv: list[str]) -> int:
                     help="cuda: also emit CUDA Graphs capture/replay/destroy wrappers")
     ap.add_argument("--reduce2pass", choices=["sum", "prod", "max", "min"], default=None,
                     help="also emit 2-pass cross-workgroup reduction kernels (issue #38)")
+    ap.add_argument("--cert-json", action="append", default=[],
+                    help="kernel-forge Bernstein cert JSON to verify and embed (repeatable)")
     ap.add_argument("--manifest")
     args = ap.parse_args(argv)
     if args.host and args.target != "cuda":
         raise xlc.XLError("--host is implemented for the cuda target only (the WebGPU host side would be JavaScript)")
     if args.cuda_graph and args.target != "cuda":
         raise xlc.XLError("--cuda-graph is implemented for the cuda target only")
+    certs = [xlc.load_and_verify_cert(p, error_cls=xlc.XLError) for p in args.cert_json]
     code, manifest = compile_gpu_source(
         target=args.target, host=args.host, cuda_graph=args.cuda_graph,
-        reduce2pass=args.reduce2pass, path=args.input,
+        reduce2pass=args.reduce2pass, path=args.input, certs=certs or None,
     )
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(code)

@@ -4,6 +4,24 @@ All notable changes to XL (Xeno-AI Language) are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] - 2026-12-25
+
+### Added
+- `xlc_core/` modular package (`wasm.py`, `certs.py`, `superspear.py`) packaged alongside `xlc`, `xlc_gpu`, and `xl_lsp` with zero breaking changes.
+- Cryptographic `@certified("name")` & `cert_eval("name", x)` (`xlc_core/certs.py`): enforces exact `kernel-forge` canonical SHA-256 verification (1-bit tamper rejection), rejects missing `--cert-json` in CLI, supports repeatable `--cert-json`, scopes manifest `certified` metadata strictly to `@certified` functions, and emits Horner polynomial evaluators across C99, WASM32, CUDA, and WGSL (all 6 hulls: `exp`, `erf`, `log1p`, `sqrt1p`, `tanh`, `gelu`).
+- First-class dynamic strided tensor views (`view1d<f32|f64>`, `view2d<f32|f64>`) in parser/checker/codegen, `runtime/xl_runtime.h`, and freestanding WASM32 (`view1d_make/slice/get/set`, `view2d_make/transpose/subview/get/set`, `.len/.stride/.rows/.cols/.row_stride/.col_stride`, `#43`).
+- `superspear -> xeno-lang` auto-lowering bridge (`bahira/xeno#73` / SSS #7): `xlc --from-superspear [--spear-fast] [--spear-n N] [--emit-xl path]` lowering `superspear` ledger/AST JSON with structural CSE across C99, WASM32, CUDA, and WGSL.
+- FITQ 2.0 / EXL3 support: `@packed("fitq2"|"exl3")`, `dp4a_s8`, `dp4a_u8s8` (CUDA `__dp4a` on `sm_61+` + zero-UB C99/WASM/WGSL), and `fitq2_hash_u32` (frozen `FITQ2_K0`/`FITQ2_K1` constants from `bahira/xeno`).
+- `xl_lsp.py` v2: multi-file `import` diagnostics for unsaved buffers, `textDocument/hover`, `textDocument/completion` (`@` attributes, types, builtins, symbols), `textDocument/definition`, and `textDocument/documentSymbol`.
+- Live zero-import WASM32 SIMD128 Playground (`docs/playground.html` + `docs/assets/xl_unified.wasm`).
+- Consolidated post-`v1.6.0` additions: `@pure`/`@soa` attributes, BMC/shrinker/SimDisk/zero-alloc proof suite (`tools/verify_suite.py`, `c9e083f`), universal DGX Spark / Colab T4 suite & notebook (`928045e`), `@packed`/`@warp_reduce`/`@kulisch`/CUDA Graphs/`wasm32 -msimd128` (`c759220`), 2-pass cross-block `sum/prod/max/min` reductions (`#38`), `XVM v6`/XOLAP/B243 kernels (`7122081`), cross-ecosystem synergy bench (`8817221`).
+
+### Fixed
+- `tools/verify_suite.py`: fixed latent `TypeError: object of type 'int' has no len()` on `info["imports"]` once `wasm-ld` is installed; regenerated `docs/receipts/blood_synergies_proof.json` with `wasm_bin_checked: true`.
+- `notebooks/models_xl.py`: accumulated `rmsnorm`/`rmsnorm_hd` variance in `f64` and used exact `exp()` in attention/SwiGLU to eliminate multi-layer drift; added `smollm2-30` 30-layer GQA self-test (T4 hardware re-run for `#36` still pending).
+- CI hardening (`.github/workflows/ci.yml`, `gpu-codegen.yml`, `publish.yml`): replaced static test loop with full `pytest -q tests` covering 100% of test suites, added dedicated `wasm32-simd128` CI gate (`clang` + `lld` + Node 22 + `XL_REQUIRE_WASM=1`), upgraded CUDA codegen CI to `nvidia/cuda:13.0.0-devel-ubuntu24.04` (`sm_75/80/90/121` + `compute_121` PTX), added `numpy`/`wasm-ld` skip guards for minimal local environments.
+- Synced `REPO_MANIFEST.json`, `README.md`, `docs/index.html`, and `xlc.__version__` to `1.7.0`.
+
 ## [1.6.0] - 2026-12-24
 
 ### Added & Fixed

@@ -2,9 +2,9 @@
   "name": "xeno-lang",
   "owner": "bahira",
   "visibility": "public",
-  "version": "1.4.2",
-  "role": "Statically shaped AI-native language compiling to C99 with SIMD and experimental CUDA/WGSL code generation",
-  "test_cmd": "python tests/test_xlc.py && python bench/verify_codex.py",
+  "version": "1.7.0",
+  "role": "Statically shaped AI-native language compiling to C99/AVX-512/WASM32/CUDA/WGSL with @certified proofs, strided views, superspear lowering, and FITQ 2.0 dp4a",
+  "test_cmd": "python tests/test_xlc.py && python -m pytest -q tests && python bench/verify_codex.py",
   "bench_cmd": "python bench/run_bench.py",
   "public_urls": {
     "github_pages": "https://bahira.github.io/xeno-lang/"

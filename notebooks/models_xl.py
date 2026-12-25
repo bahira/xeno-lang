@@ -145,17 +145,23 @@ const CK1: usize = CK - 1
 const W3: usize = 3 * D
 
 fn rmsnorm(out: f32[D], x: f32[D], w: f32[WT], off: usize) -> void {{
-  let s: f32 = 0.0
-  for d in 0..D {{ s += x[d] * x[d] }}
-  let rs: f32 = sqrt(s / f32(D) + EPS)
+  let s: f64 = 0.0
+  for d in 0..D {{
+    let xd: f64 = f64(x[d])
+    s += xd * xd
+  }}
+  let rs: f32 = f32(sqrt(s / f64(D) + f64(EPS)))
   for d in 0..D {{ out[d] = x[d] / rs * w[off + d] }}
 }}
 
 // RMSNorm of one head (LFM2 q/k norm): x at `xo`, weights at `off`, HD wide
 fn rmsnorm_hd<S: usize>(x: f32[S], xo: usize, w: f32[WT], off: usize) -> void {{
-  let s: f32 = 0.0
-  for d in 0..HD {{ s += x[xo + d] * x[xo + d] }}
-  let rs: f32 = sqrt(s / f32(HD) + EPS)
+  let s: f64 = 0.0
+  for d in 0..HD {{
+    let xd: f64 = f64(x[xo + d])
+    s += xd * xd
+  }}
+  let rs: f32 = f32(sqrt(s / f64(HD) + f64(EPS)))
   for d in 0..HD {{ x[xo + d] = x[xo + d] / rs * w[off + d] }}
 }}
 
@@ -201,7 +207,7 @@ fn attention(out: f32[D], q: f32[D], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV
     for t in 1..npos {{ if s[t] > mx {{ mx = s[t] }} }}
     let sum: f32 = 0.0
     for t in 0..npos {{
-      s[t] = exp_fast(s[t] - mx)
+      s[t] = exp(s[t] - mx)
       sum += s[t]
     }}
     for d in 0..HD {{
@@ -287,7 +293,7 @@ MLP_LAYER = """
   let u_{i}: f32[FF]
   matvec(g_{i}, w, {GATE}, n2_{i})
   matvec(u_{i}, w, {UP}, n2_{i})
-  for f in 0..FF {{ g_{i}[f] = g_{i}[f] / (1.0 + exp_fast(-g_{i}[f])) * u_{i}[f] }}
+  for f in 0..FF {{ g_{i}[f] = g_{i}[f] / (1.0 + exp(-g_{i}[f])) * u_{i}[f] }}
   let m_{i}: f32[D]
   matvec(m_{i}, w, {DOWN}, g_{i})
   for d in 0..D {{ h[d] += m_{i}[d] }}
@@ -713,7 +719,9 @@ def main() -> int:
               Config(name="lfm2-mixed", NL=4, layer_types=("conv", "attn", "conv", "attn"),
                      conv_k=3, qk_norm=True, SMAX=16),
               # > 20 layers: the unrolled per-layer names must not collide (n_2 + n2_0 was n20)
-              Config(name="deep-24", NL=24, D=16, NH=2, NKV=1, HD=8, FF=16, V=8, SMAX=4)):
+              Config(name="deep-24", NL=24, D=16, NH=2, NKV=1, HD=8, FF=16, V=8, SMAX=4),
+              # SmolLM2-style 30-layer GQA precision check (f64 rmsnorm + exact exp)
+              Config(name="smollm2-30", NL=30, D=32, NH=4, NKV=2, HD=8, FF=64, V=16, SMAX=8, theta=100000.0)):
         rc |= self_test(c)
     return rc
 

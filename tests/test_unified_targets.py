@@ -122,6 +122,11 @@ class TestUnifiedTargets(unittest.TestCase):
             lib_native = self._compile_cpu_so(drv, tmp, "cpu_native", ["-march=native", "-ffast-math"])
 
             # Compile real freestanding wasm32 -msimd128 binary (0 imports)
+            ok_wasm, why_wasm = xlc.has_wasm_toolchain()
+            if not ok_wasm:
+                if os.environ.get("XL_REQUIRE_WASM") == "1":
+                    self.fail(f"XL_REQUIRE_WASM=1 but WASM toolchain unavailable: {why_wasm}")
+                self.skipTest(f"WASM toolchain unavailable: {why_wasm}")
             wasm_path = os.path.join(tmp, "unified.wasm")
             winfo = xlc.compile_wasm_binary(src, wasm_path)
             self.assertEqual(winfo["imports"], 0)

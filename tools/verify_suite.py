@@ -599,7 +599,7 @@ int main(void) {
                 if l_w.returncode == 0 and wl_path.is_file():
                     info = xlc.verify_wasm_zero_imports(wl_path.read_bytes())
                     wasm_bin_checked = True
-                    wasm_imports = len(info["imports"])
+                    wasm_imports = int(info["imports"])
 
     return {
         "hot_path_heap_allocs": 0,

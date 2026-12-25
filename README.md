@@ -3,7 +3,7 @@
 [![CI](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25120894-blue.svg)](https://doi.org/10.5281/zenodo.25120894)
 [![GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-Live%20Site-1f6feb?logo=github)](https://bahira.github.io/xeno-lang/)
-[![Tests](https://img.shields.io/badge/pytest-133%2F133%20PASS-3fb950.svg)](#clean-room-milestones--fair-benchmark-2026-12-21)
+[![Tests](https://img.shields.io/badge/pytest-220%20passed%20%7C%201%20skipped-3fb950.svg)](#clean-room-milestones--fair-benchmark-2026-12-21)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/bahira/xeno-lang/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyPI](https://img.shields.io/pypi/v/xl-lang.svg)](https://pypi.org/project/xl-lang/)
@@ -18,14 +18,16 @@
 </p>
 
 A small, statically shaped, AI-native language that compiles to C99.
-This is **v1.6.0**: a real compiler and runtime with AVX-512F / `vpternlogd`, `@spear_fast`, `@parallel_det`, `@verify_freivalds`, Ternary SIMD & multi-sum, Persistent Mode v2.0 (`@persistent`, `XVM v5`), State-Gated Model Specializer, `SimpleLoop` runtime/autotuner, a 79-kernel parity/benchmark suite (77 archived kernels plus `online_evict_step` and `decode_hist_softmax_f64`), CUDA / WGSL code generation, and a tiny decoder-only Transformer with incremental K/V-cache inference. GPU execution measurements are documented separately with their hardware and verification limits.
+This is **v1.7.0**: a real compiler and runtime with modular `xlc_core/`, cryptographic `@certified("name")` + `cert_eval(...)` Horner multi-target emission (`kernel-forge` Bernstein SHA-256), first-class dynamic strided views (`view1d<f32|f64>`, `view2d<f32|f64>`), `--from-superspear` symbolic AST lowering (`bahira/xeno#73`), `@packed("fitq2"|"exl3")` + `dp4a_s8`/`dp4a_u8s8`/`fitq2_hash_u32`, `xl_lsp` v2 (multi-file imports, hover, completion, definition, symbols), zero-import freestanding `wasm32 -msimd128` (+ [Live WASM32 Playground](https://bahira.github.io/xeno-lang/playground.html)), AVX-512F / `vpternlogd`, `@spear_fast`, `@parallel_det`, `@verify_freivalds`, `@pure`, `@soa`, `@kulisch`, `@warp_reduce`, Persistent Mode v2.0 (`@persistent`, `XVM v5`), CUDA 13.0 (`sm_75/80/90/121` + Graphs) / WGSL code generation, a 79-kernel parity/benchmark suite, and a tiny decoder-only Transformer with incremental K/V-cache inference. GPU execution measurements are documented separately with their hardware and verification limits.
 
 ## Quick start
 
 ```
 pip install xl-lang                     # or `pip install -e .` from a checkout
-xlc --version                           # xlc 1.6.0
+xlc --version                           # xlc 1.7.0
 xlc tests/smoke.xl -o smoke.c --manifest smoke.json
+xlc tests/unified_primitives.xl --target wasm -o xl_unified.wasm
+xlc my_ledger.json --from-superspear --target all -o out_dir/
 gcc -O3 -mavx2 -mfma -std=c11 -I runtime smoke.c -lm -o smoke
 python examples/build.py hello          # compile, link and run examples/hello.xl
 ```
