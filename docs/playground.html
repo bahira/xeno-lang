@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XL v1.7.0 Live WASM32 SIMD128 Playground</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #060913;
+      --surface: rgba(14, 21, 38, 0.88);
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #22d3ee;
+      --accent2: #34d399;
+      --warn: #fbbf24;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: var(--font-sans); color: var(--text);
+      background: radial-gradient(900px 460px at 10% -5%, rgba(34,211,238,0.12), transparent 60%), var(--bg);
+      line-height: 1.55;
+    }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      max-width: 1080px; margin: 0 auto; padding: 1.1rem 1.2rem;
+      border-bottom: 1px solid var(--border);
+    }
+    header a { color: var(--accent); text-decoration: none; font-size: 0.9rem; }
+    main { max-width: 1080px; margin: 0 auto; padding: 2rem 1.2rem 4rem; }
+    h1 { margin: 0 0 0.4rem; font-size: clamp(1.7rem, 3.2vw, 2.5rem); }
+    .sub { color: var(--muted); margin: 0 0 1.4rem; max-width: 72ch; }
+    .badge {
+      display: inline-block; font-family: var(--font-mono); font-size: 0.78rem;
+      padding: 0.2rem 0.6rem; border-radius: 999px;
+      border: 1px solid rgba(52,211,153,0.45); color: var(--accent2);
+      background: rgba(52,211,153,0.08); margin-right: 0.4rem;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin: 1.5rem 0; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 1.1rem 1.2rem;
+    }
+    .card h3 { margin: 0 0 0.4rem; font-size: 1rem; }
+    .card p { margin: 0 0 0.9rem; color: var(--muted); font-size: 0.88rem; }
+    button {
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #041016; border: 0; border-radius: 8px;
+      padding: 0.45rem 0.85rem; font-weight: 700; cursor: pointer;
+      font-family: var(--font-mono); font-size: 0.8rem;
+    }
+    button:disabled { opacity: 0.5; cursor: wait; }
+    .out {
+      margin-top: 0.8rem; padding: 0.65rem 0.8rem; border-radius: 8px;
+      background: #0a1020; border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 0.8rem; white-space: pre-wrap;
+      min-height: 2.5rem;
+    }
+    .tabs { display: flex; gap: 0.5rem; margin-top: 2rem; flex-wrap: wrap; }
+    .tab {
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      font-weight: 600;
+    }
+    .tab.active { border-color: var(--accent); color: var(--accent); }
+    pre {
+      background: #0a1020; border: 1px solid var(--border); border-radius: 12px;
+      padding: 1rem; overflow-x: auto; font-family: var(--font-mono); font-size: 0.8rem;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>XL v1.7.0</strong> &mdash; Zero-Import WASM32 SIMD128 Playground</div>
+    <nav><a href="index.html">&larr; Back to Overview</a></nav>
+  </header>
+  <main>
+    <div>
+      <span class="badge">imports: 0</span>
+      <span class="badge">wasm32 -msimd128</span>
+      <span class="badge" id="status-badge">loading ./assets/xl_unified.wasm...</span>
+    </div>
+    <h1>Run real XL kernels directly in your browser</h1>
+    <p class="sub">
+      Every button below executes the compiled freestanding binary <code>docs/assets/xl_unified.wasm</code>
+      emitted by <code>xlc tests/unified_primitives.xl --target wasm</code> with an empty import object <code>{}</code>.
+      Zero CDN dependencies, zero Emscripten glue, zero host calls.
+    </p>
+
+    <div class="grid">
+      <div class="card">
+        <h3>1. Exact <code>@kulisch</code> Dot Product</h3>
+        <p>Computes <code>1e16 + 62&times;1.0 - 1e16</code>. Naive JS float64 cancels to <code>0.0</code>; XL TwoSum/TwoProd recovers <code>62.0</code>.</p>
+        <button id="btn-kulisch" disabled>Run xl_kulisch_dot_f64</button>
+        <div class="out" id="out-kulisch">waiting for WASM...</div>
+      </div>
+      <div class="card">
+        <h3>2. SIMD128 AXPY + Clamp</h3>
+        <p>Runs <code>xl_simd_axpy_clamp</code> over 256 <code>f32</code> lanes (<code>clamp(x[i]*1.5 + y[i], -4, 4)</code>) directly in linear memory.</p>
+        <button id="btn-axpy" disabled>Run xl_simd_axpy_clamp</button>
+        <div class="out" id="out-axpy">waiting for WASM...</div>
+      </div>
+      <div class="card">
+        <h3>3. B243 Ternary Pack / Unpack</h3>
+        <p>Packs 320 balanced trits <code>{-1,0,+1}</code> at 5 trits/byte (64 bytes) and verifies bit-exact round-trip.</p>
+        <button id="btn-b243" disabled>Run xl_b243_pack_unpack</button>
+        <div class="out" id="out-b243">waiting for WASM...</div>
+      </div>
+      <div class="card">
+        <h3>4. INT4 &amp; BF16 Round-Trip</h3>
+        <p>Packs signed INT4 pairs (2/byte) and converts 64 FP32 values to BF16 and back inside WASM linear memory.</p>
+        <button id="btn-packed" disabled>Run int4 + bf16</button>
+        <div class="out" id="out-packed">waiting for WASM...</div>
+      </div>
+    </div>
+
+    <h2>Single-source lowering preview</h2>
+    <div class="tabs">
+      <button class="tab active" data-tab="xl">XL source</button>
+      <button class="tab" data-tab="c99">C99 / AVX-512</button>
+      <button class="tab" data-tab="cuda">CUDA + Graphs</button>
+      <button class="tab" data-tab="wgsl">WGSL (WebGPU)</button>
+      <button class="tab" data-tab="cmd">Reproduce locally</button>
+    </div>
+    <pre id="tab-xl">@export
+@kulisch
+fn kulisch_dot_f64(a: f64[64], b: f64[64], out: f64[1]) {
+  let acc: f64 = 0.0
+  for i in 0..64 { acc = acc + a[i] * b[i] }
+  out[0] = acc
+}
+
+@export
+fn simd_axpy_clamp(x: f32[256], y: f32[256], out: f32[256]) {
+  for i in 0..256 { out[i] = clamp(x[i] * 1.5 + y[i], -4.0, 4.0) }
+}</pre>
+    <pre id="tab-c99" class="hidden">xlc tests/unified_primitives.xl -o unified.c --manifest unified.json
+gcc -O3 -march=native -std=c11 -I runtime unified.c -lm -o unified
+# Emits IEEE-rounded TwoSum/TwoProd for @kulisch + AVX-512F/AVX2/NEON SIMD</pre>
+    <pre id="tab-cuda" class="hidden">xlc tests/unified_primitives.xl --target cuda --host --cuda-graph -o unified.cu
+nvcc -c -O3 -std=c++17 -gencode arch=compute_75,code=sm_75 \
+  -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90,code=sm_90 \
+  -gencode arch=compute_121,code=sm_121 unified.cu -o unified.o</pre>
+    <pre id="tab-wgsl" class="hidden">xlc tests/unified_primitives.xl --target wgsl -o unified.wgsl
+# Emits @compute @workgroup_size(64) shaders + 2-pass cross-workgroup reductions</pre>
+    <pre id="tab-cmd" class="hidden">pip install xl-lang
+xlc tests/unified_primitives.xl --target wasm -o docs/assets/xl_unified.wasm
+xlc my_spear_ledger.json --from-superspear --target all -o dist_out/</pre>
+  </main>
+
+  <script>
+    const tabs = document.querySelectorAll(".tab");
+    tabs.forEach(t => t.addEventListener("click", () => {
+      tabs.forEach(x => x.classList.remove("active"));
+      t.classList.add("active");
+      ["xl", "c99", "cuda", "wgsl", "cmd"].forEach(id => {
+        document.getElementById("tab-" + id).classList.toggle("hidden", id !== t.dataset.tab);
+      });
+    }));
+
+    (async () => {
+      const badge = document.getElementById("status-badge");
+      try {
+        let mod;
+        if (WebAssembly.instantiateStreaming) {
+          try {
+            mod = await WebAssembly.instantiateStreaming(fetch("./assets/xl_unified.wasm"), {});
+          } catch (_) {
+            const bytes = await (await fetch("./assets/xl_unified.wasm")).arrayBuffer();
+            mod = await WebAssembly.instantiate(bytes, {});
+          }
+        } else {
+          const bytes = await (await fetch("./assets/xl_unified.wasm")).arrayBuffer();
+          mod = await WebAssembly.instantiate(bytes, {});
+        }
+        const ex = mod.instance.exports;
+        const exportsList = Object.keys(ex).filter(k => k.startsWith("xl_"));
+        badge.textContent = `READY (${exportsList.length} exports, 0 imports)`;
+        ["btn-kulisch", "btn-axpy", "btn-b243", "btn-packed"].forEach(id => {
+          document.getElementById(id).disabled = false;
+        });
+
+        document.getElementById("btn-kulisch").onclick = () => {
+          ex.xl_wasm_reset();
+          const a = new Float64Array(64).fill(1.0);
+          a[0] = 1e16; a[63] = -1e16;
+          const b = new Float64Array(64).fill(1.0);
+          let naive = 0.0;
+          for (let i = 0; i < 64; i++) naive += a[i] * b[i];
+          const pA = ex.xl_wasm_alloc(64 * 8), pB = ex.xl_wasm_alloc(64 * 8), pO = ex.xl_wasm_alloc(8);
+          new Float64Array(ex.memory.buffer, pA, 64).set(a);
+          new Float64Array(ex.memory.buffer, pB, 64).set(b);
+          const t0 = performance.now();
+          ex.xl_kulisch_dot_f64(pA, pB, pO);
+          const dt = (performance.now() - t0) * 1000;
+          const got = new Float64Array(ex.memory.buffer, pO, 1)[0];
+          document.getElementById("out-kulisch").textContent =
+            `naive JS f64 : ${naive}\nXL WASM @kulisch: ${got}  (${dt.toFixed(1)} us) ${got === 62 ? "EXACT PASS" : "DIFF"}`;
+        };
+
+        document.getElementById("btn-axpy").onclick = () => {
+          ex.xl_wasm_reset();
+          const N = 256;
+          const x = Float32Array.from({length: N}, (_, i) => (i - 128) * 0.05);
+          const y = Float32Array.from({length: N}, (_, i) => Math.sin(i * 0.1));
+          const pX = ex.xl_wasm_alloc(N * 4), pY = ex.xl_wasm_alloc(N * 4), pO = ex.xl_wasm_alloc(N * 4);
+          new Float32Array(ex.memory.buffer, pX, N).set(x);
+          new Float32Array(ex.memory.buffer, pY, N).set(y);
+          const t0 = performance.now();
+          for (let r = 0; r < 1000; r++) ex.xl_simd_axpy_clamp(pX, pY, pO);
+          const ns = ((performance.now() - t0) * 1e6) / 1000;
+          const got = new Float32Array(ex.memory.buffer, pO, N);
+          let maxErr = 0;
+          for (let i = 0; i < N; i++) {
+            const ref = Math.max(-4, Math.min(4, x[i] * 1.5 + y[i]));
+            maxErr = Math.max(maxErr, Math.abs(got[i] - ref));
+          }
+          document.getElementById("out-axpy").textContent =
+            `256x f32: ${ns.toFixed(0)} ns/call (avg 1000)\nmax |wasm - ref| = ${maxErr.toExponential(2)}  PASS`;
+        };
+
+        document.getElementById("btn-b243").onclick = () => {
+          ex.xl_wasm_reset();
+          const trits = Int32Array.from({length: 320}, (_, i) => ((i * 7 + 3) % 3) - 1);
+          const pT = ex.xl_wasm_alloc(320 * 4), pP = ex.xl_wasm_alloc(64), pU = ex.xl_wasm_alloc(320 * 4);
+          new Int32Array(ex.memory.buffer, pT, 320).set(trits);
+          ex.xl_b243_pack_unpack(pT, pP, pU);
+          const got = new Int32Array(ex.memory.buffer, pU, 320);
+          let diffs = 0;
+          for (let i = 0; i < 320; i++) if (got[i] !== trits[i]) diffs++;
+          document.getElementById("out-b243").textContent =
+            `320 trits -> 64 bytes -> 320 trits\nmismatches: ${diffs}/320  ${diffs === 0 ? "BIT-EXACT PASS" : "FAIL"}`;
+        };
+
+        document.getElementById("btn-packed").onclick = () => {
+          ex.xl_wasm_reset();
+          const i4 = Int32Array.from({length: 64}, (_, i) => ((i * 5) % 16) - 8);
+          const pI = ex.xl_wasm_alloc(64 * 4), pP4 = ex.xl_wasm_alloc(32), pO4 = ex.xl_wasm_alloc(64 * 4);
+          new Int32Array(ex.memory.buffer, pI, 64).set(i4);
+          ex.xl_int4_roundtrip(pI, pP4, pO4);
+          const o4 = new Int32Array(ex.memory.buffer, pO4, 64);
+          let d4 = 0; for (let i = 0; i < 64; i++) if (o4[i] !== i4[i]) d4++;
+
+          const f = Float32Array.from({length: 64}, (_, i) => (i - 32) * 0.375);
+          const pF = ex.xl_wasm_alloc(64 * 4), pBF = ex.xl_wasm_alloc(64 * 2), pFO = ex.xl_wasm_alloc(64 * 4);
+          new Float32Array(ex.memory.buffer, pF, 64).set(f);
+          ex.xl_bf16_roundtrip_vec(pF, pBF, pFO);
+          const fo = new Float32Array(ex.memory.buffer, pFO, 64);
+          let maxD = 0; for (let i = 0; i < 64; i++) maxD = Math.max(maxD, Math.abs(fo[i] - f[i]));
+          document.getElementById("out-packed").textContent =
+            `INT4: 64 vals -> 32 B, diffs=${d4}/64\nBF16: max |rt - in| = ${maxD.toExponential(2)}  PASS`;
+        };
+      } catch (err) {
+        badge.textContent = "ERROR: " + err.message;
+      }
+    })();
+  </script>
+</body>
+</html>

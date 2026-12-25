@@ -42,7 +42,7 @@ def _compile_so(xl_src: str, tmpdir: Path, name: str = "mod", extra_flags: list[
 
 
 def test_v15_version_and_attrs():
-    assert xlc.__version__ in ("1.5.0", "1.6.0")
+    assert tuple(int(p) for p in xlc.__version__.split(".")[:2]) >= (1, 5)
     for bad in (
         "@spear_fast(1)\n@export\nfn f(x: f32) -> f32 { return x; }",
         "@parallel_det(1, 2)\n@export\nfn f(x: f32) -> f32 { return x; }",

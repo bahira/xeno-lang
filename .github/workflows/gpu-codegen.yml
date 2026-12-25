@@ -13,6 +13,8 @@ on:
     paths:
       - 'xlc.py'
       - 'xlc_gpu.py'
+      - 'xlc_core/**'
+      - 'runtime/xl_runtime.h'
       - 'tests/unified_primitives.xl'
       - 'notebooks/t4_gpu_verify.py'
       - '.github/workflows/gpu-codegen.yml'
@@ -20,6 +22,8 @@ on:
     paths:
       - 'xlc.py'
       - 'xlc_gpu.py'
+      - 'xlc_core/**'
+      - 'runtime/xl_runtime.h'
       - 'tests/unified_primitives.xl'
       - 'notebooks/t4_gpu_verify.py'
   workflow_dispatch:
@@ -37,22 +41,43 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Pull the CUDA devel image
-        run: docker pull nvidia/cuda:12.4.0-devel-ubuntu22.04
+      - name: Pull the CUDA 13.0 devel image
+        run: docker pull nvidia/cuda:13.0.0-devel-ubuntu24.04
       - name: nvcc version
         run: |
-          docker run --rm nvidia/cuda:12.4.0-devel-ubuntu22.04 nvcc --version
-      - name: Generate CUDA and compile it with nvcc (sm_75, sm_80, sm_90, no GPU needed)
+          docker run --rm nvidia/cuda:13.0.0-devel-ubuntu24.04 nvcc --version
+      - name: Generate CUDA and compile it with nvcc (sm_75, sm_80, sm_90, sm_121, PTX compute_121)
         run: |
-          docker run --rm -v "$PWD:/w" -w /w nvidia/cuda:12.4.0-devel-ubuntu22.04 bash -c "
+          docker run --rm -v "$PWD:/w" -w /w nvidia/cuda:13.0.0-devel-ubuntu24.04 bash -c "
             set -euo pipefail
             apt-get update -qq && apt-get install -y -qq python3 > /dev/null &&
             python3 tests/test_gpu_and_simd.py 2>&1 | tee gpu_verify.log &&
             python3 notebooks/t4_gpu_verify.py --emit-only --out gpu_out 2>&1 | tee -a gpu_verify.log &&
             python3 xlc.py tests/unified_primitives.xl --target cuda --host --cuda-graph -o /tmp/unified_primitives.cu 2>&1 | tee -a gpu_verify.log &&
-            nvcc -c -O3 -std=c++17 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90,code=sm_90 --ptxas-options=-v /tmp/unified_primitives.cu -o /tmp/unified_primitives.o 2>&1 | tee -a gpu_verify.log &&
-            nvcc -O3 -std=c++17 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90 --ptxas-options=-v tools/reduce2pass.cu -o /tmp/xl_reduce2pass 2>&1 | tee -a gpu_verify.log &&
-            ls -lh /tmp/unified_primitives.o /tmp/xl_reduce2pass
+            nvcc -c -O3 -std=c++17 \
+              -gencode arch=compute_75,code=sm_75 \
+              -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_90,code=sm_90 \
+              -gencode arch=compute_121,code=sm_121 \
+              -gencode arch=compute_121,code=compute_121 \
+              --ptxas-options=-v /tmp/unified_primitives.cu -o /tmp/unified_primitives.o 2>&1 | tee -a gpu_verify.log &&
+            nvcc -O3 -std=c++17 \
+              -gencode arch=compute_75,code=sm_75 \
+              -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_90,code=sm_90 \
+              -gencode arch=compute_121,code=sm_121 \
+              -gencode arch=compute_121,code=compute_121 \
+              --ptxas-options=-v tools/reduce2pass.cu -o /tmp/xl_reduce2pass 2>&1 | tee -a gpu_verify.log &&
+            python3 -c 'open(\"/tmp/fitq2_dp4a.xl\",\"w\").write(\"const N: usize = 64\\n@packed(\\\"fitq2\\\")\\n@export\\nfn fitq2_dp4a_k(a: u32[N], b: u32[N], out: i32[N]) -> void {\\n  for i in 0..N {\\n    let h: u32 = fitq2_hash_u32(a[i], u32(i))\\n    out[i] = dp4a_u8s8(h, b[i], dp4a_s8(a[i], b[i], 0))\\n  }\\n}\\n\")' &&
+            python3 xlc.py /tmp/fitq2_dp4a.xl --target cuda -o /tmp/fitq2_dp4a.cu 2>&1 | tee -a gpu_verify.log &&
+            nvcc -c -O3 -std=c++17 \
+              -gencode arch=compute_75,code=sm_75 \
+              -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_90,code=sm_90 \
+              -gencode arch=compute_121,code=sm_121 \
+              -gencode arch=compute_121,code=compute_121 \
+              --ptxas-options=-v /tmp/fitq2_dp4a.cu -o /tmp/fitq2_dp4a.o 2>&1 | tee -a gpu_verify.log &&
+            ls -lh /tmp/unified_primitives.o /tmp/xl_reduce2pass /tmp/fitq2_dp4a.o
           "
       - name: Upload GPU codegen outputs
         if: always()

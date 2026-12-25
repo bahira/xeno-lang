@@ -30,6 +30,7 @@ jobs:
           /tmp/venv/bin/pip install --no-deps dist/*.whl
           /tmp/venv/bin/xlc --version
           /tmp/venv/bin/xlc-gpu --help
+          /tmp/venv/bin/python -c "import xlc_core, json, tempfile, subprocess; d={'taskId':'smoke','tree':{'o':'sq','c':[{'o':'var','n':'x'}]}}; p=tempfile.NamedTemporaryFile('w',suffix='.json',delete=False); json.dump(d,p); p.close(); subprocess.run(['/tmp/venv/bin/xlc', p.name, '--from-superspear', '-o', p.name+'.c'], check=True); print('xlc_core + superspear smoke: PASS')"
           test -f /tmp/venv/share/xl/runtime/xl_runtime.h
           test -f /tmp/venv/share/xl/runtime/xl_v04.h
           test -f /tmp/venv/share/xl/lib/xeno.xl

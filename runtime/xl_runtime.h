@@ -1025,4 +1025,121 @@ static inline void xl_view2d_f32_set(xl_view2d_f32 v, size_t r, size_t c, float 
     v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride] = val;
 }
 
+typedef struct {
+    double *data;
+    size_t len;
+    ptrdiff_t stride;
+} xl_view1d_f64;
+
+typedef struct {
+    double *data;
+    size_t rows;
+    size_t cols;
+    ptrdiff_t row_stride;
+    ptrdiff_t col_stride;
+} xl_view2d_f64;
+
+static inline xl_view1d_f64 xl_view1d_f64_make(double *data, size_t len, ptrdiff_t stride) {
+    xl_view1d_f64 v;
+    v.data = data;
+    v.len = len;
+    v.stride = stride;
+    return v;
+}
+
+static inline int xl_view1d_f64_slice(xl_view1d_f64 src, size_t start, size_t len, ptrdiff_t step, xl_view1d_f64 *out) {
+    if (!out || step == 0) return -1;
+    if (len == 0) {
+        out->data = src.data;
+        out->len = 0;
+        out->stride = src.stride * step;
+        return 0;
+    }
+    if (start >= src.len) return -1;
+    ptrdiff_t last_idx = (ptrdiff_t)start + (ptrdiff_t)(len - 1) * step;
+    if (last_idx < 0 || (size_t)last_idx >= src.len) return -1;
+    out->data = src.data + (ptrdiff_t)start * src.stride;
+    out->len = len;
+    out->stride = src.stride * step;
+    return 0;
+}
+
+static inline double xl_view1d_f64_get(xl_view1d_f64 v, size_t i) {
+    return v.data[(ptrdiff_t)i * v.stride];
+}
+
+static inline void xl_view1d_f64_set(xl_view1d_f64 v, size_t i, double val) {
+    v.data[(ptrdiff_t)i * v.stride] = val;
+}
+
+static inline xl_view2d_f64 xl_view2d_f64_make(double *data, size_t rows, size_t cols, ptrdiff_t row_stride, ptrdiff_t col_stride) {
+    xl_view2d_f64 v;
+    v.data = data;
+    v.rows = rows;
+    v.cols = cols;
+    v.row_stride = row_stride;
+    v.col_stride = col_stride;
+    return v;
+}
+
+static inline xl_view2d_f64 xl_view2d_f64_transpose(xl_view2d_f64 v) {
+    xl_view2d_f64 t;
+    t.data = v.data;
+    t.rows = v.cols;
+    t.cols = v.rows;
+    t.row_stride = v.col_stride;
+    t.col_stride = v.row_stride;
+    return t;
+}
+
+static inline int xl_view2d_f64_subview(xl_view2d_f64 src, size_t r0, size_t c0, size_t rows, size_t cols, xl_view2d_f64 *out) {
+    if (!out) return -1;
+    if (r0 + rows > src.rows || c0 + cols > src.cols) return -1;
+    out->data = src.data + (ptrdiff_t)r0 * src.row_stride + (ptrdiff_t)c0 * src.col_stride;
+    out->rows = rows;
+    out->cols = cols;
+    out->row_stride = src.row_stride;
+    out->col_stride = src.col_stride;
+    return 0;
+}
+
+static inline double xl_view2d_f64_get(xl_view2d_f64 v, size_t r, size_t c) {
+    return v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride];
+}
+
+static inline void xl_view2d_f64_set(xl_view2d_f64 v, size_t r, size_t c, double val) {
+    v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride] = val;
+}
+
+/* ---- FITQ 2.0 / EXL3 packed dp4a & frozen hash helpers ---- */
+static inline int32_t xl_dp4a_s8(uint32_t a, uint32_t b, int32_t acc) {
+    int32_t sum = acc;
+    for (int k = 0; k < 4; ++k) {
+        uint32_t ba = (a >> (k * 8)) & 0xFFu;
+        uint32_t bb = (b >> (k * 8)) & 0xFFu;
+        int32_t sa = (ba >= 128u) ? ((int32_t)ba - 256) : (int32_t)ba;
+        int32_t sb = (bb >= 128u) ? ((int32_t)bb - 256) : (int32_t)bb;
+        sum += sa * sb;
+    }
+    return sum;
+}
+
+static inline int32_t xl_dp4a_u8s8(uint32_t a, uint32_t b, int32_t acc) {
+    int32_t sum = acc;
+    for (int k = 0; k < 4; ++k) {
+        int32_t ua = (int32_t)((a >> (k * 8)) & 0xFFu);
+        uint32_t bb = (b >> (k * 8)) & 0xFFu;
+        int32_t sb = (bb >= 128u) ? ((int32_t)bb - 256) : (int32_t)bb;
+        sum += ua * sb;
+    }
+    return sum;
+}
+
+static inline uint32_t xl_fitq2_hash_u32(uint32_t st, uint32_t lane) {
+    static const uint32_t k0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+    static const uint32_t k1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+    uint32_t ph = lane & 3u;
+    return (lane & 4u) ? (st * k1[ph]) : (st * k0[ph]);
+}
+
 #endif /* XL_RUNTIME_H */
