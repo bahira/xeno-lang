@@ -1392,18 +1392,24 @@ class CUDACodegen(ParMapper, xlc.Codegen):
 
 
 def _norm_red_op(op: str) -> str:
-    return "+" if op == "sum" else op
+    if op == "sum":
+        return "+"
+    if op == "prod":
+        return "*"
+    return op
 
 
 def _red_identity(op: str, dialect: str) -> str:
     op = _norm_red_op(op)
     if op == "+":
         return "0.0" if dialect == "wgsl" else "0.0f"
+    if op == "*":
+        return "1.0" if dialect == "wgsl" else "1.0f"
     if op == "max":
         return "-3.4028234e38" if dialect == "wgsl" else "-3.4028234e38f"
     if op == "min":
         return "3.4028234e38" if dialect == "wgsl" else "3.4028234e38f"
-    raise xlc.XLError(f"unsupported 2-pass reduction op {op!r} (expected 'sum'/'+', 'max', 'min')")
+    raise xlc.XLError(f"unsupported 2-pass reduction op {op!r} (expected 'sum'/'+', 'prod'/'*', 'max', 'min')")
 
 
 def _red_combine(op: str, a: str, b: str, dialect: str) -> str:
@@ -1595,7 +1601,7 @@ def main(argv: list[str]) -> int:
                     help="cuda: also emit the host launchers (allocate, launch, copy back)")
     ap.add_argument("--cuda-graph", action="store_true",
                     help="cuda: also emit CUDA Graphs capture/replay/destroy wrappers")
-    ap.add_argument("--reduce2pass", choices=["sum", "max", "min"], default=None,
+    ap.add_argument("--reduce2pass", choices=["sum", "prod", "max", "min"], default=None,
                     help="also emit 2-pass cross-workgroup reduction kernels (issue #38)")
     ap.add_argument("--manifest")
     args = ap.parse_args(argv)

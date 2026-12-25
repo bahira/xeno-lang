@@ -112,7 +112,7 @@ KEYWORDS = {
 ATTRS = {
     "export", "inline", "align", "stream",
     "spear_fast", "parallel_det", "verify_freivalds", "persistent",
-    "packed", "warp_reduce", "kulisch",
+    "packed", "warp_reduce", "kulisch", "certified",
 }
 PACKED_FORMATS = {"raw", "xbt1", "tcq8", "b243", "int4"}
 
@@ -4860,6 +4860,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--target", choices=["c", "wasm", "cuda", "wgsl", "all"], default="c")
     ap.add_argument("--host", action="store_true", help="cuda: emit host launchers")
     ap.add_argument("--cuda-graph", action="store_true", help="cuda: emit CUDA Graphs capture/replay wrappers")
+    ap.add_argument("--cert-json", help="kernel-forge Bernstein cert JSON to embed into emitted C99 (@certified)")
     ap.add_argument("--manifest")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
     sources: dict[str, str] = {}
@@ -4867,6 +4868,26 @@ def main(argv: Optional[list[str]] = None) -> int:
         prog = load_modules(args.input, sources)
         if args.target == "c":
             code, manifest = generate(prog)
+            if args.cert_json:
+                with open(args.cert_json, "r", encoding="utf-8") as cf:
+                    cert = json.load(cf)
+                sha = str(cert["sha256"])
+                if len(sha) != 64:
+                    raise XLError(f"--cert-json: invalid sha256 length {len(sha)}")
+                nm = str(cert["name"]).upper().replace("-", "_")
+                dom = cert["domain"]
+                hdr = "\n".join([
+                    f"/* @certified via kernel-forge ({cert.get('schema', 'bernstein_cert')}) */",
+                    f'#define XL_CERT_{nm}_SHA256 "{sha}"',
+                    f"#define XL_CERT_{nm}_SUP_BOUND {repr(float(cert['sup_bound']))}",
+                    f"#define XL_CERT_{nm}_DOMAIN_LO {repr(float(dom[0]))}",
+                    f"#define XL_CERT_{nm}_DOMAIN_HI {repr(float(dom[1]))}",
+                    "",
+                ])
+                code = hdr + code
+                manifest_cert = {"name": cert["name"], "sha256": sha, "sup_bound": float(cert["sup_bound"]), "domain": dom}
+                for entry in manifest:
+                    entry["certified"] = manifest_cert
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(code)
         elif args.target == "wasm":

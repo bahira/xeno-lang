@@ -930,4 +930,99 @@ static inline float xl_warp_reduce_sum_f32(float v) { return v; }
 static inline float xl_warp_reduce_max_f32(float v) { return v; }
 static inline double xl_warp_reduce_sum_f64(double v) { return v; }
 
+/* ---- Dynamic & strided tensor views (issue #43) ---- */
+typedef struct {
+    float *data;
+    size_t len;
+    ptrdiff_t stride;
+} xl_view1d_f32;
+
+typedef struct {
+    float *data;
+    size_t rows;
+    size_t cols;
+    ptrdiff_t row_stride;
+    ptrdiff_t col_stride;
+} xl_view2d_f32;
+
+static inline int xl_view_bounds_ok(size_t offset, size_t len, ptrdiff_t stride, size_t cap) {
+    if (len == 0) return offset <= cap;
+    if (offset >= cap) return 0;
+    ptrdiff_t span = (ptrdiff_t)(len - 1) * stride;
+    ptrdiff_t last = (ptrdiff_t)offset + span;
+    return last >= 0 && (size_t)last < cap;
+}
+
+static inline xl_view1d_f32 xl_view1d_f32_make(float *data, size_t len, ptrdiff_t stride) {
+    xl_view1d_f32 v;
+    v.data = data;
+    v.len = len;
+    v.stride = stride;
+    return v;
+}
+
+static inline int xl_view1d_f32_slice(xl_view1d_f32 src, size_t start, size_t len, ptrdiff_t step, xl_view1d_f32 *out) {
+    if (!out || step == 0) return -1;
+    if (len == 0) {
+        out->data = src.data;
+        out->len = 0;
+        out->stride = src.stride * step;
+        return 0;
+    }
+    if (start >= src.len) return -1;
+    ptrdiff_t last_idx = (ptrdiff_t)start + (ptrdiff_t)(len - 1) * step;
+    if (last_idx < 0 || (size_t)last_idx >= src.len) return -1;
+    out->data = src.data + (ptrdiff_t)start * src.stride;
+    out->len = len;
+    out->stride = src.stride * step;
+    return 0;
+}
+
+static inline float xl_view1d_f32_get(xl_view1d_f32 v, size_t i) {
+    return v.data[(ptrdiff_t)i * v.stride];
+}
+
+static inline void xl_view1d_f32_set(xl_view1d_f32 v, size_t i, float val) {
+    v.data[(ptrdiff_t)i * v.stride] = val;
+}
+
+static inline xl_view2d_f32 xl_view2d_f32_make(float *data, size_t rows, size_t cols, ptrdiff_t row_stride, ptrdiff_t col_stride) {
+    xl_view2d_f32 v;
+    v.data = data;
+    v.rows = rows;
+    v.cols = cols;
+    v.row_stride = row_stride;
+    v.col_stride = col_stride;
+    return v;
+}
+
+static inline xl_view2d_f32 xl_view2d_f32_transpose(xl_view2d_f32 v) {
+    xl_view2d_f32 t;
+    t.data = v.data;
+    t.rows = v.cols;
+    t.cols = v.rows;
+    t.row_stride = v.col_stride;
+    t.col_stride = v.row_stride;
+    return t;
+}
+
+static inline int xl_view2d_f32_subview(xl_view2d_f32 src, size_t r0, size_t c0, size_t rows, size_t cols, xl_view2d_f32 *out) {
+    if (!out) return -1;
+    if (r0 + rows > src.rows || c0 + cols > src.cols) return -1;
+    out->data = src.data + (ptrdiff_t)r0 * src.row_stride + (ptrdiff_t)c0 * src.col_stride;
+    out->rows = rows;
+    out->cols = cols;
+    out->row_stride = src.row_stride;
+    out->col_stride = src.col_stride;
+    return 0;
+}
+
+static inline float xl_view2d_f32_get(xl_view2d_f32 v, size_t r, size_t c) {
+    return v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride];
+}
+
+static inline void xl_view2d_f32_set(xl_view2d_f32 v, size_t r, size_t c, float val) {
+    v.data[(ptrdiff_t)r * v.row_stride + (ptrdiff_t)c * v.col_stride] = val;
+}
+
 #endif /* XL_RUNTIME_H */
