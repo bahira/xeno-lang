@@ -7,6 +7,7 @@ import ctypes
 import json
 import math
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -117,7 +118,14 @@ class TestUnifiedTargets(unittest.TestCase):
         # Verify sizeof(PackedHeader) == 7
         with tempfile.TemporaryDirectory() as tmp:
             drv = c_code + "\nint xl_hdr_size(void) { return (int)sizeof(PackedHeader); }\n"
-            lib_scalar = self._compile_cpu_so(drv, tmp, "cpu_scalar", [])
+            # Ubuntu 26.04 (amd64v3) gcc defaults to -march=x86-64-v3 (__AVX2__ + __FMA__),
+            # so explicitly target baseline x86-64 without FP contraction for the scalar reference.
+            scalar_flags = (
+                ["-march=x86-64", "-ffp-contract=off"]
+                if platform.machine().lower() in ("x86_64", "amd64")
+                else []
+            )
+            lib_scalar = self._compile_cpu_so(drv, tmp, "cpu_scalar", scalar_flags)
             self.assertEqual(lib_scalar.xl_hdr_size(), 7)
             lib_native = self._compile_cpu_so(drv, tmp, "cpu_native", ["-march=native", "-ffast-math"])
 
