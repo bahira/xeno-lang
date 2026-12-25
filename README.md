@@ -222,6 +222,22 @@ Clean-room looped-LLM compiler/runtime tooling inspired by `fscdc/SimpleLoop`:
 - **6 `@export` native XL kernels** (`tests/loop_runtime.xl`): `loop_depth_prefix_active_i32`, `loop_state_ckpt_rows_i64`, `loop_depth_head_choose_i32`, `loop_curriculum_prob_f64`, `loop_rank_override_i32`, and `loop_pdl_exclusive_us_f64` (zero warnings under `gcc -O2 -shared -fPIC -Wall -Wextra -Werror`).
 - **Python runtime** (`tools/loop_autotuner.py`, `tests/test_loop_runtime.py`): DP-synchronized SHA-256 `(seed, step, micro)` `DepthPolicy` family (`Fixed`, `Uniform`, `Categorical`, `PoissonLognormal`, `Curriculum`, `Schedule`, `RankOverride`, `parse_depth_spec`), `probe_hardware`, `AutotuneCache` keyed by hardware fingerprint + ABI `0x00040101u` (explicit args always override), `PDLCriticalPathProfiler`, and `ScaleRLTConsistencyGate`. `38/38` pytest PASS; Shift-Left `errors=0 warnings=0`.
 
+### Unified Single-Source Primitives (`@packed`, `@warp_reduce`, `@kulisch`, CUDA Graphs & `wasm32 -msimd128`)
+
+Single `.xl` source compiled simultaneously to **CPU C99** (AVX-512/AVX2/NEON/scalar), **freestanding 0-import `wasm32 -msimd128`**, **CUDA** (with optional **`--cuda-graph`**), and **WGSL**:
+
+- **`@packed([fmt])`**: `__attribute__((packed))` structs (`raw|xbt1|tcq8|b243|int4`, rejects `@packed`+`@align`) and built-ins `b243_pack5`, `b243_unpack`, `int4_pack2`, `int4_lo`, `int4_hi`, `bf16_to_f32`, `f32_to_bf16`.
+- **`@warp_reduce([16|32])`**: CUDA `__shfl_down_sync` (full-warp `0xffffffffu` or half-warp masks) + compact cross-warp shared-memory reduction; deterministic chunked tree reduction on CPU/WASM.
+- **`@kulisch`**: compiler-automated Ogita-Rump-Oishi TwoSum + TwoProd (`fma`/Veltkamp split on WASM32, `__dadd_rn`/`__fadd_rn` on CUDA, `volatile`-hardened under `-ffast-math`). Composes with `@warp_reduce` via `(sum, comp)` pair shuffles.
+- **`--cuda-graph` (`xlc_gpu.py` / `xlc.py --target cuda --cuda-graph`)**: emits `xl_graph_<name>_{t,capture,replay,destroy}` + module `xl_graph_pipeline_{begin,end,replay,destroy}` with `CUDART_VERSION >= 12000` guard.
+- **Freestanding `wasm32 -msimd128` (`--target wasm` / `--target all`)**: zero-stdlib C99 + `<wasm_simd128.h>` (`wasm_f32x4_*`), bump allocator (`xl_wasm_alloc`/`xl_wasm_reset`), and built-in binary check asserting **`imports == 0`** (`tests/unified_primitives.xl` -> `6,533 B`, `imports=0`, `has_simd128=True`).
+
+```bash
+python xlc.py tests/unified_primitives.xl --target all --host --cuda-graph -o out/ --manifest out/manifest.json
+python xlc.py tests/unified_primitives.xl --target wasm -o out/unified.wasm   # 0-import wasm32 -msimd128
+python tests/test_unified_targets.py -v
+```
+
 ## Honest Limits
 
 - **WGSL reduction backend (`#38`)**: single-workgroup reduction stays 23–37× slower than CPU on integrated GPUs until cross-workgroup reduction lands.

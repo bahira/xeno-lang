@@ -1,0 +1,112 @@
+// Single-source XL verification suite for CPU C99 + WASM32 SIMD128 (0 imports) + CUDA (+ Graphs)
+
+@packed("raw")
+struct PackedHeader {
+  tag: u8,
+  flags: u16,
+  scale: f32,
+}
+
+@export
+@packed("b243")
+fn b243_pack_unpack(trits: i32[320], packed_w: u8[64], out: i32[320]) {
+  for i in 0..64 {
+    let base: usize = i * 5
+    let b: u8 = b243_pack5(
+      trits[base], trits[base + 1], trits[base + 2],
+      trits[base + 3], trits[base + 4]
+    )
+    packed_w[i] = b
+    out[base] = b243_unpack(b, 0)
+    out[base + 1] = b243_unpack(b, 1)
+    out[base + 2] = b243_unpack(b, 2)
+    out[base + 3] = b243_unpack(b, 3)
+    out[base + 4] = b243_unpack(b, 4)
+  }
+}
+
+@export
+@packed("b243")
+fn b243_dot_f32(packed_w: u8[64], x: f32[320], out: f32[1]) {
+  let acc: f32 = 0.0
+  for i in 0..64 {
+    let base: usize = i * 5
+    let b: u8 = packed_w[i]
+    let s: f32 = f32(b243_unpack(b, 0)) * x[base]
+      + f32(b243_unpack(b, 1)) * x[base + 1]
+      + f32(b243_unpack(b, 2)) * x[base + 2]
+      + f32(b243_unpack(b, 3)) * x[base + 3]
+      + f32(b243_unpack(b, 4)) * x[base + 4]
+    acc = acc + s
+  }
+  out[0] = acc
+}
+
+@export
+@packed("int4")
+fn int4_roundtrip(x: i32[64], packed: u8[32], out: i32[64]) {
+  for i in 0..32 {
+    let base: usize = i * 2
+    let b: u8 = int4_pack2(x[base], x[base + 1])
+    packed[i] = b
+    out[base] = int4_lo(b)
+    out[base + 1] = int4_hi(b)
+  }
+}
+
+@export
+@packed("xbt1")
+fn bf16_roundtrip_vec(x: f32[64], bf: u16[64], out: f32[64]) {
+  for i in 0..64 {
+    let h: u16 = f32_to_bf16(x[i])
+    bf[i] = h
+    out[i] = bf16_to_f32(h)
+  }
+}
+
+@export
+@kulisch
+fn kulisch_dot_f64(a: f64[64], b: f64[64], out: f64[1]) {
+  let acc: f64 = 0.0
+  for i in 0..64 {
+    acc = acc + a[i] * b[i]
+  }
+  out[0] = acc
+}
+
+@export
+@warp_reduce(32)
+@kulisch
+fn warp_kulisch_sum_f64(x: f64[128], out: f64[1]) {
+  let acc: f64 = 0.0
+  for i in 0..128 {
+    acc = acc + x[i]
+  }
+  out[0] = acc
+}
+
+@export
+@warp_reduce(16)
+fn warp16_max_f32(x: f32[128], out: f32[1]) {
+  let m: f32 = x[0]
+  for i in 0..128 {
+    if x[i] > m {
+      m = x[i]
+    }
+  }
+  out[0] = m
+}
+
+@export
+fn simd_axpy_clamp(x: f32[256], y: f32[256], out: f32[256]) {
+  for i in 0..256 {
+    out[i] = clamp(x[i] * 1.5 + y[i], -4.0, 4.0)
+  }
+}
+
+@export
+fn simd_axpy_silu(x: f32[256], y: f32[256], out: f32[256]) {
+  for i in 0..256 {
+    out[i] = silu_fast(x[i]) + y[i]
+  }
+}

@@ -835,4 +835,99 @@ fv_done:
     return ok;
 }
 
+/* ---- packed format built-ins (@packed: b243 / int4 / bf16) ---- */
+static inline uint8_t xl_b243_pack5(int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4) {
+    int32_t d0 = t0 < -1 ? 0 : (t0 > 1 ? 2 : t0 + 1);
+    int32_t d1 = t1 < -1 ? 0 : (t1 > 1 ? 2 : t1 + 1);
+    int32_t d2 = t2 < -1 ? 0 : (t2 > 1 ? 2 : t2 + 1);
+    int32_t d3 = t3 < -1 ? 0 : (t3 > 1 ? 2 : t3 + 1);
+    int32_t d4 = t4 < -1 ? 0 : (t4 > 1 ? 2 : t4 + 1);
+    return (uint8_t)(d0 + 3 * (d1 + 3 * (d2 + 3 * (d3 + 3 * d4))));
+}
+static inline int32_t xl_b243_unpack(uint8_t b, uint32_t idx) {
+    static const uint32_t p3[5] = {1u, 3u, 9u, 27u, 81u};
+    if (idx >= 5u) return 0;
+    return (int32_t)(((uint32_t)b / p3[idx]) % 3u) - 1;
+}
+static inline uint8_t xl_int4_pack2(int32_t lo, int32_t hi) {
+    return (uint8_t)(((uint32_t)lo & 0xFu) | (((uint32_t)hi & 0xFu) << 4));
+}
+static inline int32_t xl_int4_lo(uint8_t b) {
+    int32_t v = (int32_t)((uint32_t)b & 0xFu);
+    return (v >= 8) ? (v - 16) : v;
+}
+static inline int32_t xl_int4_hi(uint8_t b) {
+    int32_t v = (int32_t)(((uint32_t)b >> 4) & 0xFu);
+    return (v >= 8) ? (v - 16) : v;
+}
+static inline float xl_bf16_to_f32(uint16_t bits) {
+    return xl_from_bits_f32((uint32_t)bits << 16);
+}
+static inline uint16_t xl_f32_to_bf16(float x) {
+    uint32_t u = xl_bits_f32(x);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return (uint16_t)((u >> 16) | 0x0040u);
+    }
+    uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(r >> 16);
+}
+
+/* ---- Kulisch error-free transformations (Ogita-Rump-Oishi TwoSum + TwoProd) ----
+ * Protected against -ffast-math reassociation via volatile intermediates. */
+#if defined(__FAST_MATH__)
+#define XL_EFT_VOL volatile
+#else
+#define XL_EFT_VOL
+#endif
+
+static inline void xl_kulisch_add_f64(double *sum, double *comp, double x) {
+    XL_EFT_VOL double s0 = *sum;
+    XL_EFT_VOL double x0 = x;
+    XL_EFT_VOL double s = s0 + x0;
+    XL_EFT_VOL double v = s - s0;
+    XL_EFT_VOL double bv = s - v;
+    XL_EFT_VOL double da = s0 - bv;
+    XL_EFT_VOL double db = x0 - v;
+    double e = da + db;
+    *sum = s;
+    *comp += e;
+}
+static inline void xl_kulisch_add_f32(float *sum, float *comp, float x) {
+    XL_EFT_VOL float s0 = *sum;
+    XL_EFT_VOL float x0 = x;
+    XL_EFT_VOL float s = s0 + x0;
+    XL_EFT_VOL float v = s - s0;
+    XL_EFT_VOL float bv = s - v;
+    XL_EFT_VOL float da = s0 - bv;
+    XL_EFT_VOL float db = x0 - v;
+    float e = da + db;
+    *sum = s;
+    *comp += e;
+}
+static inline void xl_kulisch_fma_f64(double *sum, double *comp, double a, double b) {
+    XL_EFT_VOL double p = a * b;
+    XL_EFT_VOL double pe = fma(a, b, -p);
+    xl_kulisch_add_f64(sum, comp, p);
+    *comp += pe;
+}
+static inline void xl_kulisch_fma_f32(float *sum, float *comp, float a, float b) {
+    XL_EFT_VOL float p = a * b;
+    XL_EFT_VOL float pe = fmaf(a, b, -p);
+    xl_kulisch_add_f32(sum, comp, p);
+    *comp += pe;
+}
+static inline void xl_kulisch_combine_f64(double *s1, double *c1, double s2, double c2) {
+    xl_kulisch_add_f64(s1, c1, s2);
+    *c1 += c2;
+}
+static inline void xl_kulisch_combine_f32(float *s1, float *c1, float s2, float c2) {
+    xl_kulisch_add_f32(s1, c1, s2);
+    *c1 += c2;
+}
+
+/* ---- CPU scalar warp-reduce identity helpers ---- */
+static inline float xl_warp_reduce_sum_f32(float v) { return v; }
+static inline float xl_warp_reduce_max_f32(float v) { return v; }
+static inline double xl_warp_reduce_sum_f64(double v) { return v; }
+
 #endif /* XL_RUNTIME_H */

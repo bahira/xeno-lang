@@ -48,6 +48,9 @@ _PURE_BUILTINS = {
     "clamp", "select", "spear_fast_silu", "spear_fast_gelu",
     "spear_fast_sigmoid", "spear_fast_tanh", "spear_fast_softplus",
     "spear_fast_mish", "spear_fast_normcdf", "spear_fast_swiglu", "ternlog_u32",
+    "b243_pack5", "b243_unpack", "int4_pack2", "int4_lo", "int4_hi",
+    "bf16_to_f32", "f32_to_bf16",
+    "warp_reduce_sum_f32", "warp_reduce_max_f32", "warp_reduce_sum_f64",
 }
 
 _WGSL_MISSING_BUILTINS = {
@@ -129,14 +132,16 @@ def _reads_of(node: xlc.Node, name: str) -> list[tuple[Optional[xlc.Node], str]]
     return out
 
 
-def _red_expr(op: str, is_float: bool, dialect: str) -> str:
+def _red_expr(op: str, is_float: bool, dialect: str, base: str = "f32") -> str:
     if op == "+":
         return "(_a) + (_b)"
     if op == "*":
         return "(_a) * (_b)"
     if dialect == "wgsl":
-        return f"max(_a, _b)" if op == "max" else f"min(_a, _b)"
+        return "max(_a, _b)" if op == "max" else "min(_a, _b)"
     if is_float:
+        if base == "f64":
+            return "fmax(_a, _b)" if op == "max" else "fmin(_a, _b)"
         return "fmaxf(_a, _b)" if op == "max" else "fminf(_a, _b)"
     return "(_a > _b ? _a : _b)" if op == "max" else "(_a < _b ? _a : _b)"
 
@@ -383,12 +388,27 @@ class ParMapper:
     def _kernel_plan(self, body, env: dict[str, "xlc.Type"]) -> tuple[bool, str]:
         """(parallelizable, reason) for a whole @export kernel body."""
         self._kernel_params = set(env.keys())
+        saw_reduction = False
+        cur_env = dict(env)
         for s in _stmts(body):
             if isinstance(s, xlc.For):
-                if self.classify_loop(s, env) is None:
+                info = self.classify_loop(s, cur_env)
+                if info is None:
                     return False, f"loop at line {getattr(s, 'line', '?')} cannot be proven parallel"
+                if info.kind == "reduction":
+                    saw_reduction = True
             elif isinstance(s, xlc.Let):
+                t = self.ck.resolve(s.type_ref) if s.type_ref is not None else getattr(s.expr, "ty", None)
+                if t is not None:
+                    cur_env[s.name] = t
                 continue
+            elif isinstance(s, xlc.Assign) and saw_reduction and s.op == "=":
+                if (isinstance(s.target, xlc.Index) and isinstance(s.target.base, xlc.Ident)
+                        and len(s.target.indices) == 1
+                        and isinstance(s.target.indices[0], xlc.Num)
+                        and not xlc.num_is_float(s.target.indices[0].raw)):
+                    continue
+                return False, f"top-level {type(s).__name__} is not parallel-safe"
             elif isinstance(s, xlc.ExprStmt):
                 if isinstance(s.expr, xlc.Call) and not self._call_is_pure(s.expr.name):
                     return False, "impure call outside a loop"
@@ -425,6 +445,13 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             "fn xl_spear_fast_softplus(x: f32) -> f32 { return 0.940496 * max(0.0, x) + 0.2599381; }",
             "fn xl_spear_fast_mish(x: f32) -> f32 { return 1.0300377 * max(0.0, x) - 0.1372095; }",
             "fn xl_spear_fast_normcdf(x: f32) -> f32 { return 0.598605 * x / (0.745251 + abs(x)) + 0.5; }",
+            "fn xl_b243_pack5(t0: i32, t1: i32, t2: i32, t3: i32, t4: i32) -> u32 { let d0 = clamp(t0 + 1, 0, 2); let d1 = clamp(t1 + 1, 0, 2); let d2 = clamp(t2 + 1, 0, 2); let d3 = clamp(t3 + 1, 0, 2); let d4 = clamp(t4 + 1, 0, 2); return u32(d0 + 3 * (d1 + 3 * (d2 + 3 * (d3 + 3 * d4)))); }",
+            "fn xl_b243_unpack(b: u32, idx: u32) -> i32 { var p = 1u; if (idx == 1u) { p = 3u; } else if (idx == 2u) { p = 9u; } else if (idx == 3u) { p = 27u; } else if (idx == 4u) { p = 81u; } else if (idx >= 5u) { return 0; } return i32((b / p) % 3u) - 1; }",
+            "fn xl_int4_pack2(lo: i32, hi: i32) -> u32 { return (u32(lo) & 0xFu) | ((u32(hi) & 0xFu) << 4u); }",
+            "fn xl_int4_lo(b: u32) -> i32 { let v = i32(b & 0xFu); return select(v, v - 16, v >= 8); }",
+            "fn xl_int4_hi(b: u32) -> i32 { let v = i32((b >> 4u) & 0xFu); return select(v, v - 16, v >= 8); }",
+            "fn xl_bf16_to_f32(bits: u32) -> f32 { return bitcast<f32>(bits << 16u); }",
+            "fn xl_f32_to_bf16(x: f32) -> u32 { let u = bitcast<u32>(x); if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) { return (u >> 16u) | 0x0040u; } return (u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u; }",
             "",
         ]
         fns: list[str] = []
@@ -506,6 +533,10 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
                 self.emit(f"var {s.name}: {self.wtype(t)} = {init};")
             return
         if isinstance(s, xlc.Assign):
+            if (getattr(self, "_top_level", False) and getattr(self, "_parallel", False)
+                    and getattr(self, "_red", 0) > 0 and isinstance(s.target, xlc.Index)):
+                self.emit(f"if (_gid.x == 0u) {{ {self.expr(s.target)} {s.op} {self.expr(s.expr)}; }}")
+                return
             self.emit(f"{self.expr(s.target)} {s.op} {self.expr(s.expr)};")
             return
         if isinstance(s, xlc.For):
@@ -688,6 +719,20 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
                 return f"select({args[2]}, {args[1]}, {args[0]})"
             if n == "ternlog_u32":
                 return f"xl_ternlog_u32(u32({args[0]}), u32({args[1]}), u32({args[2]}), u32({args[3]}))"
+            if n == "b243_pack5":
+                return f"xl_b243_pack5(i32({args[0]}), i32({args[1]}), i32({args[2]}), i32({args[3]}), i32({args[4]}))"
+            if n == "b243_unpack":
+                return f"xl_b243_unpack(u32({args[0]}), u32({args[1]}))"
+            if n == "int4_pack2":
+                return f"xl_int4_pack2(i32({args[0]}), i32({args[1]}))"
+            if n in ("int4_lo", "int4_hi"):
+                return f"xl_{n}(u32({args[0]}))"
+            if n == "bf16_to_f32":
+                return f"xl_bf16_to_f32(u32({args[0]}))"
+            if n == "f32_to_bf16":
+                return f"xl_f32_to_bf16(f32({args[0]}))"
+            if n in ("warp_reduce_sum_f32", "warp_reduce_max_f32"):
+                return f"({args[0]})"
             if n in _WGSL_MISSING_BUILTINS:
                 raise xlc.XLError(f"wgsl target: builtin {n!r} is not implemented for WGSL")
             if self._user_fn(n) is not None:
@@ -703,7 +748,8 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
 class CUDACodegen(ParMapper, xlc.Codegen):
     """Emit CUDA __global__ kernels for @export functions."""
 
-    host = False  # --host: also emit the host launchers (allocate, launch, copy back)
+    host = False        # --host: also emit the host launchers (allocate, launch, copy back)
+    cuda_graph = False  # --cuda-graph: emit CUDA Graphs capture/replay wrappers
 
     def param_decl(self, name: str, t: xlc.Type, restrict: bool = True) -> str:
         # nvcc compiles .cu as C++, where `restrict` is not a keyword
@@ -716,6 +762,7 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         self._red = 0
         fns: list[str] = []
         launchers: list[str] = []
+        graphs: list[str] = []
         for d in self.prog.decls:
             if isinstance(d, xlc.Fn) and not d.extern and not d.generics:
                 params, ret = self.ck.fns[d.name]
@@ -725,9 +772,18 @@ class CUDACodegen(ParMapper, xlc.Codegen):
                 self.ind = 0
                 self._ren = {}
                 self._red = 0  # per function: "reduction emitted" is a property of this kernel
+                self._kulisch_accs = self._find_kulisch_accs(d)
+                self._kulisch_declared = set()
+                self._kulisch_raw_depth = 0
                 sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
                 env = {n: t for n, t in params}
                 self._is_export = "export" in d.attrs
+                pfmt = self._packed_fmt(d)
+                if pfmt is not None:
+                    self.emit(f'#define XL_PACKED_{d.name.upper()}_FMT "{pfmt}"')
+                wwidth = self._warp_reduce_width(d)
+                if wwidth is not None:
+                    self.emit(f"#define XL_WARP_REDUCE_{d.name.upper()}_WIDTH {wwidth}")
                 par, reason = (self._kernel_plan(d.body, env) if self._is_export else (False, "device helper"))
                 if self._is_export:
                     self.emit(f'extern "C" __global__ void xl_{d.name}({sig}) {{')
@@ -741,10 +797,14 @@ class CUDACodegen(ParMapper, xlc.Codegen):
                 self._parallel = par
                 self.fn_attrs = d.attrs
                 self.gen_block(d.body, env, top=True)
+                self._kulisch_accs = {}
+                self._kulisch_declared = set()
                 self.ind -= 1
                 self.emit("}")
                 if self._is_export and self.host:
                     launchers.extend(self.host_launcher(d.name, params, par, self._red > 0))
+                if self._is_export and self.cuda_graph:
+                    graphs.extend(self.cuda_graph_launcher(d.name, params, par, self._red > 0))
                 fns.extend(self.lines)
                 fns.append("")
         out = [
@@ -753,6 +813,7 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "#include <stdint.h>",
             "#include <stddef.h>",
             "#include <math.h>",
+            "#include <string.h>",
             "",
             "// device-side math the XL runtime provides on the host",
             "#ifndef XL_GPU_FAST_MATH",
@@ -782,6 +843,120 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "static __device__ __forceinline__ float xl_spear_fast_mish(float x) { return 1.0300377f * fmaxf(0.0f, x) - 0.1372095f; }",
             "static __device__ __forceinline__ float xl_spear_fast_normcdf(float x) { return 0.598605f * x / (0.745251f + fabsf(x)) + 0.5f; }",
             "static __device__ __forceinline__ float xl_spear_fast_swiglu(float g, float u) { return u * (1.020356f * fmaxf(0.0f, g) - 0.198136f); }",
+            "static __device__ __forceinline__ uint32_t xl_bits_f32(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }",
+            "static __device__ __forceinline__ float xl_from_bits_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }",
+            "static __device__ __forceinline__ uint8_t xl_b243_pack5(int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4) {",
+            "  int32_t d0 = t0 < -1 ? 0 : (t0 > 1 ? 2 : t0 + 1);",
+            "  int32_t d1 = t1 < -1 ? 0 : (t1 > 1 ? 2 : t1 + 1);",
+            "  int32_t d2 = t2 < -1 ? 0 : (t2 > 1 ? 2 : t2 + 1);",
+            "  int32_t d3 = t3 < -1 ? 0 : (t3 > 1 ? 2 : t3 + 1);",
+            "  int32_t d4 = t4 < -1 ? 0 : (t4 > 1 ? 2 : t4 + 1);",
+            "  return (uint8_t)(d0 + 3 * (d1 + 3 * (d2 + 3 * (d3 + 3 * d4))));",
+            "}",
+            "static __device__ __forceinline__ int32_t xl_b243_unpack(uint8_t b, uint32_t idx) {",
+            "  const uint32_t p3[5] = {1u, 3u, 9u, 27u, 81u};",
+            "  if (idx >= 5u) return 0;",
+            "  return (int32_t)(((uint32_t)b / p3[idx]) % 3u) - 1;",
+            "}",
+            "static __device__ __forceinline__ uint8_t xl_int4_pack2(int32_t lo, int32_t hi) {",
+            "  return (uint8_t)(((uint32_t)lo & 0xFu) | (((uint32_t)hi & 0xFu) << 4));",
+            "}",
+            "static __device__ __forceinline__ int32_t xl_int4_lo(uint8_t b) {",
+            "  int32_t v = (int32_t)((uint32_t)b & 0xFu);",
+            "  return (v >= 8) ? (v - 16) : v;",
+            "}",
+            "static __device__ __forceinline__ int32_t xl_int4_hi(uint8_t b) {",
+            "  int32_t v = (int32_t)(((uint32_t)b >> 4) & 0xFu);",
+            "  return (v >= 8) ? (v - 16) : v;",
+            "}",
+            "static __device__ __forceinline__ float xl_bf16_to_f32(uint16_t bits) {",
+            "  return xl_from_bits_f32((uint32_t)bits << 16);",
+            "}",
+            "static __device__ __forceinline__ uint16_t xl_f32_to_bf16(float x) {",
+            "  uint32_t u = xl_bits_f32(x);",
+            "  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return (uint16_t)((u >> 16) | 0x0040u);",
+            "  return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);",
+            "}",
+            "/* @kulisch: IEEE-rounded TwoSum + TwoProd (safe under --use_fast_math) */",
+            "static __device__ __forceinline__ void xl_kulisch_add_f64(double *sum, double *comp, double x) {",
+            "#if defined(__CUDA_ARCH__)",
+            "  double s = __dadd_rn(*sum, x);",
+            "  double v = __dadd_rn(s, -(*sum));",
+            "  double e = __dadd_rn(__dadd_rn(*sum, -__dadd_rn(s, -v)), __dadd_rn(x, -v));",
+            "#else",
+            "  double s = *sum + x;",
+            "  double v = s - *sum;",
+            "  double e = (*sum - (s - v)) + (x - v);",
+            "#endif",
+            "  *sum = s;",
+            "  *comp += e;",
+            "}",
+            "static __device__ __forceinline__ void xl_kulisch_add_f32(float *sum, float *comp, float x) {",
+            "#if defined(__CUDA_ARCH__)",
+            "  float s = __fadd_rn(*sum, x);",
+            "  float v = __fadd_rn(s, -(*sum));",
+            "  float e = __fadd_rn(__fadd_rn(*sum, -__fadd_rn(s, -v)), __fadd_rn(x, -v));",
+            "#else",
+            "  float s = *sum + x;",
+            "  float v = s - *sum;",
+            "  float e = (*sum - (s - v)) + (x - v);",
+            "#endif",
+            "  *sum = s;",
+            "  *comp += e;",
+            "}",
+            "static __device__ __forceinline__ void xl_kulisch_fma_f64(double *sum, double *comp, double a, double b) {",
+            "#if defined(__CUDA_ARCH__)",
+            "  double p = __dmul_rn(a, b);",
+            "#else",
+            "  double p = a * b;",
+            "#endif",
+            "  double pe = fma(a, b, -p);",
+            "  xl_kulisch_add_f64(sum, comp, p);",
+            "  *comp += pe;",
+            "}",
+            "static __device__ __forceinline__ void xl_kulisch_fma_f32(float *sum, float *comp, float a, float b) {",
+            "#if defined(__CUDA_ARCH__)",
+            "  float p = __fmul_rn(a, b);",
+            "#else",
+            "  float p = a * b;",
+            "#endif",
+            "  float pe = fmaf(a, b, -p);",
+            "  xl_kulisch_add_f32(sum, comp, p);",
+            "  *comp += pe;",
+            "}",
+            "static __device__ __forceinline__ void xl_kulisch_combine_f64(double *s1, double *c1, double s2, double c2) {",
+            "  xl_kulisch_add_f64(s1, c1, s2);",
+            "  *c1 += c2;",
+            "}",
+            "static __device__ __forceinline__ void xl_kulisch_combine_f32(float *s1, float *c1, float s2, float c2) {",
+            "  xl_kulisch_add_f32(s1, c1, s2);",
+            "  *c1 += c2;",
+            "}",
+            "/* @warp_reduce: warp-shuffle helpers */",
+            "static __device__ __forceinline__ float xl_warp_reduce_sum_f32(float v) {",
+            "#if defined(__CUDA_ARCH__)",
+            "  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);",
+            "  return __shfl_sync(0xffffffffu, v, 0);",
+            "#else",
+            "  return v;",
+            "#endif",
+            "}",
+            "static __device__ __forceinline__ float xl_warp_reduce_max_f32(float v) {",
+            "#if defined(__CUDA_ARCH__)",
+            "  for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));",
+            "  return __shfl_sync(0xffffffffu, v, 0);",
+            "#else",
+            "  return v;",
+            "#endif",
+            "}",
+            "static __device__ __forceinline__ double xl_warp_reduce_sum_f64(double v) {",
+            "#if defined(__CUDA_ARCH__)",
+            "  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);",
+            "  return __shfl_sync(0xffffffffu, v, 0);",
+            "#else",
+            "  return v;",
+            "#endif",
+            "}",
             "static __device__ __forceinline__ uint32_t xl_ternlog_u32(uint32_t a, uint32_t b, uint32_t c, uint32_t imm8) {",
             "  uint32_t na = ~a, nb = ~b, nc = ~c, r = 0u;",
             "  r |= (na & nb & nc) & (0u - ((imm8 >> 0) & 1u));",
@@ -817,7 +992,96 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             out.append("// host launchers: allocate, transfer, launch, copy back, free")
             out.append("")
             out.extend(launchers)
+        if graphs:
+            out.append("// ----------------------------------------------------------------")
+            out.append("// CUDA Graphs: capture once, replay with minimal launch overhead")
+            out.append("")
+            out.extend(graphs)
+            out.extend(self.cuda_graph_pipeline_helpers())
         return "\n".join(out) + "\n"
+
+    def cuda_graph_pipeline_helpers(self) -> list[str]:
+        return [
+            "typedef struct xl_graph_pipeline_t {",
+            "  cudaGraph_t graph;",
+            "  cudaGraphExec_t exec;",
+            "  cudaStream_t stream;",
+            "  int captured;",
+            "} xl_graph_pipeline_t;",
+            "static inline int xl_graph_pipeline_begin(xl_graph_pipeline_t *p, cudaStream_t stream) {",
+            "  p->graph = nullptr; p->exec = nullptr; p->stream = stream; p->captured = 0;",
+            "  return cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess ? 0 : 1;",
+            "}",
+            "static inline int xl_graph_pipeline_end(xl_graph_pipeline_t *p) {",
+            "  if (cudaStreamEndCapture(p->stream, &p->graph) != cudaSuccess) return 1;",
+            "#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000",
+            "  if (cudaGraphInstantiate(&p->exec, p->graph, 0) != cudaSuccess) return 1;",
+            "#else",
+            "  if (cudaGraphInstantiate(&p->exec, p->graph, nullptr, nullptr, 0) != cudaSuccess) return 1;",
+            "#endif",
+            "  p->captured = 1;",
+            "  return 0;",
+            "}",
+            "static inline int xl_graph_pipeline_replay(xl_graph_pipeline_t *p) {",
+            "  if (!p->captured) return 1;",
+            "  return cudaGraphLaunch(p->exec, p->stream) == cudaSuccess ? 0 : 1;",
+            "}",
+            "static inline void xl_graph_pipeline_destroy(xl_graph_pipeline_t *p) {",
+            "  if (p->exec) { cudaGraphExecDestroy(p->exec); p->exec = nullptr; }",
+            "  if (p->graph) { cudaGraphDestroy(p->graph); p->graph = nullptr; }",
+            "  p->captured = 0;",
+            "}",
+            "",
+        ]
+
+    def cuda_graph_launcher(self, name: str, params: list, par: bool, red: bool) -> list[str]:
+        """Emit CUDA Graph capture / replay / destroy wrappers for one kernel."""
+        if any(t.ptr for _, t in params):
+            return [f"// xl_graph_{name}: not emitted (view or pointer parameter)"]
+        if any(not t.is_array and t.base not in (
+                "f32", "f64", "i32", "u32", "i64", "u64", "usize", "i8", "u8", "i16", "u16", "bool")
+               for _, t in params):
+            return [f"// xl_graph_{name}: not emitted (struct parameter)"]
+        T = 256
+        arrays = [(n, t) for n, t in params if t.is_array]
+        maxn = max([t.flat for _, t in arrays] or [1])
+        blocks = 1 if (red or not par) else min(max(1, (maxn + T - 1) // T), 4096)
+        threads = 1 if not par else T
+        sig_parts = [f"{self.ctype(t)} *d_{n}" if t.is_array else f"{self.ctype(t)} {n}" for n, t in params]
+        sig = ", ".join(sig_parts + ["cudaStream_t stream"]) if sig_parts else "cudaStream_t stream"
+        kargs = ", ".join(f"d_{n}" if t.is_array else n for n, t in params)
+        return [
+            f"typedef struct xl_graph_{name}_t {{",
+            "  cudaGraph_t graph;",
+            "  cudaGraphExec_t exec;",
+            "  cudaStream_t stream;",
+            "  int captured;",
+            f"}} xl_graph_{name}_t;",
+            f"static inline int xl_graph_{name}_capture(xl_graph_{name}_t *g, {sig}) {{",
+            "  g->graph = nullptr; g->exec = nullptr; g->stream = stream; g->captured = 0;",
+            "  if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) return 1;",
+            f"  xl_{name}<<<dim3({blocks}), dim3({threads}), 0, stream>>>({kargs});",
+            "  if (cudaGetLastError() != cudaSuccess) { cudaGraph_t _tmp = nullptr; cudaStreamEndCapture(stream, &_tmp); if (_tmp) cudaGraphDestroy(_tmp); return 1; }",
+            "  if (cudaStreamEndCapture(stream, &g->graph) != cudaSuccess) return 1;",
+            "#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000",
+            "  if (cudaGraphInstantiate(&g->exec, g->graph, 0) != cudaSuccess) return 1;",
+            "#else",
+            "  if (cudaGraphInstantiate(&g->exec, g->graph, nullptr, nullptr, 0) != cudaSuccess) return 1;",
+            "#endif",
+            "  g->captured = 1;",
+            "  return 0;",
+            "}",
+            f"static inline int xl_graph_{name}_replay(xl_graph_{name}_t *g) {{",
+            "  if (!g->captured) return 1;",
+            "  return cudaGraphLaunch(g->exec, g->stream) == cudaSuccess ? 0 : 1;",
+            "}",
+            f"static inline void xl_graph_{name}_destroy(xl_graph_{name}_t *g) {{",
+            "  if (g->exec) { cudaGraphExecDestroy(g->exec); g->exec = nullptr; }",
+            "  if (g->graph) { cudaGraphDestroy(g->graph); g->graph = nullptr; }",
+            "  g->captured = 0;",
+            "}",
+            "",
+        ]
 
     def host_launcher(self, name: str, params: list, par: bool, red: bool) -> list[str]:
         """The host-side wrapper for one kernel: `int xl_launch_<name>(same args)`."""
@@ -858,6 +1122,9 @@ class CUDACodegen(ParMapper, xlc.Codegen):
     def gen_vec_for(self, s: xlc.For, env: dict[str, xlc.Type]) -> bool:
         return False
 
+    def gen_warp_reduce_for(self, s: xlc.For, env: dict[str, xlc.Type]) -> bool:
+        return False
+
     # -- statement emission with parallel mapping --------------------------
 
     def gen_stmt(self, s: xlc.Node, env: dict[str, xlc.Type]) -> None:
@@ -866,6 +1133,11 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             if info is not None:
                 self._emit_parallel_for(info, env)
                 return
+        if (isinstance(s, xlc.Assign) and getattr(self, "_top_level", False)
+                and getattr(self, "_parallel", False) and getattr(self, "_red", 0) > 0
+                and isinstance(s.target, xlc.Index)):
+            self.emit(f"if (blockIdx.x == 0 && threadIdx.x == 0) {{ {self.expr(s.target)} {s.op} {self.expr(s.expr)}; }}")
+            return
         super().gen_stmt(s, env)
         if isinstance(s, xlc.Let):
             t = self.ck.resolve(s.type_ref) if s.type_ref is not None else s.expr.ty  # type: ignore[union-attr]
@@ -902,8 +1174,175 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         acc = info.acc
         at = info.acc_type or xlc.Type("f32")
         ct = self.ctype(at)
+        use_warp = "warp_reduce" in self.fn_attrs
+        use_k = acc in self._kulisch_accs and info.op == "+" and at.base in ("f32", "f64")
+        if use_warp:
+            width = int(self.ck.eval_const(self.fn_attrs["warp_reduce"][0])) if self.fn_attrs.get("warp_reduce") else 32
+            half_mask = "((threadIdx.x & 31u) < 16u) ? 0x0000ffffu : 0xffff0000u"
+            mask_expr = "0xffffffffu" if width == 32 else f"({half_mask})"
+            self.emit(f"// @warp_reduce({width}): __shfl_down_sync + compact cross-warp reduction (gridDim.x == 1)")
+            self.emit(f"__shared__ {ct} _wred{k}[64];")
+            if use_k:
+                self.emit(f"__shared__ {ct} _wred_kc{k}[64];")
+            if use_k:
+                # Thread 0 seeds with initial acc; other threads start at (0, 0).
+                _, orig_kc = self._kulisch_accs[acc]
+                self.emit(f"{ct} _acc{k} = (threadIdx.x == 0) ? {acc} : ({ct})0;")
+                self.emit(f"{ct} _acc_kc{k} = (threadIdx.x == 0) ? {orig_kc} : ({ct})0;")
+                saved_accs = dict(self._kulisch_accs)
+                self._kulisch_accs[acc] = (at.base, f"_acc_kc{k}")
+                # Track renamed accumulator target in loop body via a temporary alias.
+                self.emit(f"for (size_t {loop.var} = (size_t)({start}) + {tid}; {loop.var} < {n}; "
+                          f"{loop.var} += {stride}) {{")
+                self.ind += 1
+                inner = dict(env)
+                inner[loop.var] = xlc.Type("usize")
+                # Emit loop body using Kulisch pair (_acc{k}, _acc_kc{k})
+                for st in loop.body.stmts:
+                    if isinstance(st, xlc.Assign):
+                        m = self._match_kulisch_update(st)
+                        if m is not None and m[0] == acc:
+                            rhs = m[2]
+                            if isinstance(rhs, xlc.Bin) and rhs.op == "*":
+                                self.emit(
+                                    f"xl_kulisch_fma_{at.base}(&_acc{k}, &_acc_kc{k}, "
+                                    f"{self.expr(rhs.left)}, {self.expr(rhs.right)});"
+                                )
+                            else:
+                                self.emit(
+                                    f"xl_kulisch_add_{at.base}(&_acc{k}, &_acc_kc{k}, "
+                                    f"{self.expr(rhs)});"
+                                )
+                            continue
+                    self.gen_stmt(st, inner)
+                self.ind -= 1
+                self.emit("}")
+                self._kulisch_accs = saved_accs
+            else:
+                self.emit(f"{ct} _acc{k} = {acc};")
+                self.emit(f"for (size_t {loop.var} = (size_t)({start}) + {tid}; {loop.var} < {n}; "
+                          f"{loop.var} += {stride}) {{")
+                self.ind += 1
+                inner = dict(env)
+                inner[loop.var] = xlc.Type("usize")
+                self._ren = {acc: f"_acc{k}"}
+                self.gen_block(loop.body, inner)
+                self._ren = {}
+                self.ind -= 1
+                self.emit("}")
+            self.emit(f"unsigned _wmask{k} = {mask_expr};")
+            self.emit(f"unsigned _wlane{k} = threadIdx.x & {width - 1}u;")
+            self.emit(f"unsigned _wid{k} = threadIdx.x / {width}u;")
+            self.emit(f"unsigned _nwarps{k} = (blockDim.x + {width - 1}u) / {width}u;")
+            self.emit("#if defined(__CUDA_ARCH__)")
+            self.emit(f"for (int _off = {width >> 1}; _off > 0; _off >>= 1) {{")
+            self.ind += 1
+            if use_k:
+                self.emit(f"{ct} _os = __shfl_down_sync(_wmask{k}, _acc{k}, _off, {width});")
+                self.emit(f"{ct} _oc = __shfl_down_sync(_wmask{k}, _acc_kc{k}, _off, {width});")
+                self.emit(f"xl_kulisch_combine_{at.base}(&_acc{k}, &_acc_kc{k}, _os, _oc);")
+            else:
+                expr = _red_expr(info.op, xlc.is_float(at), "cuda", at.base)
+                shfl = f"__shfl_down_sync(_wmask{k}, _acc{k}, _off, {width})"
+                self.emit(f"_acc{k} = {expr};".replace("_a", f"_acc{k}").replace("_b", shfl))
+            self.ind -= 1
+            self.emit("}")
+            self.emit("#endif")
+            self.emit(f"if (_wlane{k} == 0u) {{")
+            self.ind += 1
+            self.emit(f"_wred{k}[_wid{k}] = _acc{k};")
+            if use_k:
+                self.emit(f"_wred_kc{k}[_wid{k}] = _acc_kc{k};")
+            self.ind -= 1
+            self.emit("}")
+            self.emit("__syncthreads();")
+            self.emit(f"if (_wid{k} == 0u) {{")
+            self.ind += 1
+            init_val = "0" if info.op == "+" else ("1" if info.op == "*" else f"_wred{k}[0]")
+            self.emit(f"_acc{k} = (_wlane{k} < _nwarps{k}) ? _wred{k}[_wlane{k}] : ({ct})({init_val});")
+            if use_k:
+                self.emit(f"_acc_kc{k} = (_wlane{k} < _nwarps{k}) ? _wred_kc{k}[_wlane{k}] : ({ct})0;")
+            self.emit("#if defined(__CUDA_ARCH__)")
+            self.emit(f"for (int _off = {width >> 1}; _off > 0; _off >>= 1) {{")
+            self.ind += 1
+            if use_k:
+                self.emit(f"{ct} _os = __shfl_down_sync(_wmask{k}, _acc{k}, _off, {width});")
+                self.emit(f"{ct} _oc = __shfl_down_sync(_wmask{k}, _acc_kc{k}, _off, {width});")
+                self.emit(f"xl_kulisch_combine_{at.base}(&_acc{k}, &_acc_kc{k}, _os, _oc);")
+            else:
+                expr = _red_expr(info.op, xlc.is_float(at), "cuda", at.base)
+                shfl = f"__shfl_down_sync(_wmask{k}, _acc{k}, _off, {width})"
+                self.emit(f"_acc{k} = {expr};".replace("_a", f"_acc{k}").replace("_b", shfl))
+            self.ind -= 1
+            self.emit("}")
+            self.emit("#endif")
+            if use_k:
+                self.emit(f"if (_wlane{k} == 0u) {{ _wred{k}[0] = _acc{k}; _wred_kc{k}[0] = _acc_kc{k}; }}")
+            else:
+                self.emit(f"if (_wlane{k} == 0u) _wred{k}[0] = _acc{k};")
+            self.ind -= 1
+            self.emit("}")
+            self.emit("__syncthreads();")
+            if use_k:
+                _, orig_kc = self._kulisch_accs[acc]
+                self.emit(f"{acc} = _wred{k}[0]; {orig_kc} = _wred_kc{k}[0];")
+            else:
+                self.emit(f"{acc} = _wred{k}[0];")
+            self.emit("__syncthreads();")
+            return
         self.emit(f"// reduction across the grid: launch with exactly one block (gridDim.x == 1)")
         self.emit(f"__shared__ {ct} _red{k}[1024];")
+        if use_k:
+            _, orig_kc = self._kulisch_accs[acc]
+            self.emit(f"__shared__ {ct} _red_kc{k}[1024];")
+            self.emit(f"{ct} _acc{k} = (threadIdx.x == 0) ? {acc} : ({ct})0;")
+            self.emit(f"{ct} _acc_kc{k} = (threadIdx.x == 0) ? {orig_kc} : ({ct})0;")
+            saved_accs = dict(self._kulisch_accs)
+            self._kulisch_accs[acc] = (at.base, f"_acc_kc{k}")
+            self.emit(f"for (size_t {loop.var} = (size_t)({start}) + {tid}; {loop.var} < {n}; "
+                      f"{loop.var} += {stride}) {{")
+            self.ind += 1
+            inner = dict(env)
+            inner[loop.var] = xlc.Type("usize")
+            for st in loop.body.stmts:
+                if isinstance(st, xlc.Assign):
+                    m = self._match_kulisch_update(st)
+                    if m is not None and m[0] == acc:
+                        rhs = m[2]
+                        if isinstance(rhs, xlc.Bin) and rhs.op == "*":
+                            self.emit(
+                                f"xl_kulisch_fma_{at.base}(&_acc{k}, &_acc_kc{k}, "
+                                f"{self.expr(rhs.left)}, {self.expr(rhs.right)});"
+                            )
+                        else:
+                            self.emit(
+                                f"xl_kulisch_add_{at.base}(&_acc{k}, &_acc_kc{k}, "
+                                f"{self.expr(rhs)});"
+                            )
+                        continue
+                self.gen_stmt(st, inner)
+            self.ind -= 1
+            self.emit("}")
+            self._kulisch_accs = saved_accs
+            self.emit(f"_red{k}[threadIdx.x] = _acc{k};")
+            self.emit(f"_red_kc{k}[threadIdx.x] = _acc_kc{k};")
+            self.emit("__syncthreads();")
+            self.emit("for (unsigned _s = blockDim.x >> 1; _s > 0; _s >>= 1) {")
+            self.ind += 1
+            self.emit("if (threadIdx.x < _s) {")
+            self.ind += 1
+            self.emit(
+                f"xl_kulisch_combine_{at.base}(&_red{k}[threadIdx.x], &_red_kc{k}[threadIdx.x], "
+                f"_red{k}[threadIdx.x + _s], _red_kc{k}[threadIdx.x + _s]);"
+            )
+            self.ind -= 1
+            self.emit("}")
+            self.emit("__syncthreads();")
+            self.ind -= 1
+            self.emit("}")
+            self.emit(f"{acc} = _red{k}[0]; {orig_kc} = _red_kc{k}[0];")
+            self.emit("__syncthreads();")
+            return
         self.emit(f"{ct} _acc{k} = {acc};")
         self.emit(f"for (size_t {loop.var} = (size_t)({start}) + {tid}; {loop.var} < {n}; "
                   f"{loop.var} += {stride}) {{")
@@ -921,7 +1360,7 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         self.ind += 1
         self.emit("if (threadIdx.x < _s) {")
         self.ind += 1
-        expr = _red_expr(info.op, xlc.is_float(at), "cuda")
+        expr = _red_expr(info.op, xlc.is_float(at), "cuda", at.base)
         self.emit(f"_red{k}[threadIdx.x] = {expr};"
                   .replace("_a", f"_red{k}[threadIdx.x]").replace("_b", f"_red{k}[threadIdx.x + _s]"))
         self.ind -= 1
@@ -1058,12 +1497,13 @@ def emit_wgsl_reduce2pass(op: str = "sum", kernel_prefix: str = "xl_reduce2pass"
 
 # --------------------------------------------------------------------------
 
-def _build_gpu_manifest(prog: "xlc.Program", ck: "xlc.Checker", target: str) -> list[dict[str, Any]]:
+def _build_gpu_manifest(prog: "xlc.Program", ck: "xlc.Checker", target: str,
+                        cuda_graph: bool = False) -> list[dict[str, Any]]:
     manifest = []
     for d in prog.decls:
         if isinstance(d, xlc.Fn) and "export" in d.attrs and not d.generics:
             params, ret = ck.fns[d.name]
-            manifest.append({
+            entry: dict[str, Any] = {
                 "name": d.name,
                 "target": target,
                 "ret": str(ret),
@@ -1073,7 +1513,16 @@ def _build_gpu_manifest(prog: "xlc.Program", ck: "xlc.Checker", target: str) -> 
                      "array": t.is_array}
                     for n, t in params
                 ],
-            })
+            }
+            if "packed" in d.attrs:
+                entry["packed"] = d.attrs["packed"][0].value if d.attrs["packed"] else "raw"
+            if "warp_reduce" in d.attrs:
+                entry["warp_reduce"] = int(ck.eval_const(d.attrs["warp_reduce"][0])) if d.attrs["warp_reduce"] else 32
+            if "kulisch" in d.attrs:
+                entry["kulisch"] = True
+            if cuda_graph and target == "cuda":
+                entry["cuda_graph"] = True
+            manifest.append(entry)
     return manifest
 
 
@@ -1081,6 +1530,7 @@ def compile_gpu_source(
     src: str = "",
     target: str = "wgsl",
     host: bool = False,
+    cuda_graph: bool = False,
     reduce2pass: Optional[str] = None,
     path: Optional[str] = None,
     source_dir: Optional[str] = None,
@@ -1123,13 +1573,14 @@ def compile_gpu_source(
     elif target == "cuda":
         cg = CUDACodegen(prog, ck)
         cg.host = host
+        cg.cuda_graph = cuda_graph
     else:
         raise xlc.XLError(f"unknown GPU target {target!r} (expected 'wgsl' or 'cuda')")
     code = cg.generate()
     if reduce2pass:
         r2p = emit_cuda_reduce2pass(reduce2pass) if target == "cuda" else emit_wgsl_reduce2pass(reduce2pass)
         code = code + "\n" + r2p
-    manifest = _build_gpu_manifest(prog, ck, target)
+    manifest = _build_gpu_manifest(prog, ck, target, cuda_graph=cuda_graph)
     return code, manifest
 
 
@@ -1140,14 +1591,19 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--target", choices=["wgsl", "cuda"], default="wgsl")
     ap.add_argument("--host", action="store_true",
                     help="cuda: also emit the host launchers (allocate, launch, copy back)")
+    ap.add_argument("--cuda-graph", action="store_true",
+                    help="cuda: also emit CUDA Graphs capture/replay/destroy wrappers")
     ap.add_argument("--reduce2pass", choices=["sum", "max", "min"], default=None,
                     help="also emit 2-pass cross-workgroup reduction kernels (issue #38)")
     ap.add_argument("--manifest")
     args = ap.parse_args(argv)
     if args.host and args.target != "cuda":
         raise xlc.XLError("--host is implemented for the cuda target only (the WebGPU host side would be JavaScript)")
+    if args.cuda_graph and args.target != "cuda":
+        raise xlc.XLError("--cuda-graph is implemented for the cuda target only")
     code, manifest = compile_gpu_source(
-        target=args.target, host=args.host, reduce2pass=args.reduce2pass, path=args.input
+        target=args.target, host=args.host, cuda_graph=args.cuda_graph,
+        reduce2pass=args.reduce2pass, path=args.input,
     )
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(code)

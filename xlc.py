@@ -112,7 +112,9 @@ KEYWORDS = {
 ATTRS = {
     "export", "inline", "align", "stream",
     "spear_fast", "parallel_det", "verify_freivalds", "persistent",
+    "packed", "warp_reduce", "kulisch",
 }
+PACKED_FORMATS = {"raw", "xbt1", "tcq8", "b243", "int4"}
 
 # Names XL would emit verbatim into C, so they cannot be identifiers.
 C_KEYWORDS = {
@@ -438,6 +440,8 @@ class StructDecl:
     fields: list[tuple[str, TypeRef]]
     attrs: dict[str, Any] = field(default_factory=dict)
     align: int = 0  # resolved @align(n), 0 when absent
+    packed: bool = False  # resolved @packed([fmt])
+    pack_fmt: str = ""    # "raw" | "xbt1" | "tcq8" | "b243" | "int4"
 
 
 @dataclass
@@ -617,6 +621,12 @@ class Parser:
             raise XLError("@verify_freivalds takes 0 args (2D tensors) or 3 args (M, K, N)", tok.line, tok.col)
         if "persistent" in attrs and len(attrs["persistent"]) > 1:
             raise XLError("@persistent takes at most 1 numeric argument (deadline_s)", tok.line, tok.col)
+        if "packed" in attrs and len(attrs["packed"]) > 1:
+            raise XLError("@packed takes at most 1 string format argument", tok.line, tok.col)
+        if "warp_reduce" in attrs and len(attrs["warp_reduce"]) > 1:
+            raise XLError("@warp_reduce takes at most 1 integer argument (16 or 32)", tok.line, tok.col)
+        if attrs.get("kulisch"):
+            raise XLError("@kulisch takes no arguments", tok.line, tok.col)
         self.expect("fn")
         name = self.expect_id()
         generics = self.parse_generics()
@@ -905,11 +915,20 @@ FAST1 = {
 FAST2 = {"swiglu_fast", "spear_fast_swiglu"}
 STR_FNS = {"str_len", "str_eq", "str_cmp", "str_concat", "str_free"}
 HEAP_FNS = {"alloc", "free"}
-# Names a user function cannot take: they would collide with runtime symbols.
-RESERVED_FNS = MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | FAST2 | STR_FNS | HEAP_FNS | {
-    "min", "max", "select", "bits_f32", "from_bits_f32", "lcg_next", "popcount",
-    "ternlog_u32", "print", "newline",
+PACKED_FNS = {
+    "b243_pack5", "b243_unpack", "int4_pack2", "int4_lo", "int4_hi",
+    "bf16_to_f32", "f32_to_bf16",
 }
+WARP_FNS = {"warp_reduce_sum_f32", "warp_reduce_max_f32", "warp_reduce_sum_f64"}
+# Names a user function cannot take: they would collide with runtime symbols.
+RESERVED_FNS = (
+    MATH1 | MATH2 | MATH3 | SPEAR1 | SPEAR2 | FAST1 | FAST2 | STR_FNS | HEAP_FNS
+    | PACKED_FNS | WARP_FNS
+    | {
+        "min", "max", "select", "bits_f32", "from_bits_f32", "lcg_next", "popcount",
+        "ternlog_u32", "print", "newline",
+    }
+)
 
 
 def is_str(t: Type) -> bool:
@@ -1179,6 +1198,28 @@ class Checker:
                         raise XLError(
                             f"@align needs a positive power of two, got {v!r}", d.line, d.col)
                     d.align = v
+                if "packed" in d.attrs:
+                    if "align" in d.attrs:
+                        raise XLError(
+                            f"struct {d.name}: cannot combine @packed and @align", d.line, d.col)
+                    args = d.attrs["packed"]
+                    if len(args) > 1:
+                        raise XLError("@packed takes at most 1 string format argument", d.line, d.col)
+                    fmt = "raw"
+                    if len(args) == 1:
+                        if not isinstance(args[0], StrLit):
+                            raise XLError("@packed format must be a string literal", d.line, d.col)
+                        fmt = args[0].value
+                        if fmt not in PACKED_FORMATS:
+                            raise XLError(
+                                f"@packed: unknown format {fmt!r} (expected one of {sorted(PACKED_FORMATS)})",
+                                d.line, d.col)
+                    d.packed = True
+                    d.pack_fmt = fmt
+                if "warp_reduce" in d.attrs:
+                    raise XLError("@warp_reduce applies to functions, not structs", d.line, d.col)
+                if "kulisch" in d.attrs:
+                    raise XLError("@kulisch applies to functions, not structs", d.line, d.col)
                 fields: dict[str, Type] = {}
                 for fname, ftr in d.fields:
                     if fname in fields:
@@ -1199,6 +1240,22 @@ class Checker:
                     raise XLError(f"function {d.name!r} collides with a struct type")
                 if d.name in self.fns or d.name in self.gfns:
                     raise self.dup("function", d.name, d)
+                if "packed" in d.attrs:
+                    pargs = d.attrs["packed"]
+                    if len(pargs) == 1:
+                        if not isinstance(pargs[0], StrLit):
+                            raise XLError("@packed format must be a string literal", d.line, d.col)
+                        if pargs[0].value not in PACKED_FORMATS:
+                            raise XLError(
+                                f"@packed: unknown format {pargs[0].value!r} "
+                                f"(expected one of {sorted(PACKED_FORMATS)})", d.line, d.col)
+                if "warp_reduce" in d.attrs:
+                    wargs = d.attrs["warp_reduce"]
+                    if len(wargs) == 1:
+                        wv = self.eval_const(wargs[0])
+                        if not isinstance(wv, int) or isinstance(wv, bool) or wv not in (16, 32):
+                            raise XLError(
+                                f"@warp_reduce width must be 16 or 32, got {wv!r}", d.line, d.col)
                 if d.generics:
                     # a generic function has no single signature: it is checked
                     # once per concrete instantiation (monomorphization)
@@ -1692,6 +1749,59 @@ class Checker:
                 if is_float(at):
                     raise XLError(f"ternlog_u32: expected integer scalar, got {at}")
             return Type("u32")
+        if e.name == "b243_pack5":
+            if n != 5:
+                raise XLError("b243_pack5: expected 5 args (t0, t1, t2, t3, t4)")
+            for arg in e.args:
+                at = self.scalar(arg, env, "b243_pack5")
+                if not is_int(at):
+                    raise XLError(f"b243_pack5: expected integer trit scalar, got {at}")
+            return Type("u8")
+        if e.name == "b243_unpack":
+            if n != 2:
+                raise XLError("b243_unpack: expected 2 args (byte, idx)")
+            for arg in e.args:
+                at = self.scalar(arg, env, "b243_unpack")
+                if not is_int(at):
+                    raise XLError(f"b243_unpack: expected integer scalar, got {at}")
+            return Type("i32")
+        if e.name == "int4_pack2":
+            if n != 2:
+                raise XLError("int4_pack2: expected 2 args (lo, hi)")
+            for arg in e.args:
+                at = self.scalar(arg, env, "int4_pack2")
+                if not is_int(at):
+                    raise XLError(f"int4_pack2: expected integer scalar, got {at}")
+            return Type("u8")
+        if e.name in ("int4_lo", "int4_hi"):
+            if n != 1:
+                raise XLError(f"{e.name}: expected 1 arg")
+            at = self.scalar(e.args[0], env, e.name)
+            if not is_int(at):
+                raise XLError(f"{e.name}: expected integer scalar, got {at}")
+            return Type("i32")
+        if e.name == "bf16_to_f32":
+            if n != 1:
+                raise XLError("bf16_to_f32: expected 1 arg")
+            at = self.scalar(e.args[0], env, "bf16_to_f32")
+            if not is_int(at):
+                raise XLError(f"bf16_to_f32: expected u16 integer scalar, got {at}")
+            return Type("f32")
+        if e.name == "f32_to_bf16":
+            if n != 1:
+                raise XLError("f32_to_bf16: expected 1 arg")
+            self.scalar(e.args[0], env, "f32_to_bf16")
+            return Type("u16")
+        if e.name in ("warp_reduce_sum_f32", "warp_reduce_max_f32"):
+            if n != 1:
+                raise XLError(f"{e.name}: expected 1 arg")
+            self.scalar(e.args[0], env, e.name)
+            return Type("f32")
+        if e.name == "warp_reduce_sum_f64":
+            if n != 1:
+                raise XLError("warp_reduce_sum_f64: expected 1 arg")
+            self.scalar(e.args[0], env, "warp_reduce_sum_f64")
+            return Type("f64")
         if e.name == "print":
             if n != 1:
                 raise XLError("print: expected 1 arg")
@@ -1953,11 +2063,18 @@ SIMD_PREAMBLE = [
     "                             vdupq_n_u32(0x3f000000u));",
     "    return vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(v, vreinterpretq_f32_u32(h))));",
     "}",
+    "#elif defined(__wasm_simd128__)",
+    "#include <wasm_simd128.h>",
+    "static inline v128_t xl_vround_wasm128(v128_t v) {",
+    "    v128_t h = wasm_v128_or(wasm_v128_and(v, wasm_i32x4_splat((int)0x80000000u)),",
+    "                            wasm_f32x4_splat(0.5f));",
+    "    return wasm_f32x4_trunc(wasm_f32x4_add(v, h));",
+    "}",
     "#endif",
 ]
 
 # lanes per vector register for the f32/i32 element types
-VLANES = {"avx512": 16, "avx2": 8, "neon": 4}
+VLANES = {"avx512": 16, "avx2": 8, "neon": 4, "wasm128": 4}
 
 
 class Codegen:
@@ -1973,6 +2090,10 @@ class Codegen:
         self._in_parallel_det = False
         self._freivalds_info: Optional[tuple[str, str, str, int, int, int]] = None
         self._fn_ret = Type("void")
+        self._kulisch_accs: dict[str, tuple[str, str]] = {}
+        self._kulisch_declared: set[str] = set()
+        self._kulisch_raw_depth: int = 0
+        self._ren: dict[str, str] = {}
         self.fn_asts: dict[str, Fn] = {
             d.name: d for d in prog.decls
             if isinstance(d, Fn) and not d.extern and not d.generics
@@ -2091,6 +2212,17 @@ class Codegen:
         return f"{self.ctype(t)} {name}"
 
     def gen_struct(self, d: StructDecl) -> list[str]:
+        # @packed: zero padding bytes between fields.
+        if d.packed:
+            fmt_comment = f" /* @packed(\"{d.pack_fmt}\") */" if d.pack_fmt else ""
+            lines = [f"typedef struct __attribute__((packed)) {d.name} {{{fmt_comment}"]
+            for fname, ft in self.ck.structs[d.name].items():
+                if ft.is_array:
+                    lines.append(f"    {self.ctype(ft)} {fname}[{ft.flat}];")
+                else:
+                    lines.append(f"    {self.ctype(ft)} {fname};")
+            lines.append(f"}} {d.name};")
+            return lines
         # @align(n): every field array is n-aligned, so a struct of arrays is a
         # flat SoA block whose each plane starts on its own cache line. The
         # typedef inherits the alignment, so plain locals are aligned too -
@@ -2218,6 +2350,235 @@ class Codegen:
             raise XLError("@persistent deadline_s must be a positive number", fn.line, fn.col)
         return float(val)
 
+    def _packed_fmt(self, fn: Fn) -> Optional[str]:
+        if "packed" not in fn.attrs:
+            return None
+        args = fn.attrs["packed"]
+        if not args:
+            return "raw"
+        return args[0].value
+
+    def _warp_reduce_width(self, fn: Fn) -> Optional[int]:
+        if "warp_reduce" not in fn.attrs:
+            return None
+        args = fn.attrs["warp_reduce"]
+        if not args:
+            return 32
+        return int(self.ck.eval_const(args[0]))
+
+    def _walk_stmts(self, b: Block):
+        for s in b.stmts:
+            yield s
+            if isinstance(s, (For, While)):
+                yield from self._walk_stmts(s.body)
+            elif isinstance(s, If):
+                yield from self._walk_stmts(s.then)
+                if s.otherwise is not None:
+                    ob = s.otherwise if isinstance(s.otherwise, Block) else Block([s.otherwise])
+                    yield from self._walk_stmts(ob)
+
+    def _match_kulisch_update(self, s: Assign) -> Optional[tuple[str, str, Node]]:
+        """Return (acc_name, sign '+'/'-', rhs_expr) if `s` is an additive update."""
+        if not isinstance(s.target, Ident):
+            return None
+        name = s.target.name
+        if s.op == "+=":
+            return (name, "+", s.expr)
+        if s.op == "-=":
+            return (name, "-", s.expr)
+        if s.op == "=" and isinstance(s.expr, Bin):
+            if s.expr.op == "+":
+                if isinstance(s.expr.left, Ident) and s.expr.left.name == name:
+                    return (name, "+", s.expr.right)
+                if isinstance(s.expr.right, Ident) and s.expr.right.name == name:
+                    return (name, "+", s.expr.left)
+            elif s.expr.op == "-":
+                if isinstance(s.expr.left, Ident) and s.expr.left.name == name:
+                    return (name, "-", s.expr.right)
+        return None
+
+    def _has_addr_of(self, node: Any, name: str) -> bool:
+        if isinstance(node, AddrOf):
+            if isinstance(node.expr, Ident) and node.expr.name == name:
+                return True
+        if isinstance(node, Node):
+            for v in vars(node).values():
+                if self._has_addr_of(v, name):
+                    return True
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                if self._has_addr_of(v, name):
+                    return True
+        return False
+
+    def _find_kulisch_accs(self, fn: Fn) -> dict[str, tuple[str, str]]:
+        """Find local scalar f32/f64 variables updated additively inside @kulisch fn."""
+        if "kulisch" not in fn.attrs:
+            return {}
+        declared: dict[str, str] = {}
+        updated: set[str] = set()
+        for s in self._walk_stmts(fn.body):
+            if isinstance(s, Let):
+                t = (self.ck.resolve(s.type_ref) if s.type_ref is not None
+                     else (s.expr.ty if s.expr is not None else None))
+                if t is not None and not t.is_array and not t.ptr and t.base in ("f32", "f64"):
+                    declared[s.name] = t.base
+            elif isinstance(s, Assign):
+                m = self._match_kulisch_update(s)
+                if m is not None:
+                    updated.add(m[0])
+        out: dict[str, tuple[str, str]] = {}
+        for name in sorted(updated & set(declared)):
+            if self._has_addr_of(fn.body, name):
+                continue
+            out[name] = (declared[name], self.fresh(f"{name}_kc"))
+        return out
+
+    def _block_updates_kulisch(self, b: Block) -> bool:
+        if not self._kulisch_accs:
+            return False
+        for s in self._walk_stmts(b):
+            if isinstance(s, Assign) and isinstance(s.target, Ident) and s.target.name in self._kulisch_accs:
+                return True
+        return False
+
+    def _emit_kulisch_update(self, name: str, sign: str, rhs: Node) -> None:
+        base, kc = self._kulisch_accs[name]
+        # Avoid expanding `name` if it somehow appears on RHS; for regular terms
+        # we read `(v + v_kc)` normally.
+        if isinstance(rhs, Bin) and rhs.op == "*":
+            a_str = self.expr(rhs.left)
+            b_str = self.expr(rhs.right)
+            if sign == "-":
+                a_str = f"-({a_str})"
+            self.emit(f"xl_kulisch_fma_{base}(&{name}, &{kc}, {a_str}, {b_str});")
+        else:
+            r_str = self.expr(rhs)
+            if sign == "-":
+                r_str = f"-({r_str})"
+            self.emit(f"xl_kulisch_add_{base}(&{name}, &{kc}, {r_str});")
+
+    def _match_warp_reduce_loop(self, s: For, env: dict[str, Type]) -> Optional[dict[str, Any]]:
+        if not (isinstance(s.start, Num) and not num_is_float(s.start.raw)
+                and int(s.start.raw, 0) == 0):
+            return None
+        if len(s.body.stmts) != 1:
+            return None
+        st = s.body.stmts[0]
+        if isinstance(st, Assign):
+            m = self._match_kulisch_update(st)
+            if m is not None and m[1] == "+":
+                acc, _, rhs = m
+                at = env.get(acc)
+                if at is not None and not at.is_array and not at.ptr and at.base in ("f32", "f64"):
+                    if acc not in collect_names(rhs):
+                        return {"kind": "sum", "acc": acc, "base": at.base, "rhs": rhs}
+        elif isinstance(st, If) and st.otherwise is None and len(st.then.stmts) == 1:
+            c = st.cond
+            a = st.then.stmts[0]
+            if (isinstance(c, Bin) and c.op == ">" and isinstance(c.right, Ident)
+                    and isinstance(a, Assign) and a.op == "="
+                    and isinstance(a.target, Ident) and a.target.name == c.right.name
+                    and a.expr == c.left):
+                acc = c.right.name
+                at = env.get(acc)
+                if at is not None and not at.is_array and not at.ptr and at.base in ("f32", "f64"):
+                    if acc not in collect_names(c.left):
+                        return {"kind": "max", "acc": acc, "base": at.base, "rhs": c.left}
+        return None
+
+    def gen_warp_reduce_for(self, s: For, env: dict[str, Type]) -> bool:
+        width = int(self.ck.eval_const(self.fn_attrs["warp_reduce"][0])) if self.fn_attrs.get("warp_reduce") else 32
+        info = self._match_warp_reduce_loop(s, env)
+        if info is None:
+            return False
+        var = s.var
+        acc = info["acc"]
+        base = info["base"]
+        ct = "double" if base == "f64" else "float"
+        rhs = info["rhs"]
+        use_k = acc in self._kulisch_accs and info["kind"] == "sum"
+        end = self.fresh("_wend")
+        wn = self.fresh("_wn")
+        buf = self.fresh("_wbuf")
+        wl = self.fresh("_wl")
+        ws = self.fresh("_ws")
+        self.emit(f"const size_t {end} = (size_t)({self.expr(s.end)});")
+        self.emit(f"/* @warp_reduce({width}): deterministic {width}-lane chunked tree reduction */")
+        self.emit("{")
+        self.ind += 1
+        self.emit(f"size_t {var} = 0;")
+        self.emit(f"const size_t {wn} = ({end} / (size_t){width}) * (size_t){width};")
+        self.emit(f"for (; {var} < {wn}; {var} += (size_t){width}) {{")
+        self.ind += 1
+        self.emit(f"{ct} {buf}[{width}];")
+        if use_k:
+            kbuf = self.fresh("_wkc")
+            self.emit(f"{ct} {kbuf}[{width}];")
+        self.emit(f"for (size_t {wl} = 0; {wl} < (size_t){width}; ++{wl}) {{")
+        self.ind += 1
+        sub_env = dict(env)
+        sub_env[var] = Type("usize")
+        iv = self.fresh("_wi")
+        sub_env[iv] = Type("usize")
+        rhs_sub = _subst_ident(rhs, var, iv)
+        self.emit(f"size_t {iv} = {var} + {wl};")
+        if use_k:
+            self.emit(f"{buf}[{wl}] = ({ct})0; {kbuf}[{wl}] = ({ct})0;")
+            if isinstance(rhs_sub, Bin) and rhs_sub.op == "*":
+                self.emit(
+                    f"xl_kulisch_fma_{base}(&{buf}[{wl}], &{kbuf}[{wl}], "
+                    f"{self.expr(rhs_sub.left)}, {self.expr(rhs_sub.right)});"
+                )
+            else:
+                self.emit(f"xl_kulisch_add_{base}(&{buf}[{wl}], &{kbuf}[{wl}], {self.expr(rhs_sub)});")
+        else:
+            self.emit(f"{buf}[{wl}] = ({ct})({self.expr(rhs_sub)});")
+        self.ind -= 1
+        self.emit("}")
+        self.emit(f"for (size_t {ws} = (size_t){width >> 1}; {ws} > 0; {ws} >>= 1) {{")
+        self.ind += 1
+        self.emit(f"for (size_t {wl} = 0; {wl} < {ws}; ++{wl}) {{")
+        self.ind += 1
+        if info["kind"] == "sum":
+            if use_k:
+                self.emit(
+                    f"xl_kulisch_combine_{base}(&{buf}[{wl}], &{kbuf}[{wl}], "
+                    f"{buf}[{wl} + {ws}], {kbuf}[{wl} + {ws}]);"
+                )
+            else:
+                self.emit(f"{buf}[{wl}] += {buf}[{wl} + {ws}];")
+        else:
+            self.emit(f"if ({buf}[{wl} + {ws}] > {buf}[{wl}]) {buf}[{wl}] = {buf}[{wl} + {ws}];")
+        self.ind -= 1
+        self.emit("}")
+        self.ind -= 1
+        self.emit("}")
+        if use_k:
+            _, kc = self._kulisch_accs[acc]
+            self.emit(f"xl_kulisch_combine_{base}(&{acc}, &{kc}, {buf}[0], {kbuf}[0]);")
+        elif info["kind"] == "sum":
+            self.emit(f"{acc} += {buf}[0];")
+        else:
+            self.emit(f"if ({buf}[0] > {acc}) {acc} = {buf}[0];")
+        self.ind -= 1
+        self.emit("}")
+        self.emit(f"for (; {var} < {end}; ++{var}) {{")
+        self.ind += 1
+        if use_k:
+            self._emit_kulisch_update(acc, "+", rhs)
+        elif info["kind"] == "sum":
+            self.emit(f"{acc} += ({ct})({self.expr(rhs)});")
+        else:
+            tv = self.fresh("_wt")
+            self.emit(f"{ct} {tv} = ({ct})({self.expr(rhs)});")
+            self.emit(f"if ({tv} > {acc}) {acc} = {tv};")
+        self.ind -= 1
+        self.emit("}")
+        self.ind -= 1
+        self.emit("}")
+        return True
+
     def _emit_freivalds_check(self) -> None:
         if self._freivalds_info is None:
             return
@@ -2235,6 +2596,12 @@ class Codegen:
         deadline = self._persistent_deadline(fn)
         if deadline is not None:
             self.emit(f"#define XL_PERSISTENT_{name.upper()}_DEADLINE_S {deadline:.6g}")
+        pfmt = self._packed_fmt(fn)
+        if pfmt is not None:
+            self.emit(f'#define XL_PACKED_{name.upper()}_FMT "{pfmt}"')
+        wwidth = self._warp_reduce_width(fn)
+        if wwidth is not None:
+            self.emit(f"#define XL_WARP_REDUCE_{name.upper()}_WIDTH {wwidth}")
         sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
         quals = "XL_EXPORT " if "export" in fn.attrs else "static inline "
         self.emit(f"{quals}{self.ctype(ret)} xl_{name}({sig}) {{")
@@ -2245,6 +2612,9 @@ class Codegen:
         self._in_parallel_det = False
         self._freivalds_info = self._freivalds_spec(fn, params)
         self._fn_ret = ret
+        self._kulisch_accs = self._find_kulisch_accs(fn)
+        self._kulisch_declared = set()
+        self._kulisch_raw_depth = 0
         self.gen_block(fn.body, env, top=True)
         if self.used_stream:
             # non-temporal stores are unordered until fenced: make every write
@@ -2255,6 +2625,8 @@ class Codegen:
         if ret.base == "void" and self._freivalds_info is not None:
             self._emit_freivalds_check()
         self._freivalds_info = None
+        self._kulisch_accs = {}
+        self._kulisch_declared = set()
         self.ind -= 1
         self.emit("}")
         return self.lines
@@ -2297,8 +2669,25 @@ class Codegen:
                     self.emit(f"{self.ctype(t)} {s.name} = {init};")
                 else:
                     self.emit(f"{self.ctype(t)} {s.name} = {self.expr(s.expr)};")
+                if s.name in self._kulisch_accs:
+                    _, kc = self._kulisch_accs[s.name]
+                    self.emit(f"{self.ctype(t)} {kc} = ({self.ctype(t)})0;")
+                    self._kulisch_declared.add(s.name)
             return
         if isinstance(s, Assign):
+            if (isinstance(s.target, Ident) and s.target.name in self._kulisch_accs
+                    and s.target.name in self._kulisch_declared
+                    and s.target.name not in getattr(self, "_ren", {})):
+                m = self._match_kulisch_update(s)
+                if m is not None and m[0] not in collect_names(m[2]):
+                    self._emit_kulisch_update(m[0], m[1], m[2])
+                    return
+                if s.op == "=":
+                    _, kc = self._kulisch_accs[s.target.name]
+                    ct = self.ctype(Type(self._kulisch_accs[s.target.name][0]))
+                    rhs_s = self.expr(s.expr)
+                    self.emit(f"{s.target.name} = {rhs_s}; {kc} = ({ct})0;")
+                    return
             lhs = self.expr(s.target)
             self.emit(f"{lhs} {s.op} {self.expr(s.expr)};")
             return
@@ -2313,9 +2702,12 @@ class Codegen:
             if "parallel_det" in self.fn_attrs and not self._in_parallel_det:
                 if self.gen_parallel_det_for(s, env):
                     return
+            if "warp_reduce" in self.fn_attrs:
+                if self.gen_warp_reduce_for(s, env):
+                    return
             if self.gen_ternlog_vec_for(s, env):
                 return
-            if self.gen_vec_for(s, env):
+            if not self._block_updates_kulisch(s.body) and self.gen_vec_for(s, env):
                 return
             if self.gen_guarded_call_for(s, env):
                 return
@@ -2410,6 +2802,8 @@ class Codegen:
             return {"f32": "__m512", "i32": "__m512i"}[kind]
         if isa == "avx2":
             return {"f32": "__m256", "i32": "__m256i"}[kind]
+        if isa == "wasm128":
+            return "v128_t"
         return {"f32": "float32x4_t", "i32": "int32x4_t"}[kind]
 
     def vset1(self, isa: str, kind: str, s: str) -> str:
@@ -2417,6 +2811,8 @@ class Codegen:
             return f"_mm512_set1_ps({s})" if kind == "f32" else f"_mm512_set1_epi32({s})"
         if isa == "avx2":
             return f"_mm256_set1_ps({s})" if kind == "f32" else f"_mm256_set1_epi32({s})"
+        if isa == "wasm128":
+            return f"wasm_f32x4_splat({s})" if kind == "f32" else f"wasm_i32x4_splat({s})"
         return f"vdupq_n_f32({s})" if kind == "f32" else f"vdupq_n_s32({s})"
 
     def vbin(self, isa: str, op: str, kind: str, a: str, b: str) -> Optional[str]:
@@ -2427,6 +2823,9 @@ class Codegen:
             elif isa == "avx2":
                 ops = {"+": "_mm256_add_ps", "-": "_mm256_sub_ps",
                        "*": "_mm256_mul_ps", "/": "_mm256_div_ps"}
+            elif isa == "wasm128":
+                ops = {"+": "wasm_f32x4_add", "-": "wasm_f32x4_sub",
+                       "*": "wasm_f32x4_mul", "/": "wasm_f32x4_div"}
             else:
                 ops = {"+": "vaddq_f32", "-": "vsubq_f32",
                        "*": "vmulq_f32", "/": "vdivq_f32"}
@@ -2437,6 +2836,8 @@ class Codegen:
                 fn = "_mm512_add_epi32" if op == "+" else "_mm512_sub_epi32"
             elif isa == "avx2":
                 fn = "_mm256_add_epi32" if op == "+" else "_mm256_sub_epi32"
+            elif isa == "wasm128":
+                fn = "wasm_i32x4_add" if op == "+" else "wasm_i32x4_sub"
             else:
                 fn = "vaddq_s32" if op == "+" else "vsubq_s32"
             return f"{fn}({a}, {b})"
@@ -2449,6 +2850,8 @@ class Codegen:
         if isa == "avx2":
             return (f"_mm256_loadu_ps({addr})" if kind == "f32"
                     else f"_mm256_loadu_si256((const __m256i *)({addr}))")
+        if isa == "wasm128":
+            return f"wasm_v128_load({addr})"
         return f"vld1q_f32({addr})" if kind == "f32" else f"vld1q_s32({addr})"
 
     def vstore(self, isa: str, elem: str, addr: str, v: tuple[str, str]) -> Optional[str]:
@@ -2464,6 +2867,8 @@ class Codegen:
                         else f"_mm256_stream_ps({addr}, {c});")
             if isa == "avx512":
                 return f"_mm512_storeu_ps({addr}, {c});"
+            if isa == "wasm128":
+                return f"wasm_v128_store({addr}, {c});"
             return (f"_mm256_storeu_ps({addr}, {c});" if isa == "avx2"
                     else f"vst1q_f32({addr}, {c});")
         if elem == "i32" and kind == "i32":
@@ -2473,6 +2878,8 @@ class Codegen:
                         else f"_mm256_stream_si256((__m256i *)({addr}), {c});")
             if isa == "avx512":
                 return f"_mm512_storeu_si512((__m512i *)({addr}), {c});"
+            if isa == "wasm128":
+                return f"wasm_v128_store({addr}, {c});"
             return (f"_mm256_storeu_si256((__m256i *)({addr}), {c});" if isa == "avx2"
                     else f"vst1q_s32({addr}, {c});")
         if elem == "i8" and kind in ("i8", "i32"):
@@ -2493,6 +2900,15 @@ class Codegen:
                         "_mm256_extracti128_si256(_w, 1)); "
                         "__m128i _p8 = _mm_packs_epi16(_p16, _p16); "
                         f"_mm_storel_epi64((__m128i *)({addr}), _p8); }}")
+            if isa == "wasm128":
+                return (f"{{ v128_t _w = wasm_v128_and({c}, wasm_i32x4_splat(0xFF)); "
+                        "_w = wasm_i32x4_sub(_w, wasm_v128_and("
+                        "wasm_i32x4_gt(_w, wasm_i32x4_splat(127)), "
+                        "wasm_i32x4_splat(256))); "
+                        "v128_t _p16 = wasm_i16x8_narrow_i32x4(_w, _w); "
+                        "v128_t _p8 = wasm_i8x16_narrow_i16x8(_p16, _p16); "
+                        "int32_t _pk = wasm_i32x4_extract_lane(_p8, 0); "
+                        f"memcpy({addr}, &_pk, 4); }}")
             # NEON: vmovn narrows (truncates) instead of saturating
             return (f"{{ int16x4_t _p16 = vmovn_s32({c}); "
                     "int8x8_t _p8 = vmovn_s16(vcombine_s16(_p16, _p16)); "
@@ -2507,6 +2923,8 @@ class Codegen:
         if elem == "f32" and kind == "f32":
             if isa == "avx512":
                 return f"_mm512_storeu_ps({addr}, _mm512_add_ps(_mm512_loadu_ps({addr}), {c}));"
+            if isa == "wasm128":
+                return f"wasm_v128_store({addr}, wasm_f32x4_add(wasm_v128_load({addr}), {c}));"
             return (f"_mm256_storeu_ps({addr}, _mm256_add_ps(_mm256_loadu_ps({addr}), {c}));"
                     if isa == "avx2" else
                     f"vst1q_f32({addr}, vaddq_f32(vld1q_f32({addr}), {c}));")
@@ -2514,6 +2932,8 @@ class Codegen:
             if isa == "avx512":
                 return (f"_mm512_storeu_si512((__m512i *)({addr}), _mm512_add_epi32("
                         f"_mm512_loadu_si512((const __m512i *)({addr})), {c}));")
+            if isa == "wasm128":
+                return f"wasm_v128_store({addr}, wasm_i32x4_add(wasm_v128_load({addr}), {c}));"
             return (f"_mm256_storeu_si256((__m256i *)({addr}), _mm256_add_epi32("
                     f"_mm256_loadu_si256((const __m256i *)({addr})), {c}));"
                     if isa == "avx2" else
@@ -2607,6 +3027,8 @@ class Codegen:
                 if kind == "i32":
                     if isa == "avx512":
                         return ("f32", f"_mm512_cvtepi32_ps({c})")
+                    if isa == "wasm128":
+                        return ("f32", f"wasm_f32x4_convert_i32x4({c})")
                     return ("f32", f"_mm256_cvtepi32_ps({c})" if isa == "avx2"
                             else f"vcvtq_f32_s32({c})")
             if t.base == "i32":
@@ -2616,12 +3038,16 @@ class Codegen:
                     # C truncates toward zero, and all three intrinsics do too
                     if isa == "avx512":
                         return ("i32", f"_mm512_cvttps_epi32({c})")
+                    if isa == "wasm128":
+                        return ("i32", f"wasm_i32x4_trunc_sat_f32x4({c})")
                     return ("i32", f"_mm256_cvttps_epi32({c})" if isa == "avx2"
                             else f"vcvtq_s32_f32({c})")
             if t.base == "i8" and kind == "f32":
                 # the i8 store packs from i32 (vstore); cvttps truncates like C
                 if isa == "avx512":
                     return ("i32", f"_mm512_cvttps_epi32({c})")
+                if isa == "wasm128":
+                    return ("i32", f"wasm_i32x4_trunc_sat_f32x4({c})")
                 return ("i32", f"_mm256_cvttps_epi32({c})" if isa == "avx2"
                         else f"vcvtq_s32_f32({c})")
             if t.base == "i8" and kind == "i32":
@@ -2650,6 +3076,12 @@ class Codegen:
                                 f"{lut_var}[{lp}[2]], {lut_var}[{lp}[3]], "
                                 f"{lut_var}[{lp}[4]], {lut_var}[{lp}[5]], "
                                 f"{lut_var}[{lp}[6]], {lut_var}[{lp}[7]]);"
+                            )
+                        elif isa == "wasm128":
+                            pre.append(
+                                f"v128_t {lv} = wasm_f32x4_make("
+                                f"{lut_var}[{lp}[0]], {lut_var}[{lp}[1]], "
+                                f"{lut_var}[{lp}[2]], {lut_var}[{lp}[3]]);"
                             )
                         else:
                             la = self.fresh("_la")
@@ -2681,6 +3113,9 @@ class Codegen:
                                 return ("f32",
                                         f"_mm256_castsi256_ps(_mm256_slli_epi32("
                                         f"_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)({addr}))), 16))")
+                            if isa == "wasm128":
+                                return ("f32",
+                                        f"wasm_i32x4_shl(wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero({addr})), 16)")
                             return ("f32",
                                     f"vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16({addr})), 16))")
             if n in self.ck.fns:
@@ -2698,11 +3133,15 @@ class Codegen:
                     return ("f32",
                             f"_mm512_castsi512_ps(_mm512_andnot_si512("
                             f"_mm512_set1_epi32((int)0x80000000u), _mm512_castps_si512({cs[0]})))")
+                if isa == "wasm128":
+                    return ("f32", f"wasm_f32x4_abs({cs[0]})")
                 return ("f32", f"_mm256_andnot_ps(_mm256_set1_ps(-0.0f), {cs[0]})"
                         if isa == "avx2" else f"vabsq_f32({cs[0]})")
             if n == "round" and kinds[0] == "f32":
                 if isa == "avx512":
                     return ("f32", f"xl_vround_ps_512({cs[0]})")
+                if isa == "wasm128":
+                    return ("f32", f"xl_vround_wasm128({cs[0]})")
                 return ("f32", f"xl_vround_ps({cs[0]})" if isa == "avx2"
                         else f"xl_vround_f32({cs[0]})")
             if n == "clamp" and len(kinds) == 3:
@@ -2711,6 +3150,8 @@ class Codegen:
                 if all(k == "f32" for k in kinds):
                     if isa == "avx512":
                         return ("f32", f"_mm512_max_ps({cs[1]}, _mm512_min_ps({cs[2]}, {cs[0]}))")
+                    if isa == "wasm128":
+                        return ("f32", f"wasm_f32x4_pmax({cs[1]}, wasm_f32x4_pmin({cs[0]}, {cs[2]}))")
                     mn = (f"_mm256_min_ps({cs[2]}, {cs[0]})" if isa == "avx2"
                           else f"vminq_f32({cs[2]}, {cs[0]})")
                     mx = (f"_mm256_max_ps({cs[1]}, {mn})" if isa == "avx2"
@@ -2721,6 +3162,8 @@ class Codegen:
                         return ("i32", f"_mm512_max_epi32(_mm512_min_epi32({cs[0]}, {cs[2]}), {cs[1]})")
                     if isa == "avx2":
                         return ("i32", f"_mm256_max_epi32(_mm256_min_epi32({cs[0]}, {cs[2]}), {cs[1]})")
+                    if isa == "wasm128":
+                        return ("i32", f"wasm_i32x4_max(wasm_i32x4_min({cs[0]}, {cs[2]}), {cs[1]})")
                     return ("i32", f"vmaxq_s32(vminq_s32({cs[0]}, {cs[2]}), {cs[1]})")
             return None
         if isinstance(e, Ternary):
@@ -2746,6 +3189,13 @@ class Codegen:
             if isa == "avx2":
                 return ("f32",
                         f"_mm256_blendv_ps({vb[1]}, {va[1]}, _mm256_cmp_ps({vl[1]}, {vr[1]}, {preds[c.op]}))")
+            if isa == "wasm128":
+                wcmps = {
+                    "<": "wasm_f32x4_lt", "<=": "wasm_f32x4_le",
+                    ">": "wasm_f32x4_gt", ">=": "wasm_f32x4_ge",
+                    "==": "wasm_f32x4_eq", "!=": "wasm_f32x4_ne",
+                }
+                return ("f32", f"wasm_v128_bitselect({va[1]}, {vb[1]}, {wcmps[c.op]}({vl[1]}, {vr[1]}))")
             if c.op == "!=":
                 mask = f"vmvnq_u32(vceqq_f32({vl[1]}, {vr[1]}))"
             else:
@@ -3318,7 +3768,7 @@ class Codegen:
         if info is None:
             return False
         plans: dict[str, list[tuple[list[str], str]]] = {}
-        for isa in ("avx512", "avx2", "neon"):
+        for isa in ("avx512", "avx2", "neon", "wasm128"):
             chunks: list[tuple[list[str], str]] = []
             for k in range(4):
                 pre: list[str] = []
@@ -3336,8 +3786,11 @@ class Codegen:
         self.emit(f"const size_t {end} = (size_t)({self.expr(s.end)});")
         inner = dict(env)
         inner[var] = Type("usize")
-        isa_macros = {"avx512": "__AVX512F__", "avx2": "__AVX2__", "neon": "__ARM_NEON"}
-        for k, isa in enumerate([x for x in ("avx512", "avx2", "neon") if x in plans]):
+        isa_macros = {
+            "avx512": "__AVX512F__", "avx2": "__AVX2__",
+            "neon": "__ARM_NEON", "wasm128": "__wasm_simd128__",
+        }
+        for k, isa in enumerate([x for x in ("avx512", "avx2", "neon", "wasm128") if x in plans]):
             self.emit(f"#{'if' if k == 0 else 'elif'} defined({isa_macros[isa]})")
             chunks = plans[isa]
             step = VLANES[isa] * len(chunks)
@@ -3365,6 +3818,13 @@ class Codegen:
                 mvar = self.fresh("_gm")
                 self.emit(f"int {mvar} = {' | '.join(cmps)};")
                 hit_cond = mvar
+            elif isa == "wasm128":
+                acc_cmp = None
+                for ci, (_, vc) in enumerate(chunks):
+                    cvar = self.fresh(f"_gc{ci}")
+                    self.emit(f"v128_t {cvar} = wasm_f32x4_gt({vc}, {vth});")
+                    acc_cmp = cvar if acc_cmp is None else f"wasm_v128_or({acc_cmp}, {cvar})"
+                hit_cond = f"wasm_v128_any_true({acc_cmp})"
             else:
                 acc_cmp = None
                 for ci, (_, vc) in enumerate(chunks):
@@ -3413,7 +3873,7 @@ class Codegen:
                 and int(s.start.raw, 0) == 0):
             return False
         plans: dict[str, list[dict[str, Any]]] = {}
-        for isa in ("avx512", "avx2", "neon"):
+        for isa in ("avx512", "avx2", "neon", "wasm128"):
             luts: dict[str, str] = {}
             p = self.vplan(s.body, isa, s.var, luts=luts)
             if p is None:
@@ -3437,8 +3897,11 @@ class Codegen:
         self.emit(f"const size_t {end} = (size_t)({self.expr(s.end)});")
         inner = dict(env)
         inner[s.var] = Type("usize")
-        isa_macros = {"avx512": "__AVX512F__", "avx2": "__AVX2__", "neon": "__ARM_NEON"}
-        for k, isa in enumerate([x for x in ("avx512", "avx2", "neon") if x in plans]):
+        isa_macros = {
+            "avx512": "__AVX512F__", "avx2": "__AVX2__",
+            "neon": "__ARM_NEON", "wasm128": "__wasm_simd128__",
+        }
+        for k, isa in enumerate([x for x in ("avx512", "avx2", "neon", "wasm128") if x in plans]):
             self.emit(f"#{'if' if k == 0 else 'elif'} defined({isa_macros[isa]})")
             self.emit_plan(plans[isa], s, end, inner, isa)
         self.emit("#else")
@@ -3470,6 +3933,13 @@ class Codegen:
             mvar = self.fresh("_am")
             self.emit(f"int {mvar} = {' | '.join(cmps)};")
             hit_cond = mvar
+        elif isa == "wasm128":
+            acc_cmp = None
+            for ci, p in enumerate(chunks):
+                cvar = self.fresh(f"_ac{ci}")
+                self.emit(f"v128_t {cvar} = wasm_f32x4_gt({p['red']['vexpr']}, {acc});")
+                acc_cmp = cvar if acc_cmp is None else f"wasm_v128_or({acc_cmp}, {cvar})"
+            hit_cond = f"wasm_v128_any_true({acc_cmp})"
         else:
             acc_cmp = None
             for ci, p in enumerate(chunks):
@@ -3487,6 +3957,8 @@ class Codegen:
             off = ci * lanes
             if isa == "avx512":
                 self.emit(f"_mm512_storeu_ps({chunk_arr} + {off}, {p['red']['vexpr']});")
+            elif isa == "wasm128":
+                self.emit(f"wasm_v128_store({chunk_arr} + {off}, {p['red']['vexpr']});")
             else:
                 self.emit(f"_mm256_storeu_ps({chunk_arr} + {off}, {p['red']['vexpr']});"
                           if isa == "avx2"
@@ -3559,9 +4031,12 @@ class Codegen:
             elif reds:
                 # max(v, m): on a NaN v the second operand (m) survives, which
                 # is exactly what `if (v > m) m = v` does
-                fn = ("_mm512_max_ps" if isa == "avx512"
-                      else ("_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"))
-                self.emit(f"{accs[0]} = {fn}({reds[0]['vexpr']}, {accs[0]});")
+                if isa == "wasm128":
+                    self.emit(f"{accs[0]} = wasm_f32x4_pmax({accs[0]}, {reds[0]['vexpr']});")
+                else:
+                    fn = ("_mm512_max_ps" if isa == "avx512"
+                          else ("_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"))
+                    self.emit(f"{accs[0]} = {fn}({reds[0]['vexpr']}, {accs[0]});")
         self.ind -= 1
         self.emit("}")
         if reds and not is_argmax:
@@ -3570,6 +4045,8 @@ class Codegen:
                 self.emit(f"float {tmp}[{lanes}];")
                 if isa == "avx512":
                     self.emit(f"_mm512_storeu_ps({tmp}, {acc});")
+                elif isa == "wasm128":
+                    self.emit(f"wasm_v128_store({tmp}, {acc});")
                 else:
                     self.emit(f"_mm256_storeu_ps({tmp}, {acc});" if isa == "avx2"
                               else f"vst1q_f32({tmp}, {acc});")
@@ -3620,6 +4097,11 @@ class Codegen:
                 return cval(self.ck.genv[e.name])
             if not getattr(e, "_is_local", False) and e.name in self.ck.consts:
                 return cval(self.ck.consts[e.name])
+            if (e.name in self._kulisch_accs and e.name in self._kulisch_declared
+                    and self._kulisch_raw_depth == 0
+                    and e.name not in getattr(self, "_ren", {})):
+                _, kc = self._kulisch_accs[e.name]
+                return f"({e.name} + {kc})"
             return e.name
         if isinstance(e, Cast):
             t = self.ck.resolve(e.type)
@@ -3751,6 +4233,23 @@ class Codegen:
         if n == "ternlog_u32":
             return (f"xl_ternlog_u32((uint32_t)({args[0]}), (uint32_t)({args[1]}), "
                     f"(uint32_t)({args[2]}), (uint32_t)({args[3]}))")
+        if n == "b243_pack5":
+            return (f"xl_b243_pack5((int32_t)({args[0]}), (int32_t)({args[1]}), "
+                    f"(int32_t)({args[2]}), (int32_t)({args[3]}), (int32_t)({args[4]}))")
+        if n == "b243_unpack":
+            return f"xl_b243_unpack((uint8_t)({args[0]}), (uint32_t)({args[1]}))"
+        if n == "int4_pack2":
+            return f"xl_int4_pack2((int32_t)({args[0]}), (int32_t)({args[1]}))"
+        if n in ("int4_lo", "int4_hi"):
+            return f"xl_{n}((uint8_t)({args[0]}))"
+        if n == "bf16_to_f32":
+            return f"xl_bf16_to_f32((uint16_t)({args[0]}))"
+        if n == "f32_to_bf16":
+            return f"xl_f32_to_bf16((float)({args[0]}))"
+        if n in ("warp_reduce_sum_f32", "warp_reduce_max_f32"):
+            return f"xl_{n}((float)({args[0]}))"
+        if n == "warp_reduce_sum_f64":
+            return f"xl_warp_reduce_sum_f64((double)({args[0]}))"
         if n == "print":
             t = e.args[0].ty
             a = args[0]
@@ -3778,21 +4277,403 @@ class Codegen:
 
 
 # --------------------------------------------------------------------------
-# Driver
+# Freestanding WASM32 SIMD128 backend (0 imports)
 # --------------------------------------------------------------------------
 
-def generate(prog: Program) -> tuple[str, list[dict[str, Any]]]:
-    """Check a merged program, emit one C translation unit and its manifest."""
-    ck = Checker(prog)
-    ck.check()
-    c = Codegen(prog, ck)
-    code = c.generate()
+WASM_PREAMBLE = [
+    "/* generated by xlc --target wasm (freestanding, 0 imports) - do not edit */",
+    "#include <stdbool.h>",
+    "#include <stddef.h>",
+    "#include <stdint.h>",
+    "#if defined(__wasm_simd128__)",
+    "#include <wasm_simd128.h>",
+    "static inline v128_t xl_vround_wasm128(v128_t v) {",
+    "    v128_t h = wasm_v128_or(wasm_v128_and(v, wasm_i32x4_splat((int)0x80000000u)),",
+    "                            wasm_f32x4_splat(0.5f));",
+    "    return wasm_f32x4_trunc(wasm_f32x4_add(v, h));",
+    "}",
+    "#endif",
+    "",
+    "#ifndef INFINITY",
+    "#define INFINITY (__builtin_inff())",
+    "#endif",
+    "",
+    "/* freestanding memory ops (avoid libc imports) */",
+    "__attribute__((noinline)) void *xl_wasm_memcpy(void *dst, const void *src, size_t n) {",
+    "    unsigned char *d = (unsigned char *)dst;",
+    "    const unsigned char *s = (const unsigned char *)src;",
+    "    for (size_t i = 0; i < n; ++i) d[i] = s[i];",
+    "    return dst;",
+    "}",
+    "__attribute__((noinline)) void *xl_wasm_memset(void *dst, int v, size_t n) {",
+    "    unsigned char *d = (unsigned char *)dst;",
+    "    for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)v;",
+    "    return dst;",
+    "}",
+    "#if defined(__wasm__)",
+    "void *memcpy(void *dst, const void *src, size_t n) { return xl_wasm_memcpy(dst, src, n); }",
+    "void *memset(void *dst, int v, size_t n) { return xl_wasm_memset(dst, v, n); }",
+    "#endif",
+    "",
+    "/* bump allocator over linear memory (exported for host buffer staging) */",
+    "#if defined(__wasm__)",
+    "extern unsigned char __heap_base;",
+    "static size_t _xl_wasm_top = 0;",
+    '__attribute__((export_name("xl_wasm_reset")))',
+    "void xl_wasm_reset(void) { _xl_wasm_top = (size_t)&__heap_base; }",
+    '__attribute__((export_name("xl_wasm_alloc")))',
+    "uint32_t xl_wasm_alloc(uint32_t bytes) {",
+    "    if (_xl_wasm_top == 0) _xl_wasm_top = (size_t)&__heap_base;",
+    "    size_t aligned = (_xl_wasm_top + 15u) & ~(size_t)15u;",
+    "    size_t next = aligned + (size_t)bytes;",
+    "    size_t mem_bytes = (size_t)__builtin_wasm_memory_size(0) * 65536u;",
+    "    if (next > mem_bytes) {",
+    "        size_t need = ((next - mem_bytes) + 65535u) / 65536u;",
+    "        (void)__builtin_wasm_memory_grow(0, need);",
+    "    }",
+    "    _xl_wasm_top = next;",
+    "    return (uint32_t)aligned;",
+    "}",
+    "#endif",
+    "",
+    "/* bit reinterpretation */",
+    "static inline uint32_t xl_bits_f32(float x) { uint32_t u; xl_wasm_memcpy(&u, &x, 4); return u; }",
+    "static inline float xl_from_bits_f32(uint32_t u) { float x; xl_wasm_memcpy(&x, &u, 4); return x; }",
+    "static inline uint32_t xl_lcg_next(uint32_t s) { return s * 1664525u + 1013904223u; }",
+    "static inline int xl_popcount(uint64_t x) { return __builtin_popcountll(x); }",
+    "static inline float xl_clamp_f(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }",
+    "static inline double xl_clamp_d(double x, double lo, double hi) { return x < lo ? lo : (x > hi ? hi : x); }",
+    "static inline int64_t xl_clamp_i(int64_t x, int64_t lo, int64_t hi) { return x < lo ? lo : (x > hi ? hi : x); }",
+    "#define xl_clamp(x, lo, hi) _Generic((x), float: xl_clamp_f, double: xl_clamp_d, default: xl_clamp_i)(x, lo, hi)",
+    "",
+    "/* freestanding math (zero libm imports) */",
+    "static inline float xl_fabsf(float x) { return __builtin_fabsf(x); }",
+    "static inline double xl_fabs(double x) { return __builtin_fabs(x); }",
+    "static inline float xl_fmaxf(float a, float b) { return a > b ? a : (b == b ? b : a); }",
+    "static inline float xl_fminf(float a, float b) { return a < b ? a : (b == b ? b : a); }",
+    "static inline double xl_fmax(double a, double b) { return a > b ? a : (b == b ? b : a); }",
+    "static inline double xl_fmin(double a, double b) { return a < b ? a : (b == b ? b : a); }",
+    "static inline float xl_roundf(float x) { return __builtin_truncf(x + (x >= 0.0f ? 0.5f : -0.5f)); }",
+    "static inline double xl_round(double x) { return __builtin_trunc(x + (x >= 0.0 ? 0.5 : -0.5)); }",
+    "static inline float xl_exp_fast(float x) {",
+    "    if (x > 88.7f) x = 88.7f;",
+    "    if (x < -87.3f) return 0.0f;",
+    "    float k = __builtin_floorf(x * 1.4426950408889634f + 0.5f);",
+    "    float r = x - k * 0.6931471805599453f;",
+    "    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.008333334f))));",
+    "    int ki = (int)k + 127;",
+    "    if (ki <= 0) return 0.0f;",
+    "    if (ki >= 255) return INFINITY;",
+    "    return p * xl_from_bits_f32((uint32_t)ki << 23);",
+    "}",
+    "static inline double xl_exp_d(double x) {",
+    "    if (x > 709.0) x = 709.0;",
+    "    if (x < -708.0) return 0.0;",
+    "    double k = __builtin_floor(x * 1.4426950408889634 + 0.5);",
+    "    double r = x - k * 0.6931471805599453;",
+    "    double p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * 0.001388888888888889)))));",
+    "    int ki = (int)k;",
+    "    double s = 1.0;",
+    "    if (ki > 0) { for (int i = 0; i < ki; ++i) s *= 2.0; }",
+    "    else if (ki < 0) { for (int i = 0; i < -ki; ++i) s *= 0.5; }",
+    "    return p * s;",
+    "}",
+    "static inline float xl_log_fast(float x) {",
+    "    if (x <= 0.0f) return -INFINITY;",
+    "    uint32_t u = xl_bits_f32(x);",
+    "    int e = (int)((u >> 23) & 0xFFu) - 127;",
+    "    float m = xl_from_bits_f32((u & 0x007FFFFFu) | 0x3F800000u);",
+    "    if (m > 1.41421356f) { m *= 0.5f; e += 1; }",
+    "    float t = (m - 1.0f) / (m + 1.0f);",
+    "    float t2 = t * t;",
+    "    float l = 2.0f * t * (1.0f + t2 * (0.33333334f + t2 * (0.2f + t2 * (0.14285715f + t2 * 0.11111111f))));",
+    "    return l + (float)e * 0.6931471805599453f;",
+    "}",
+    "static inline float xl_sigmoid_f(float x) { return 1.0f / (1.0f + xl_exp_fast(-x)); }",
+    "static inline double xl_sigmoid_d(double x) { return 1.0 / (1.0 + xl_exp_d(-x)); }",
+    "static inline float xl_sigmoid_fast(float x) { return xl_sigmoid_f(x); }",
+    "static inline float xl_silu_fast(float x) { return x * xl_sigmoid_f(x); }",
+    "static inline float xl_tanh_fast(float x) {",
+    "    if (x > 15.0f) return 1.0f;",
+    "    if (x < -15.0f) return -1.0f;",
+    "    float e2 = xl_exp_fast(2.0f * x);",
+    "    return (e2 - 1.0f) / (e2 + 1.0f);",
+    "}",
+    "static inline float xl_gelu_fast(float x) {",
+    "    return 0.5f * x * (1.0f + xl_tanh_fast(0.7978845608f * (x + 0.044715f * x * x * x)));",
+    "}",
+    "static inline float xl_softplus(float x) { float ax = xl_fabsf(x); return xl_fmaxf(x, 0.0f) + xl_log_fast(1.0f + xl_exp_fast(-ax)); }",
+    "static inline float xl_softplus_fast(float x) { return xl_softplus(x); }",
+    "static inline float xl_mish(float x) { return x * xl_tanh_fast(xl_softplus(x)); }",
+    "static inline float xl_mish_fast(float x) { return xl_mish(x); }",
+    "static inline float xl_swiglu(float g, float u) { return u * xl_silu_fast(g); }",
+    "static inline float xl_swiglu_fast(float g, float u) { return xl_swiglu(g, u); }",
+    "static inline float xl_erf_fast(float x) {",
+    "    float ax = xl_fabsf(x);",
+    "    float t = 1.0f / (1.0f + 0.3275911f * ax);",
+    "    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * xl_exp_fast(-ax * ax);",
+    "    return x < 0.0f ? -y : y;",
+    "}",
+    "static inline float xl_normcdf(float x) { return 0.5f * (1.0f + xl_erf_fast(x * 0.7071067811865476f)); }",
+    "static inline float xl_normcdf_fast(float x) { return xl_normcdf(x); }",
+    "static inline float xl_spear_fast_silu(float x) { return 1.016356f * xl_fmaxf(0.0f, x) - 0.1584898f; }",
+    "static inline float xl_spear_fast_gelu(float x) { return 1.0107188f * xl_fmaxf(0.0f, x) - 0.0576841f; }",
+    "static inline float xl_spear_fast_sigmoid(float x) { return 0.619014f * x / (1.369594f + xl_fabsf(x)) + 0.5f; }",
+    "static inline float xl_spear_fast_tanh(float x) { return 1.0070474f * xl_clamp_f(x, -0.808092f, 1.0f) - 0.0675871f; }",
+    "static inline float xl_spear_fast_softplus(float x) { return 0.940496f * xl_fmaxf(0.0f, x) + 0.2599381f; }",
+    "static inline float xl_spear_fast_mish(float x) { return 1.0300377f * xl_fmaxf(0.0f, x) - 0.1372095f; }",
+    "static inline float xl_spear_fast_normcdf(float x) { return 0.598605f * x / (0.745251f + xl_fabsf(x)) + 0.5f; }",
+    "static inline float xl_spear_fast_swiglu(float g, float u) { return u * (1.020356f * xl_fmaxf(0.0f, g) - 0.198136f); }",
+    "static inline uint32_t xl_ternlog_u32(uint32_t a, uint32_t b, uint32_t c, uint32_t imm8) {",
+    "    uint32_t na = ~a, nb = ~b, nc = ~c, r = 0u;",
+    "    r |= (na & nb & nc) & (0u - ((imm8 >> 0) & 1u));",
+    "    r |= (na & nb &  c) & (0u - ((imm8 >> 1) & 1u));",
+    "    r |= (na &  b & nc) & (0u - ((imm8 >> 2) & 1u));",
+    "    r |= (na &  b &  c) & (0u - ((imm8 >> 3) & 1u));",
+    "    r |= ( a & nb & nc) & (0u - ((imm8 >> 4) & 1u));",
+    "    r |= ( a & nb &  c) & (0u - ((imm8 >> 5) & 1u));",
+    "    r |= ( a &  b & nc) & (0u - ((imm8 >> 6) & 1u));",
+    "    r |= ( a &  b &  c) & (0u - ((imm8 >> 7) & 1u));",
+    "    return r;",
+    "}",
+    "/* packed format built-ins */",
+    "static inline uint8_t xl_b243_pack5(int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4) {",
+    "    int32_t d0 = t0 < -1 ? 0 : (t0 > 1 ? 2 : t0 + 1);",
+    "    int32_t d1 = t1 < -1 ? 0 : (t1 > 1 ? 2 : t1 + 1);",
+    "    int32_t d2 = t2 < -1 ? 0 : (t2 > 1 ? 2 : t2 + 1);",
+    "    int32_t d3 = t3 < -1 ? 0 : (t3 > 1 ? 2 : t3 + 1);",
+    "    int32_t d4 = t4 < -1 ? 0 : (t4 > 1 ? 2 : t4 + 1);",
+    "    return (uint8_t)(d0 + 3 * (d1 + 3 * (d2 + 3 * (d3 + 3 * d4))));",
+    "}",
+    "static inline int32_t xl_b243_unpack(uint8_t b, uint32_t idx) {",
+    "    static const uint32_t p3[5] = {1u, 3u, 9u, 27u, 81u};",
+    "    if (idx >= 5u) return 0;",
+    "    return (int32_t)(((uint32_t)b / p3[idx]) % 3u) - 1;",
+    "}",
+    "static inline uint8_t xl_int4_pack2(int32_t lo, int32_t hi) {",
+    "    return (uint8_t)(((uint32_t)lo & 0xFu) | (((uint32_t)hi & 0xFu) << 4));",
+    "}",
+    "static inline int32_t xl_int4_lo(uint8_t b) {",
+    "    int32_t v = (int32_t)((uint32_t)b & 0xFu);",
+    "    return (v >= 8) ? (v - 16) : v;",
+    "}",
+    "static inline int32_t xl_int4_hi(uint8_t b) {",
+    "    int32_t v = (int32_t)(((uint32_t)b >> 4) & 0xFu);",
+    "    return (v >= 8) ? (v - 16) : v;",
+    "}",
+    "static inline float xl_bf16_to_f32(uint16_t bits) { return xl_from_bits_f32((uint32_t)bits << 16); }",
+    "static inline uint16_t xl_f32_to_bf16(float x) {",
+    "    uint32_t u = xl_bits_f32(x);",
+    "    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return (uint16_t)((u >> 16) | 0x0040u);",
+    "    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);",
+    "}",
+    "/* Kulisch EFT with pure Veltkamp TwoProd (zero libm fma import) */",
+    "static inline void xl_kulisch_add_f64(double *sum, double *comp, double x) {",
+    "    double s = *sum + x;",
+    "    double v = s - *sum;",
+    "    double e = (*sum - (s - v)) + (x - v);",
+    "    *sum = s;",
+    "    *comp += e;",
+    "}",
+    "static inline void xl_kulisch_add_f32(float *sum, float *comp, float x) {",
+    "    float s = *sum + x;",
+    "    float v = s - *sum;",
+    "    float e = (*sum - (s - v)) + (x - v);",
+    "    *sum = s;",
+    "    *comp += e;",
+    "}",
+    "static inline void xl_kulisch_fma_f64(double *sum, double *comp, double a, double b) {",
+    "    double p = a * b;",
+    "    double ca = 134217729.0 * a; double ah = ca - (ca - a); double al = a - ah;",
+    "    double cb = 134217729.0 * b; double bh = cb - (cb - b); double bl = b - bh;",
+    "    double pe = ((ah * bh - p) + ah * bl + al * bh) + al * bl;",
+    "    xl_kulisch_add_f64(sum, comp, p);",
+    "    *comp += pe;",
+    "}",
+    "static inline void xl_kulisch_fma_f32(float *sum, float *comp, float a, float b) {",
+    "    float p = a * b;",
+    "    float ca = 4097.0f * a; float ah = ca - (ca - a); float al = a - ah;",
+    "    float cb = 4097.0f * b; float bh = cb - (cb - b); float bl = b - bh;",
+    "    float pe = ((ah * bh - p) + ah * bl + al * bh) + al * bl;",
+    "    xl_kulisch_add_f32(sum, comp, p);",
+    "    *comp += pe;",
+    "}",
+    "static inline void xl_kulisch_combine_f64(double *s1, double *c1, double s2, double c2) {",
+    "    xl_kulisch_add_f64(s1, c1, s2);",
+    "    *c1 += c2;",
+    "}",
+    "static inline void xl_kulisch_combine_f32(float *s1, float *c1, float s2, float c2) {",
+    "    xl_kulisch_add_f32(s1, c1, s2);",
+    "    *c1 += c2;",
+    "}",
+    "static inline float xl_warp_reduce_sum_f32(float v) { return v; }",
+    "static inline float xl_warp_reduce_max_f32(float v) { return v; }",
+    "static inline double xl_warp_reduce_sum_f64(double v) { return v; }",
+    "",
+]
+
+
+class WasmCodegen(Codegen):
+    """Emit freestanding, zero-import C99 tailored for clang --target=wasm32 -msimd128."""
+
+    def gen_fn(self, fn: Fn, cname: Optional[str] = None,
+               params: Optional[list[tuple[str, Type]]] = None,
+               ret: Optional[Type] = None) -> list[str]:
+        lines = super().gen_fn(fn, cname=cname, params=params, ret=ret)
+        name = cname or fn.name
+        if "export" in fn.attrs:
+            out = []
+            for ln in lines:
+                if ln.startswith("XL_EXPORT "):
+                    out.append(f'__attribute__((export_name("xl_{name}")))')
+                    out.append(ln[len("XL_EXPORT "):])
+                else:
+                    out.append(ln)
+            return out
+        return lines
+
+    def generate(self) -> str:
+        fns: list[str] = []
+        for d in self.prog.decls:
+            if isinstance(d, Fn) and not d.extern and not d.generics:
+                fns.extend(self.gen_fn(d))
+                fns.append("")
+        out = list(WASM_PREAMBLE)
+        for d in self.prog.decls:
+            if isinstance(d, StructDecl):
+                out.extend(self.gen_struct(d))
+                out.append("")
+        for d in self.prog.decls:
+            if isinstance(d, Fn) and d.extern:
+                raise XLError(
+                    f"wasm target: extern function {d.name!r} would require a host import "
+                    f"(0-import invariant)", d.line, d.col)
+        specs = self.specializations()
+        for d in self.prog.decls:
+            if isinstance(d, Fn) and not d.extern and not d.generics:
+                params, ret = self.ck.fns[d.name]
+                sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
+                if "export" in d.attrs:
+                    out.append(f'__attribute__((export_name("xl_{d.name}")))')
+                    out.append(f"{self.ctype(ret)} xl_{d.name}({sig});")
+                else:
+                    out.append(f"static inline {self.ctype(ret)} xl_{d.name}({sig});")
+        for fn, _, name, params, ret in specs:
+            sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
+            if "export" in fn.attrs:
+                out.append(f'__attribute__((export_name("xl_{name}")))')
+                out.append(f"{self.ctype(ret)} xl_{name}({sig});")
+            else:
+                out.append(f"static inline {self.ctype(ret)} xl_{name}({sig});")
+        out.append("")
+        out.extend(fns)
+        for fn, binds, name, _, _ in specs:
+            params, ret = self.ck.recheck_instance(fn, binds)
+            old = self.ck.genv
+            self.ck.genv = dict(binds)
+            try:
+                out.extend(self.gen_fn(fn, cname=name, params=params, ret=ret))
+            finally:
+                self.ck.genv = old
+            out.append("")
+        return "\n".join(out) + "\n"
+
+    def call(self, e: Call) -> str:
+        n = e.name
+        if n in ("print", "newline", "alloc", "free") or n in STR_FNS:
+            raise XLError(
+                f"wasm target: builtin {n!r} requires host/libc imports (violates 0-import invariant)",
+                e.line, e.col)
+        args = [self.expr(a) for a in e.args]
+        f64 = any(a.ty and a.ty.base == "f64" for a in e.args)
+        f32 = any(a.ty and a.ty.base == "f32" for a in e.args)
+        if n == "fabs":
+            return f"xl_fabs({args[0]})" if f64 else f"xl_fabsf({args[0]})"
+        if n == "sqrt":
+            return f"__builtin_sqrt({args[0]})" if f64 else f"__builtin_sqrtf({args[0]})"
+        if n == "round":
+            return f"xl_round({args[0]})" if f64 else f"xl_roundf({args[0]})"
+        if n in ("floor", "ceil", "trunc"):
+            sfx = "" if f64 else "f"
+            return f"__builtin_{n}{sfx}({args[0]})"
+        if n == "fmax":
+            return f"xl_fmax({args[0]}, {args[1]})" if f64 else f"xl_fmaxf({args[0]}, {args[1]})"
+        if n == "fmin":
+            return f"xl_fmin({args[0]}, {args[1]})" if f64 else f"xl_fminf({args[0]}, {args[1]})"
+        if n == "exp":
+            return f"xl_exp_d({args[0]})" if f64 else f"xl_exp_fast({args[0]})"
+        if n == "log":
+            return f"xl_log_fast((float)({args[0]}))"
+        if n == "tanh":
+            return f"xl_tanh_fast((float)({args[0]}))"
+        if n == "erf":
+            return f"xl_erf_fast((float)({args[0]}))"
+        if n == "fma":
+            return f"(({args[0]}) * ({args[1]}) + ({args[2]}))"
+        if n == "rsqrt":
+            return f"(1.0/(__builtin_sqrt({args[0]})))" if f64 else f"(1.0f/(__builtin_sqrtf({args[0]})))"
+        return super().call(e)
+
+
+def _read_uleb128(data: bytes, pos: int) -> tuple[int, int]:
+    val, shift = 0, 0
+    while True:
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def verify_wasm_zero_imports(wasm_bytes: bytes) -> dict[str, Any]:
+    """Parse a WASM binary and verify magic/version, imports == 0, exports, SIMD128."""
+    if len(wasm_bytes) < 8 or wasm_bytes[:4] != b"\x00asm":
+        raise XLError("invalid WASM binary: missing \\0asm magic")
+    version = int.from_bytes(wasm_bytes[4:8], "little")
+    if version != 1:
+        raise XLError(f"unsupported WASM version {version}")
+    pos = 8
+    imports = 0
+    exports: list[str] = []
+    has_simd128 = False
+    while pos < len(wasm_bytes):
+        sec_id = wasm_bytes[pos]
+        pos += 1
+        sec_size, pos = _read_uleb128(wasm_bytes, pos)
+        sec_end = pos + sec_size
+        if sec_id == 2:  # import section
+            cnt, _ = _read_uleb128(wasm_bytes, pos)
+            imports += cnt
+        elif sec_id == 7:  # export section
+            cnt, ep = _read_uleb128(wasm_bytes, pos)
+            for _ in range(cnt):
+                nlen, ep = _read_uleb128(wasm_bytes, ep)
+                exports.append(wasm_bytes[ep:ep + nlen].decode("utf-8", errors="replace"))
+                ep += nlen + 1  # kind byte
+                _, ep = _read_uleb128(wasm_bytes, ep)  # index
+        elif sec_id == 10:  # code section
+            if b"\xfd" in wasm_bytes[pos:sec_end]:
+                has_simd128 = True
+        pos = sec_end
+    return {
+        "bytes": len(wasm_bytes),
+        "version": version,
+        "imports": imports,
+        "exports": exports,
+        "has_simd128": has_simd128,
+    }
+
+
+def _manifest_entries(prog: Program, ck: Checker, cg: Codegen,
+                      target: str = "c") -> list[dict[str, Any]]:
     manifest = []
 
     def entry(name: str, params: list[tuple[str, Type]], ret: Type,
               d: Fn) -> dict[str, Any]:
-        e = {
+        e: dict[str, Any] = {
             "name": name,
+            "target": target,
             "ret": str(ret),
             "ret_base": ret.base,
             "args": [
@@ -3805,22 +4686,50 @@ def generate(prog: Program) -> tuple[str, list[dict[str, Any]]]:
         if getattr(d, "file", None):
             e["module"] = os.path.splitext(os.path.basename(d.file))[0]
         if "persistent" in d.attrs:
-            p_deadline = c._persistent_deadline(d)
-            e["persistent"] = {"deadline_s": p_deadline}
+            e["persistent"] = {"deadline_s": cg._persistent_deadline(d)}
+        pfmt = cg._packed_fmt(d)
+        if pfmt is not None:
+            e["packed"] = pfmt
+        wwidth = cg._warp_reduce_width(d)
+        if wwidth is not None:
+            e["warp_reduce"] = wwidth
+        if "kulisch" in d.attrs:
+            e["kulisch"] = True
         return e
 
     for d in prog.decls:
         if not (isinstance(d, Fn) and "export" in d.attrs):
             continue
         if d.generics:
-            # one exported symbol per monomorphized shape
-            for fn, _, name, params, ret in c.specializations():
+            for fn, _, name, params, ret in cg.specializations():
                 if fn is d:
                     manifest.append(entry(name, params, ret, d))
         else:
             params, ret = ck.fns[d.name]
             manifest.append(entry(d.name, params, ret, d))
-    return code, manifest
+    return manifest
+
+
+# --------------------------------------------------------------------------
+# Driver
+# --------------------------------------------------------------------------
+
+def generate(prog: Program) -> tuple[str, list[dict[str, Any]]]:
+    """Check a merged program, emit one C translation unit and its manifest."""
+    ck = Checker(prog)
+    ck.check()
+    c = Codegen(prog, ck)
+    code = c.generate()
+    return code, _manifest_entries(prog, ck, c, target="c")
+
+
+def generate_wasm(prog: Program) -> tuple[str, list[dict[str, Any]]]:
+    """Check a merged program and emit freestanding 0-import WASM32 SIMD128 C99."""
+    ck = Checker(prog)
+    ck.check()
+    c = WasmCodegen(prog, ck)
+    code = c.generate()
+    return code, _manifest_entries(prog, ck, c, target="wasm")
 
 
 def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
@@ -3830,6 +4739,42 @@ def compile_source(src: str) -> tuple[str, list[dict[str, Any]]]:
             raise XLError("import needs a file to resolve against: compile the file",
                           d.line, d.col)
     return generate(prog)
+
+
+def compile_wasm_source(src: str) -> tuple[str, list[dict[str, Any]]]:
+    prog = Parser(lex(src)).parse()
+    for d in prog.decls:
+        if isinstance(d, Import):
+            raise XLError("import needs a file to resolve against: compile the file",
+                          d.line, d.col)
+    return generate_wasm(prog)
+
+
+def compile_wasm_binary(src: str, out_wasm: str, *, clang: str = "clang",
+                        extra_flags: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Compile XL source -> freestanding wasm32 -msimd128 binary, assert imports == 0."""
+    import subprocess
+    import tempfile
+    c_code, manifest = compile_wasm_source(src)
+    with tempfile.TemporaryDirectory() as tmp:
+        c_path = os.path.join(tmp, "module.c")
+        with open(c_path, "w", encoding="utf-8") as f:
+            f.write(c_code)
+        cmd = [
+            clang, "--target=wasm32", "-O3", "-msimd128",
+            "-ffreestanding", "-fno-builtin", "-nostdlib",
+            "-Wl,--no-entry", "-Wl,--export-memory",
+            *extra_flags, c_path, "-o", out_wasm,
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise XLError(f"wasm32 clang failed:\n{r.stderr}")
+    with open(out_wasm, "rb") as f:
+        info = verify_wasm_zero_imports(f.read())
+    if info["imports"] != 0:
+        raise XLError(f"wasm32 binary has {info['imports']} imports (expected 0)")
+    info["manifest"] = manifest
+    return info
 
 
 def load_modules(root: str, sources: dict[str, str]) -> Program:
@@ -3912,17 +4857,65 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--version", action="version", version=f"xlc {__version__}")
     ap.add_argument("input")
     ap.add_argument("-o", "--output", required=True)
+    ap.add_argument("--target", choices=["c", "wasm", "cuda", "wgsl", "all"], default="c")
+    ap.add_argument("--host", action="store_true", help="cuda: emit host launchers")
+    ap.add_argument("--cuda-graph", action="store_true", help="cuda: emit CUDA Graphs capture/replay wrappers")
     ap.add_argument("--manifest")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
     sources: dict[str, str] = {}
     try:
         prog = load_modules(args.input, sources)
-        code, manifest = generate(prog)
+        if args.target == "c":
+            code, manifest = generate(prog)
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write(code)
+        elif args.target == "wasm":
+            if args.output.endswith(".wasm"):
+                with open(args.input, "r", encoding="utf-8") as f:
+                    src = f.read()
+                info = compile_wasm_binary(src, args.output)
+                manifest = info["manifest"]
+            else:
+                code, manifest = generate_wasm(prog)
+                with open(args.output, "w", encoding="utf-8") as f:
+                    f.write(code)
+        elif args.target in ("cuda", "wgsl"):
+            import xlc_gpu
+            code, manifest = xlc_gpu.compile_gpu_source(
+                target=args.target, host=args.host, cuda_graph=args.cuda_graph, path=args.input
+            )
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write(code)
+        else:  # all: args.output is an output directory
+            import xlc_gpu
+            os.makedirs(args.output, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(args.input))[0]
+            c_code, c_man = generate(prog)
+            w_code, w_man = generate_wasm(prog)
+            cu_code, cu_man = xlc_gpu.compile_gpu_source(
+                target="cuda", host=args.host, cuda_graph=args.cuda_graph, path=args.input
+            )
+            with open(os.path.join(args.output, f"{stem}.c"), "w", encoding="utf-8") as f:
+                f.write(c_code)
+            with open(os.path.join(args.output, f"{stem}.wasm.c"), "w", encoding="utf-8") as f:
+                f.write(w_code)
+            with open(os.path.join(args.output, f"{stem}.cu"), "w", encoding="utf-8") as f:
+                f.write(cu_code)
+            manifest = {"c": c_man, "wasm": w_man, "cuda": cu_man}
+            try:
+                wgsl_code, wgsl_man = xlc_gpu.compile_gpu_source(target="wgsl", path=args.input)
+                with open(os.path.join(args.output, f"{stem}.wgsl"), "w", encoding="utf-8") as f:
+                    f.write(wgsl_code)
+                manifest["wgsl"] = wgsl_man
+            except (XLError, xlc_gpu.xlc.XLError) as wx:
+                manifest["wgsl_error"] = wx.msg
+        if args.manifest:
+            with open(args.manifest, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2)
     except XLError as ex:
         src = sources.get(ex.file) if ex.file else None
         if src is None and sources:
             src = next(iter(sources.values()))
-        # one file keeps the original `line:col` format; modules name the file
         name = os.path.basename(ex.file) if ex.file and len(sources) > 1 else None
         print(render_error(ex, src, name), file=sys.stderr)
         return 1
@@ -3935,16 +4928,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     except Exception as ex:  # never leak a traceback on bad input
         print(f"xlc: internal error: {type(ex).__name__}: {ex}", file=sys.stderr)
         return 2
-    try:
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(code)
-        if args.manifest:
-            with open(args.manifest, "w", encoding="utf-8") as f:
-                json.dump(manifest, f, indent=2)
-    except OSError as ex:
-        print(f"xlc: error: {ex}", file=sys.stderr)
-        return 1
-    print(f"xlc: {args.input} -> {args.output} ({len(manifest)} exported kernels)")
+    n_k = len(manifest) if isinstance(manifest, list) else len(manifest.get("c", []))
+    print(f"xlc: {args.input} -> {args.output} [{args.target}] ({n_k} exported kernels)")
     return 0
 
 

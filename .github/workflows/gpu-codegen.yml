@@ -11,12 +11,16 @@ name: GPU codegen
 on:
   push:
     paths:
+      - 'xlc.py'
       - 'xlc_gpu.py'
+      - 'tests/unified_primitives.xl'
       - 'notebooks/t4_gpu_verify.py'
       - '.github/workflows/gpu-codegen.yml'
   pull_request:
     paths:
+      - 'xlc.py'
       - 'xlc_gpu.py'
+      - 'tests/unified_primitives.xl'
       - 'notebooks/t4_gpu_verify.py'
   workflow_dispatch:
 
@@ -38,14 +42,16 @@ jobs:
       - name: nvcc version
         run: |
           docker run --rm nvidia/cuda:12.4.0-devel-ubuntu22.04 nvcc --version
-      - name: Generate CUDA and compile it with nvcc (sm_75, no GPU needed)
+      - name: Generate CUDA and compile it with nvcc (sm_75, sm_80, sm_90, no GPU needed)
         run: |
           docker run --rm -v "$PWD:/w" -w /w nvidia/cuda:12.4.0-devel-ubuntu22.04 bash -c "
             apt-get update -qq && apt-get install -y -qq python3 > /dev/null &&
             python3 tests/test_gpu_and_simd.py 2>&1 | tee gpu_verify.log &&
             python3 notebooks/t4_gpu_verify.py --emit-only --out gpu_out 2>&1 | tee -a gpu_verify.log &&
+            python3 xlc.py tests/unified_primitives.xl --target cuda --host --cuda-graph -o /tmp/unified_primitives.cu 2>&1 | tee -a gpu_verify.log &&
+            nvcc -c -O3 -std=c++17 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90,code=sm_90 --ptxas-options=-v /tmp/unified_primitives.cu -o /tmp/unified_primitives.o 2>&1 | tee -a gpu_verify.log &&
             nvcc -O3 -std=c++17 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90 --ptxas-options=-v tools/reduce2pass.cu -o /tmp/xl_reduce2pass 2>&1 | tee -a gpu_verify.log &&
-            ls -lh /tmp/xl_reduce2pass
+            ls -lh /tmp/unified_primitives.o /tmp/xl_reduce2pass
           "
       - name: Upload GPU codegen outputs
         if: always()
