@@ -1,0 +1,59 @@
+{
+  "suite": "xeno-lang-blood-synergies",
+  "status": "PASS",
+  "bounded_model_checker": {
+    "clean": {
+      "verdict": "PROVED",
+      "invariants_checked": 5,
+      "states": 96,
+      "edges": 424,
+      "max_depth": 9,
+      "witness": []
+    },
+    "mutant": {
+      "verdict": "VIOLATED",
+      "invariant": "pinned_champion_immunity",
+      "states": 3,
+      "edges": 3,
+      "witness": [
+        "evict"
+      ]
+    }
+  },
+  "tape_shrinker": {
+    "seed": 20261225,
+    "original_len": 40,
+    "shrunk_len": 3,
+    "shrunk_trace": [
+      [
+        "deposit",
+        10
+      ],
+      [
+        "lock",
+        1
+      ],
+      [
+        "withdraw",
+        1
+      ]
+    ],
+    "replay_reproduces": true
+  },
+  "simdisk_wal": {
+    "eio_atomic_preserved": true,
+    "enospc_atomic_preserved": true,
+    "torn_writes_tested": 12,
+    "torn_writes_rejected": 12
+  },
+  "c99_zero_alloc_and_wasm": {
+    "hot_path_heap_allocs": 0,
+    "iterations": 2000,
+    "soa_align_64_verified": true,
+    "pure_manifest_flag": true,
+    "wasm_zero_host_imports_src": true,
+    "wasm_bin_checked": false,
+    "wasm_bin_imports": 0,
+    "driver_stdout": "OK allocs=0 align_ok=1 sink=725540.017"
+  }
+}

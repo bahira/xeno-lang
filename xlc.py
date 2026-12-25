@@ -112,7 +112,7 @@ KEYWORDS = {
 ATTRS = {
     "export", "inline", "align", "stream",
     "spear_fast", "parallel_det", "verify_freivalds", "persistent",
-    "packed", "warp_reduce", "kulisch", "certified",
+    "packed", "warp_reduce", "kulisch", "certified", "pure", "soa",
 }
 PACKED_FORMATS = {"raw", "xbt1", "tcq8", "b243", "int4"}
 
@@ -442,6 +442,9 @@ class StructDecl:
     align: int = 0  # resolved @align(n), 0 when absent
     packed: bool = False  # resolved @packed([fmt])
     pack_fmt: str = ""    # "raw" | "xbt1" | "tcq8" | "b243" | "int4"
+    soa: bool = False     # resolved @soa([align])
+    soa_align: int = 0    # resolved alignment for @soa columns
+    soa_rows: int = 0     # common row length across all @soa columns
 
 
 @dataclass
@@ -627,6 +630,10 @@ class Parser:
             raise XLError("@warp_reduce takes at most 1 integer argument (16 or 32)", tok.line, tok.col)
         if attrs.get("kulisch"):
             raise XLError("@kulisch takes no arguments", tok.line, tok.col)
+        if "soa" in attrs:
+            raise XLError("@soa applies to struct declarations, not functions", tok.line, tok.col)
+        if attrs.get("pure"):
+            raise XLError("@pure takes no arguments", tok.line, tok.col)
         self.expect("fn")
         name = self.expect_id()
         generics = self.parse_generics()
@@ -1220,6 +1227,30 @@ class Checker:
                     raise XLError("@warp_reduce applies to functions, not structs", d.line, d.col)
                 if "kulisch" in d.attrs:
                     raise XLError("@kulisch applies to functions, not structs", d.line, d.col)
+                if "pure" in d.attrs:
+                    raise XLError("@pure applies to functions, not structs", d.line, d.col)
+                if "soa" in d.attrs:
+                    if "packed" in d.attrs:
+                        raise XLError(
+                            f"struct {d.name}: cannot combine @packed and @soa", d.line, d.col)
+                    if "align" in d.attrs:
+                        raise XLError(
+                            f"struct {d.name}: cannot combine @align and @soa", d.line, d.col)
+                    sargs = d.attrs["soa"]
+                    if len(sargs) > 1:
+                        raise XLError("@soa takes at most 1 alignment argument", d.line, d.col)
+                    soa_align = 64
+                    if len(sargs) == 1:
+                        v = self.eval_const(sargs[0])
+                        if (not isinstance(v, int) or isinstance(v, bool) or v <= 0
+                                or v & (v - 1)):
+                            raise XLError(
+                                f"@soa alignment must be a positive power of two, got {v!r}",
+                                d.line, d.col)
+                        soa_align = v
+                    d.soa = True
+                    d.soa_align = soa_align
+                    d.align = soa_align
                 fields: dict[str, Type] = {}
                 for fname, ftr in d.fields:
                     if fname in fields:
@@ -1230,6 +1261,21 @@ class Checker:
                     fields[fname] = ft
                 if not fields:
                     raise XLError(f"struct {d.name}: needs at least one field")
+                if d.soa:
+                    soa_rows: Optional[int] = None
+                    for fname, ft in fields.items():
+                        if not (ft.is_array and len(ft.dims) == 1):
+                            raise XLError(
+                                f"struct {d.name}: @soa field {fname!r} must be a 1-D fixed-size array, got {ft}",
+                                d.line, d.col)
+                        rlen = ft.dims[0]
+                        if soa_rows is None:
+                            soa_rows = rlen
+                        elif rlen != soa_rows:
+                            raise XLError(
+                                f"struct {d.name}: @soa field {fname!r} has length {rlen}, expected {soa_rows}",
+                                d.line, d.col)
+                    d.soa_rows = soa_rows if soa_rows is not None else 0
                 self.structs[d.name] = fields
         for d in self.prog.decls:
             self.cur_decl = d
@@ -1285,6 +1331,53 @@ class Checker:
         for d in self.prog.decls:
             if isinstance(d, Fn) and not d.extern and not d.generics:
                 self.check_fn(d)
+        self._check_pure_fns()
+
+    def _collect_calls(self, node: Any) -> list[str]:
+        calls: list[str] = []
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, Call):
+                calls.append(cur.name)
+                for a in cur.args:
+                    stack.append(a)
+            elif isinstance(cur, Block):
+                for st in cur.stmts:
+                    stack.append(st)
+            elif isinstance(cur, Node):
+                for v in vars(cur).values():
+                    if isinstance(v, (Node, Block, list, tuple)):
+                        stack.append(v)
+            elif isinstance(cur, (list, tuple)):
+                for item in cur:
+                    if isinstance(item, (Node, Block, list, tuple)):
+                        stack.append(item)
+        return calls
+
+    def _check_pure_fns(self) -> None:
+        impure_builtins = STR_FNS | HEAP_FNS | {"print", "newline", "alloc", "free"}
+        fn_bodies: dict[str, Block] = {
+            d.name: d.body
+            for d in self.prog.decls
+            if isinstance(d, Fn) and not d.extern
+        }
+        for d in self.prog.decls:
+            if not (isinstance(d, Fn) and not d.extern and "pure" in d.attrs):
+                continue
+            visited: set[str] = {d.name}
+            work: list[tuple[str, str]] = [(c, d.name) for c in self._collect_calls(d.body)]
+            while work:
+                callee, via = work.pop()
+                if callee in impure_builtins or callee in self.externs:
+                    raise XLError(
+                        f"@pure function {d.name!r} cannot call impure function {callee!r} (via {via!r})",
+                        d.line, d.col, getattr(d, "file", None),
+                    )
+                if callee in fn_bodies and callee not in visited:
+                    visited.add(callee)
+                    for sub in self._collect_calls(fn_bodies[callee]):
+                        work.append((sub, callee))
 
     def check_var_name(self, name: str) -> None:
         """A variable would hide the struct typedef inside its C scope."""
@@ -2228,7 +2321,14 @@ class Codegen:
         # typedef inherits the alignment, so plain locals are aligned too -
         # no heap allocation is needed.
         attr = f" __attribute__((aligned({d.align})))" if d.align else ""
-        lines = [f"typedef struct {d.name} {{"]
+        lines: list[str] = []
+        if d.soa:
+            up = d.name.upper()
+            lines.append(f"#define XL_SOA_{up}_ROWS {d.soa_rows}u")
+            lines.append(f"#define XL_SOA_{up}_ALIGN {d.soa_align}u")
+            lines.append(f"typedef struct {d.name} {{ /* @soa(align={d.soa_align}, rows={d.soa_rows}) */")
+        else:
+            lines.append(f"typedef struct {d.name} {{")
         for fname, ft in self.ck.structs[d.name].items():
             if ft.is_array:
                 lines.append(f"    {self.ctype(ft)} {fname}[{ft.flat}]{attr};")
@@ -2602,6 +2702,8 @@ class Codegen:
         wwidth = self._warp_reduce_width(fn)
         if wwidth is not None:
             self.emit(f"#define XL_WARP_REDUCE_{name.upper()}_WIDTH {wwidth}")
+        if "pure" in fn.attrs:
+            self.emit("/* @pure: zero-io zero-alloc */")
         sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
         quals = "XL_EXPORT " if "export" in fn.attrs else "static inline "
         self.emit(f"{quals}{self.ctype(ret)} xl_{name}({sig}) {{")
@@ -4695,6 +4797,8 @@ def _manifest_entries(prog: Program, ck: Checker, cg: Codegen,
             e["warp_reduce"] = wwidth
         if "kulisch" in d.attrs:
             e["kulisch"] = True
+        if "pure" in d.attrs:
+            e["pure"] = True
         return e
 
     for d in prog.decls:
