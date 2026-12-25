@@ -111,7 +111,14 @@ def load_persistent_manifest(so_path: Path) -> List[Dict[str, Any]]:
 
 def compile_persistent_engine(out_dir: Optional[Path] = None) -> Tuple[ctypes.CDLL, Path]:
     """Compile ``tests/persistent_engine.xl`` via ``xlc.py`` into ``out_dir`` (or temp)."""
-    src_hash = hashlib.sha256(XL_SOURCE.read_bytes()).hexdigest()[:12]
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import xlc  # noqa: PLC0415
+
+    c_flags = xlc.default_c_flags(fast_math=False)
+    h = hashlib.sha256(XL_SOURCE.read_bytes())
+    h.update(" ".join(c_flags).encode("utf-8"))
+    src_hash = h.hexdigest()[:12]
     target_dir = (
         Path(out_dir)
         if out_dir is not None
@@ -140,7 +147,7 @@ def compile_persistent_engine(out_dir: Optional[Path] = None) -> Tuple[ctypes.CD
             stdout=subprocess.DEVNULL,
         )
         cc = shutil.which("gcc") or shutil.which("clang") or "gcc"
-        flags = ["-O2", "-shared"]
+        flags = [*c_flags, "-shared"]
         if sys.platform != "win32":
             flags.append("-fPIC")
         subprocess.check_call(
@@ -227,6 +234,15 @@ def compile_persistent_engine(out_dir: Optional[Path] = None) -> Tuple[ctypes.CD
         ctypes.c_double,
     ]
     lib.xl_persistent_should_launch_step_i32.restype = ctypes.c_int32
+
+    lib.xl_persistent_tournament_best_i32.argtypes = [
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_double,
+    ]
+    lib.xl_persistent_tournament_best_i32.restype = ctypes.c_int32
     return lib, so_path
 
 
@@ -299,22 +315,28 @@ class XVMPersistentArena:
         self.evictions = 0
         self.restores = 0
         self._next_slot_id = 0
+        self._ev_age = (ctypes.c_float * ARENA_SLOTS)()
+        self._ev_sd = (ctypes.c_float * ARENA_SLOTS)()
+        self._ev_pin = (ctypes.c_int32 * ARENA_SLOTS)()
 
     def _pick_eviction_victim(self, elapsed_s: float) -> int:
         n = len(self.hot)
         if n == 0:
             return -1
-        ages = [max(0.0, float(elapsed_s - s.created_elapsed_s)) for s in self.hot]
-        deltas = [float(s.score_delta) for s in self.hot]
-        pins = [1 if s.pinned else 0 for s in self.hot]
-        ages += [0.0] * (ARENA_SLOTS - n)
-        deltas += [0.0] * (ARENA_SLOTS - n)
-        pins += [1] * (ARENA_SLOTS - n)
+        ev_age, ev_sd, ev_pin = self._ev_age, self._ev_sd, self._ev_pin
+        for i, s in enumerate(self.hot):
+            ev_age[i] = max(0.0, float(elapsed_s - s.created_elapsed_s))
+            ev_sd[i] = float(s.score_delta)
+            ev_pin[i] = 1 if s.pinned else 0
+        for i in range(n, ARENA_SLOTS):
+            ev_age[i] = 0.0
+            ev_sd[i] = 0.0
+            ev_pin[i] = 1
         return int(
             self.lib.xl_persistent_xvm_arena_evict_i32(
-                (ctypes.c_float * ARENA_SLOTS)(*ages),
-                (ctypes.c_float * ARENA_SLOTS)(*deltas),
-                (ctypes.c_int32 * ARENA_SLOTS)(*pins),
+                ev_age,
+                ev_sd,
+                ev_pin,
                 int(n),
                 float(self.decay),
             )
@@ -586,6 +608,12 @@ class XenoPersistentEngine:
         self.champion_cost: float = 1.0e30
         self.champion_payload: Any = None
         self.champion_sha256: Optional[str] = None
+        self._ucb_r = (ctypes.c_double * N_STRAT)()
+        self._ucb_v = (ctypes.c_int32 * N_STRAT)()
+        self._hist_buf = (ctypes.c_double * HIST_N)()
+        self._tn_s = (ctypes.c_double * N_STRAT)()
+        self._tn_c = (ctypes.c_double * N_STRAT)()
+        self._tn_ok = (ctypes.c_int32 * N_STRAT)()
 
     @property
     def arena(self) -> List[ArenaSlot]:
@@ -637,9 +665,29 @@ class XenoPersistentEngine:
             )
         )
 
+    def tournament_best(
+        self,
+        scores: List[float],
+        costs: List[float],
+        tests_ok: List[bool] | List[int],
+        risk_penalty: Optional[float] = None,
+    ) -> int:
+        n = min(len(scores), len(costs), len(tests_ok), N_STRAT)
+        if n <= 0:
+            return -1
+        ts, tc, tok = self._tn_s, self._tn_c, self._tn_ok
+        for i in range(n):
+            ts[i] = float(scores[i])
+            tc[i] = float(costs[i])
+            tok[i] = 1 if tests_ok[i] else 0
+        rp = self.risk_penalty if risk_penalty is None else float(risk_penalty)
+        return int(self.lib.xl_persistent_tournament_best_i32(ts, tc, tok, int(n), rp))
+
     def select_arm(self, explore_boost: float = 1.0) -> int:
-        r_arr = (ctypes.c_double * N_STRAT)(*self.rewards)
-        v_arr = (ctypes.c_int32 * N_STRAT)(*self.visits)
+        r_arr, v_arr = self._ucb_r, self._ucb_v
+        for i in range(N_STRAT):
+            r_arr[i] = self.rewards[i]
+            v_arr[i] = self.visits[i]
         return int(
             self.lib.xl_persistent_ucb1_select_i32(
                 r_arr,
@@ -666,9 +714,13 @@ class XenoPersistentEngine:
 
     def stagnation_slope(self) -> float:
         tail = self.score_history[-HIST_N:]
-        padded = tail + [0.0] * (HIST_N - len(tail))
-        h_arr = (ctypes.c_double * HIST_N)(*padded)
-        return float(self.lib.xl_persistent_stagnation_slope_f64(h_arr, int(len(tail))))
+        h_arr = self._hist_buf
+        k = len(tail)
+        for i in range(k):
+            h_arr[i] = tail[i]
+        for i in range(k, HIST_N):
+            h_arr[i] = 0.0
+        return float(self.lib.xl_persistent_stagnation_slope_f64(h_arr, int(k)))
 
     def pick_eviction_victim(self, elapsed_s: float) -> int:
         return self.xvm_arena._pick_eviction_victim(elapsed_s)

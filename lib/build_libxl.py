@@ -11,8 +11,12 @@ Prints the path of the archive it wrote.
 import argparse
 import os
 import subprocess
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+import xlc  # noqa: E402
 
 
 def main():
@@ -26,7 +30,8 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     obj = os.path.join(args.out, "xl.o")
     lib = os.path.join(args.out, "libxl.a")
-    subprocess.run([args.cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+    subprocess.run([args.cc, "-std=c11", *xlc.default_c_flags(fast_math=False),
+                    "-Wall", "-Wextra", "-Werror",
                     "-I", HERE, "-c", os.path.join(HERE, "xl.c"), "-o", obj],
                    check=True)
     if os.path.exists(lib):

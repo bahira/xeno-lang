@@ -76,8 +76,9 @@ def test_xl_compiled_kernels_exact_parity(tmp_path: Path):
     lib, so_path = compile_persistent_engine(out_dir=tmp_path)
     assert so_path.exists()
     manifest = load_persistent_manifest(so_path)
-    assert len(manifest) == 10
+    assert len(manifest) >= 10
     by_name = {m["name"]: m for m in manifest}
+    assert "persistent_tournament_best_i32" in by_name
     assert by_name["persistent_clock_phase_i32"]["persistent"] == {"deadline_s": 86400.0}
 
     # 1. clock_phase_i32

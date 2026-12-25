@@ -837,6 +837,31 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "#define XL_GPU_FAST_MATH",
             "static __device__ __forceinline__ float xl_clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }",
             "static __device__ __forceinline__ int xl_clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }",
+            "#if defined(__CUDA_ARCH__)",
+            "static __device__ __forceinline__ float xl_exp_fast(float x) { return __expf(x); }",
+            "static __device__ __forceinline__ float xl_tanh_fast(float x) { return tanhf(x); }",
+            "static __device__ __forceinline__ float xl_sigmoid_fast(float x) { return __fdividef(1.0f, 1.0f + __expf(-x)); }",
+            "static __device__ __forceinline__ float xl_silu_fast(float x) { return __fdividef(x, 1.0f + __expf(-x)); }",
+            "static __device__ __forceinline__ float xl_gelu_fast(float x) { return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x))); }",
+            "static __device__ __forceinline__ float xl_softplus(float x) { float ax = fabsf(x); return fmaxf(x, 0.0f) + log1pf(__expf(-ax)); }",
+            "static __device__ __forceinline__ float xl_softplus_fast(float x) { return xl_softplus(x); }",
+            "static __device__ __forceinline__ float xl_mish(float x) { return x * tanhf(xl_softplus(x)); }",
+            "static __device__ __forceinline__ float xl_mish_fast(float x) { return xl_mish(x); }",
+            "static __device__ __forceinline__ float xl_swiglu(float g, float u) { return u * xl_silu_fast(g); }",
+            "static __device__ __forceinline__ float xl_swiglu_fast(float g, float u) { return xl_swiglu(g, u); }",
+            "static __device__ __forceinline__ float xl_normcdf(float x) { return 0.5f * (1.0f + erff(x * 0.7071067811865476f)); }",
+            "static __device__ __forceinline__ float xl_normcdf_fast(float x) { return xl_normcdf(x); }",
+            "static __device__ __forceinline__ float xl_log_fast(float x) { return __logf(fmaxf(x, 1e-30f)); }",
+            "static __device__ __forceinline__ float xl_erf_fast(float x) { return erff(x); }",
+            "static __device__ __forceinline__ float xl_spear_fast_silu(float x) { return 1.016356f * fmaxf(0.0f, x) - 0.1584898f; }",
+            "static __device__ __forceinline__ float xl_spear_fast_gelu(float x) { return 1.0107188f * fmaxf(0.0f, x) - 0.0576841f; }",
+            "static __device__ __forceinline__ float xl_spear_fast_sigmoid(float x) { return __fdividef(0.619014f * x, 1.369594f + fabsf(x)) + 0.5f; }",
+            "static __device__ __forceinline__ float xl_spear_fast_tanh(float x) { return 1.0070474f * xl_clamp(x, -0.808092f, 1.0f) - 0.0675871f; }",
+            "static __device__ __forceinline__ float xl_spear_fast_softplus(float x) { return 0.940496f * fmaxf(0.0f, x) + 0.2599381f; }",
+            "static __device__ __forceinline__ float xl_spear_fast_mish(float x) { return 1.0300377f * fmaxf(0.0f, x) - 0.1372095f; }",
+            "static __device__ __forceinline__ float xl_spear_fast_normcdf(float x) { return __fdividef(0.598605f * x, 0.745251f + fabsf(x)) + 0.5f; }",
+            "static __device__ __forceinline__ float xl_spear_fast_swiglu(float g, float u) { return u * (1.020356f * fmaxf(0.0f, g) - 0.198136f); }",
+            "#else",
             "static __device__ __forceinline__ float xl_exp_fast(float x) { return expf(x); }",
             "static __device__ __forceinline__ float xl_tanh_fast(float x) { return tanhf(x); }",
             "static __device__ __forceinline__ float xl_sigmoid_fast(float x) { return 1.0f / (1.0f + expf(-x)); }",
@@ -860,6 +885,7 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "static __device__ __forceinline__ float xl_spear_fast_mish(float x) { return 1.0300377f * fmaxf(0.0f, x) - 0.1372095f; }",
             "static __device__ __forceinline__ float xl_spear_fast_normcdf(float x) { return 0.598605f * x / (0.745251f + fabsf(x)) + 0.5f; }",
             "static __device__ __forceinline__ float xl_spear_fast_swiglu(float g, float u) { return u * (1.020356f * fmaxf(0.0f, g) - 0.198136f); }",
+            "#endif",
             "static __device__ __forceinline__ uint32_t xl_bits_f32(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }",
             "static __device__ __forceinline__ float xl_from_bits_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }",
             "static __device__ __forceinline__ uint8_t xl_b243_pack5(int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4) {",
@@ -1415,11 +1441,57 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         self.emit("}")
         self.emit(f"_red{k}[threadIdx.x] = _acc{k};")
         self.emit("__syncthreads();")
+        expr = _red_expr(info.op, xlc.is_float(at), "cuda", at.base)
+        if at.base in ("f32", "f64", "i32", "u32"):
+            self.emit("#if defined(__CUDA_ARCH__)")
+            self.emit("if (blockDim.x >= 32u) {")
+            self.ind += 1
+            self.emit("for (unsigned _s = blockDim.x >> 1; _s >= 32u; _s >>= 1) {")
+            self.ind += 1
+            self.emit("if (threadIdx.x < _s) {")
+            self.ind += 1
+            self.emit(f"_red{k}[threadIdx.x] = {expr};"
+                      .replace("_a", f"_red{k}[threadIdx.x]").replace("_b", f"_red{k}[threadIdx.x + _s]"))
+            self.ind -= 1
+            self.emit("}")
+            self.emit("__syncthreads();")
+            self.ind -= 1
+            self.emit("}")
+            self.emit("if (threadIdx.x < 32u) {")
+            self.ind += 1
+            self.emit(f"{ct} _wval = _red{k}[threadIdx.x];")
+            self.emit("#pragma unroll")
+            self.emit("for (int _off = 16; _off > 0; _off >>= 1) {")
+            self.ind += 1
+            self.emit(f"{ct} _wother = __shfl_down_sync(0xffffffffu, _wval, _off);")
+            self.emit(f"_wval = {expr};".replace("_a", "_wval").replace("_b", "_wother"))
+            self.ind -= 1
+            self.emit("}")
+            self.emit(f"if (threadIdx.x == 0u) _red{k}[0] = _wval;")
+            self.ind -= 1
+            self.emit("}")
+            self.emit("__syncthreads();")
+            self.ind -= 1
+            self.emit("} else {")
+            self.ind += 1
+            self.emit("for (unsigned _s = blockDim.x >> 1; _s > 0; _s >>= 1) {")
+            self.ind += 1
+            self.emit("if (threadIdx.x < _s) {")
+            self.ind += 1
+            self.emit(f"_red{k}[threadIdx.x] = {expr};"
+                      .replace("_a", f"_red{k}[threadIdx.x]").replace("_b", f"_red{k}[threadIdx.x + _s]"))
+            self.ind -= 1
+            self.emit("}")
+            self.emit("__syncthreads();")
+            self.ind -= 1
+            self.emit("}")
+            self.ind -= 1
+            self.emit("}")
+            self.emit("#else")
         self.emit("for (unsigned _s = blockDim.x >> 1; _s > 0; _s >>= 1) {")
         self.ind += 1
         self.emit("if (threadIdx.x < _s) {")
         self.ind += 1
-        expr = _red_expr(info.op, xlc.is_float(at), "cuda", at.base)
         self.emit(f"_red{k}[threadIdx.x] = {expr};"
                   .replace("_a", f"_red{k}[threadIdx.x]").replace("_b", f"_red{k}[threadIdx.x + _s]"))
         self.ind -= 1
@@ -1427,6 +1499,8 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         self.emit("__syncthreads();")
         self.ind -= 1
         self.emit("}")
+        if at.base in ("f32", "f64", "i32", "u32"):
+            self.emit("#endif")
         self.emit(f"{acc} = _red{k}[0];")
         self.emit("__syncthreads();")
 

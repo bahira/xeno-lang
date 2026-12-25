@@ -16,7 +16,7 @@ import xlc  # noqa: E402
 
 SRC = os.path.join(ROOT, "examples")
 OUT = os.path.join(ROOT, "build", "examples")
-CFLAGS = ["-std=c11", "-O3", *xlc.default_simd_flags(), "-Wall", "-Wextra"]
+CFLAGS = ["-std=c11", *xlc.default_c_flags(fast_math=False), "-Wall", "-Wextra"]
 
 
 def main(name: str) -> int:

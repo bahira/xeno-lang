@@ -178,7 +178,14 @@ def _count_rows_in_file(path: Path) -> Tuple[Optional[int], Optional[str]]:
 
 def compile_specializer_gates(out_dir: Optional[Path] = None) -> Tuple[ctypes.CDLL, Path]:
     """Compile ``tests/specializer_gates.xl`` via ``xlc.py`` into a temp cache dir."""
-    src_hash = hashlib.sha256(XL_SOURCE.read_bytes()).hexdigest()[:12]
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import xlc  # noqa: PLC0415
+
+    c_flags = xlc.default_c_flags(fast_math=False)
+    h = hashlib.sha256(XL_SOURCE.read_bytes())
+    h.update(" ".join(c_flags).encode("utf-8"))
+    src_hash = h.hexdigest()[:12]
     target_dir = (
         Path(out_dir)
         if out_dir is not None
@@ -215,7 +222,7 @@ def compile_specializer_gates(out_dir: Optional[Path] = None) -> Tuple[ctypes.CD
             stdout=subprocess.DEVNULL,
         )
         cc = shutil.which("gcc") or shutil.which("clang") or "gcc"
-        flags = ["-O2", "-shared"]
+        flags = [*c_flags, "-shared"]
         if sys.platform != "win32":
             flags.append("-fPIC")
         subprocess.check_call(

@@ -68,6 +68,8 @@ def test_manifest_zero_warnings_and_no_f_suffix_in_f64(kernels: LoopRuntimeKerne
         "loop_curriculum_prob_f64",
         "loop_rank_override_i32",
         "loop_pdl_exclusive_us_f64",
+        "loop_depth_prefix_all_i32",
+        "loop_pdl_exclusive_all_f64",
     }
 
     c_path = tmp_path / "loop_runtime.c"

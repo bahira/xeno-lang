@@ -11,6 +11,7 @@ exact for zeros. inf/nan are rejected by encode().
     back = xenopy.decode(enc, weights.size)
 """
 import ctypes
+import hashlib
 import os
 import stat
 import subprocess
@@ -85,16 +86,22 @@ def _lib():
     uid = _uid()
     cache = _private_cache_dir("xenopy")
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
-    lib_path = os.path.join(cache, "xeno" + ext)
+    xl_path = os.path.join(HERE, "xeno.xl")
+    c_flags = xlc.default_c_flags(fast_math=False)
+    h = hashlib.sha256()
+    with open(xl_path, "rb") as fh:
+        h.update(fh.read())
+    h.update(" ".join(c_flags).encode("utf-8"))
+    lib_path = os.path.join(cache, f"xeno_{h.hexdigest()[:12]}{ext}")
     if not os.path.exists(lib_path) and not os.path.islink(lib_path):
-        code, _manifest, _sources = xlc.compile_path(os.path.join(HERE, "xeno.xl"))
+        code, _manifest, _sources = xlc.compile_path(xl_path)
         fd_c, c_path = tempfile.mkstemp(prefix="xeno-", suffix=".c", dir=cache)
         fd_l, tmp_lib = tempfile.mkstemp(prefix="xeno-", suffix=ext, dir=cache)
         os.close(fd_l)
         try:
             with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
                 fh.write(code)
-            cmd = ["gcc", "-O3", *xlc.default_simd_flags(), "-std=c11", "-I", os.path.join(ROOT, "runtime"),
+            cmd = ["gcc", *c_flags, "-std=c11", "-I", os.path.join(ROOT, "runtime"),
                    c_path, "-lm", "-o", tmp_lib]
             # Windows: export every symbol, static runtime (no MinGW deps on PATH).
             cmd[1:1] = ["-shared", "-static", "-Wl,--export-all-symbols"] if sys.platform == "win32" else ["-shared", "-fPIC"]

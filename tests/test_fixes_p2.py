@@ -76,19 +76,40 @@ class TestPhase2Fixes(unittest.TestCase):
 
     def test_default_simd_flags_env_override(self) -> None:
         old = os.environ.get("XL_AVX2")
+        old512 = os.environ.get("XL_AVX512")
+        allowed = (
+            "-mavx2", "-mfma", "-mavx512f", "-mavx512dq", "-mavx512vl", "-mavx512bw",
+        )
         try:
             os.environ["XL_AVX2"] = "0"
             self.assertEqual(xlc.default_simd_flags(), [])
             os.environ.pop("XL_AVX2", None)
+            os.environ["XL_AVX512"] = "0"
+            no512 = xlc.default_simd_flags()
+            self.assertNotIn("-mavx512f", no512)
+            for f in no512:
+                self.assertIn(f, ("-mavx2", "-mfma"))
+            os.environ.pop("XL_AVX512", None)
             flags = xlc.default_simd_flags()
             self.assertIsInstance(flags, list)
             for f in flags:
-                self.assertIn(f, ("-mavx2", "-mfma"))
+                self.assertIn(f, allowed)
+            cf = xlc.default_c_flags(fast_math=False)
+            self.assertIn("-O3", cf)
+            self.assertIn("-fno-math-errno", cf)
+            self.assertNotIn("-ffast-math", cf)
+            cf_fast = xlc.default_c_flags(fast_math=True, openmp=True)
+            self.assertIn("-ffast-math", cf_fast)
+            self.assertIn("-fopenmp", cf_fast)
         finally:
             if old is None:
                 os.environ.pop("XL_AVX2", None)
             else:
                 os.environ["XL_AVX2"] = old
+            if old512 is None:
+                os.environ.pop("XL_AVX512", None)
+            else:
+                os.environ["XL_AVX512"] = old512
 
     def test_runtime_concat_overflow_and_zero_copy(self) -> None:
         code = r"""

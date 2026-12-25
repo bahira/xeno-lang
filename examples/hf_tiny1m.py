@@ -114,7 +114,7 @@ def build_decoder(tmp: str):
     c_path = os.path.join(tmp, "llama_tiny1m.c")
     lib_path = os.path.join(tmp, "llama_tiny1m.dll" if os.name == "nt" else "libllama_tiny1m.so")
     Path(c_path).write_text(generated, encoding="utf-8")
-    command = ["gcc", "-O3", "-std=c11", "-shared", "-fPIC", "-I",
+    command = ["gcc", *xlc.default_c_flags(fast_math=False), "-std=c11", "-shared", "-fPIC", "-I",
                str(ROOT / "runtime"), c_path, "-lm", "-o", lib_path]
     built = subprocess.run(command, capture_output=True, text=True)
     if built.returncode:

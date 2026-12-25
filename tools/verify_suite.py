@@ -565,7 +565,7 @@ int main(void) {
         )
         exe = out_dir / "zero_alloc_proof"
         cmd = [
-            "gcc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+            "gcc", "-std=c99", "-O3", *xlc.default_simd_flags(), "-Wall", "-Wextra", "-Werror",
             "-I", str(REPO_ROOT / "runtime"),
             "-I", str(out_dir),
             "-Wl,--wrap=malloc", "-Wl,--wrap=calloc", "-Wl,--wrap=realloc",
@@ -587,7 +587,7 @@ int main(void) {
             wo_path = out_dir / "soa_pure.o"
             wl_path = out_dir / "soa_pure.wasm"
             c_w = subprocess.run(
-                ["clang", "--target=wasm32", "-msimd128", "-O2", "-nostdlib", "-ffreestanding",
+                ["clang", "--target=wasm32", "-msimd128", "-mbulk-memory", "-O3", "-nostdlib", "-ffreestanding",
                  "-c", str(wc_path), "-o", str(wo_path)],
                 capture_output=True, text=True,
             )
