@@ -128,9 +128,10 @@ SPECIAL_FINITE = {
     "histogram_softmax_f32", "decode_hist_softmax_f64",
     # -ffast-math implies -ffinite-math-only, so infinities are outside the
     # contract: inf*0 / inf-inf fold differently from the IEEE reference
-    # (e.g. gelu(-inf) is -inf in XL but NaN in C, softmax(inf) is 1 vs NaN).
+    # (e.g. gelu(-inf) is -inf in XL but NaN in C, softmax(inf) is 1 vs NaN;
+    # silu(-inf) uses clamped xl_exp_fast(+inf) -> ~1.65e38 so -inf/1.65e38 = -inf vs NaN).
     # Only finite specials (0, -0, denormal, ordinary) are checked here.
-    "gelu_f32", "gelu_backward_f32", "softmax_f32", "logsumexp_f32",
+    "gelu_f32", "gelu_backward_f32", "silu_f32", "softmax_f32", "logsumexp_f32",
     "online_softmax_f32", "attention_f32", "flash_attention_f32",
     "pareto_exp_f32",
 }
@@ -659,7 +660,9 @@ def main() -> int:
     link = ["-lm"] + (["-Wl,--stack,16777216"] if os.name == "nt" else [])
 
     print("[2/5] building verify (XL at the timed flags, C reference at -O2) ...")
-    xl_flags = ["-O3", "-mavx2", "-mfma", "-ffast-math", "-fopenmp-simd"]
+    sys.path.insert(0, str(ROOT))
+    import xlc as _xlc
+    xl_flags = _xlc.default_c_flags(fast_math=True)
     # one object per implementation: the XL code under test is the one that is
     # timed, not an -O2 rebuild of it
     run(common + ["-O2", "-DVERIFY", "-c", str(driver), "-o", str(BUILD / "driver.o")])

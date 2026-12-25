@@ -141,3 +141,61 @@ fn loop_pdl_exclusive_us_f64(starts: f64[64], ends: f64[64], n: i32, idx: i32) -
   }
   return diff
 }
+
+@export
+fn loop_depth_prefix_all_i32(depths: i32[64], n: i32, max_loops: i32, out_counts: i32[64]) -> void {
+  let lim_l: i32 = max_loops
+  if lim_l <= 0 {
+    return
+  }
+  if lim_l > 64 {
+    lim_l = 64
+  }
+  let lim_n: i32 = n
+  if lim_n < 0 {
+    lim_n = 0
+  }
+  if lim_n > 64 {
+    lim_n = 64
+  }
+  for li in 0..lim_l {
+    let count: i32 = 0
+    for i in 0..lim_n {
+      if depths[i] > i32(li) {
+        count = count + 1
+      }
+    }
+    out_counts[li] = count
+  }
+}
+
+@export
+fn loop_pdl_exclusive_all_f64(starts: f64[64], ends: f64[64], n: i32, out_excl: f64[64]) -> void {
+  let zero: f64 = f64(0)
+  if n <= 0 {
+    return
+  }
+  let lim_n: i32 = n
+  if lim_n > 64 {
+    lim_n = 64
+  }
+  let running_max_end: f64 = f64(0)
+  let has_end: i32 = 0
+  for i in 0..lim_n {
+    let eff_start: f64 = starts[i]
+    if has_end != 0 && running_max_end > eff_start {
+      eff_start = running_max_end
+    }
+    let diff: f64 = ends[i] - eff_start
+    if !(diff > zero) {
+      out_excl[i] = zero
+    } else {
+      out_excl[i] = diff
+    }
+    let ei: f64 = ends[i]
+    if ei == ei && (has_end == 0 || ei > running_max_end) {
+      running_max_end = ei
+      has_end = 1
+    }
+  }
+}

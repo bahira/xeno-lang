@@ -3,7 +3,7 @@
 [![CI](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25120894-blue.svg)](https://doi.org/10.5281/zenodo.25120894)
 [![GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-Live%20Site-1f6feb?logo=github)](https://bahira.github.io/xeno-lang/)
-[![Tests](https://img.shields.io/badge/pytest-220%20passed%20%7C%201%20skipped-3fb950.svg)](#clean-room-milestones--fair-benchmark-2026-12-21)
+[![Tests](https://img.shields.io/badge/pytest-237%20passed%20%7C%201%20skipped-3fb950.svg)](#clean-room-milestones--fair-benchmark-2026-12-21)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/bahira/xeno-lang/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyPI](https://img.shields.io/pypi/v/xl-lang.svg)](https://pypi.org/project/xl-lang/)
@@ -18,13 +18,13 @@
 </p>
 
 A small, statically shaped, AI-native language that compiles to C99.
-This is **v1.7.0**: a real compiler and runtime with modular `xlc_core/`, cryptographic `@certified("name")` + `cert_eval(...)` Horner multi-target emission (`kernel-forge` Bernstein SHA-256), first-class dynamic strided views (`view1d<f32|f64>`, `view2d<f32|f64>`), `--from-superspear` symbolic AST lowering (`bahira/xeno#73`), `@packed("fitq2"|"exl3")` + `dp4a_s8`/`dp4a_u8s8`/`fitq2_hash_u32`, `xl_lsp` v2 (multi-file imports, hover, completion, definition, symbols), zero-import freestanding `wasm32 -msimd128` (+ [Live WASM32 Playground](https://bahira.github.io/xeno-lang/playground.html)), AVX-512F / `vpternlogd`, `@spear_fast`, `@parallel_det`, `@verify_freivalds`, `@pure`, `@soa`, `@kulisch`, `@warp_reduce`, Persistent Mode v2.0 (`@persistent`, `XVM v5`), CUDA 13.0 (`sm_75/80/90/121` + Graphs) / WGSL code generation, a 79-kernel parity/benchmark suite, and a tiny decoder-only Transformer with incremental K/V-cache inference. GPU execution measurements are documented separately with their hardware and verification limits.
+This is **v1.8.0**: auto-activated AVX-512F/DQ/VL/BW + explicit FMA/FMSUB/FNMADD/sqrt/min/max SIMD intrinsics, 4-way multi-accumulator single-`sum`/`max` reductions, pure-XL batch hot loops (`prefill_tokens`, `generate_greedy`, `persistent_tournament_best_i32`, `loop_depth_prefix_all_i32`, `loop_pdl_exclusive_all_f64`), CUDA SFU + warp-shuffle reduction tail, WASM32 `-mbulk-memory`, modular `xlc_core/`, cryptographic `@certified("name")` + `cert_eval(...)` Horner multi-target emission (`kernel-forge` Bernstein SHA-256), first-class dynamic strided views (`view1d<f32|f64>`, `view2d<f32|f64>`), `--from-superspear` symbolic AST lowering (`bahira/xeno#73`), `@packed("fitq2"|"exl3")` + `dp4a_s8`/`dp4a_u8s8`/`fitq2_hash_u32`, `xl_lsp` v2 (multi-file imports, hover, completion, definition, symbols), zero-import freestanding `wasm32 -msimd128` (+ [Live WASM32 Playground](https://bahira.github.io/xeno-lang/playground.html)), `vpternlogd`, `@spear_fast`, `@parallel_det`, `@verify_freivalds`, `@pure`, `@soa`, `@kulisch`, `@warp_reduce`, Persistent Mode v2.0 (`@persistent`, `XVM v5`), CUDA 13.0 (`sm_75/80/90/121` + Graphs) / WGSL code generation, a 79-kernel parity/benchmark suite, and a tiny decoder-only Transformer with incremental K/V-cache inference. GPU execution measurements are documented separately with their hardware and verification limits.
 
 ## Quick start
 
 ```
 pip install xl-lang                     # or `pip install -e .` from a checkout
-xlc --version                           # xlc 1.7.0
+xlc --version                           # xlc 1.8.0
 xlc tests/smoke.xl -o smoke.c --manifest smoke.json
 xlc tests/unified_primitives.xl --target wasm -o xl_unified.wasm
 xlc my_ledger.json --from-superspear --target all -o out_dir/
@@ -247,13 +247,29 @@ python tests/test_unified_targets.py -v
 - **`spear_fast` vs `xl_exact`**: pure-ALU `spear_fast_*` activations are algebraic approximations (e.g. shifted ReLUs in `XVM v4`), not drop-in bit-exact replacements for `libm` / `xl_exact`.
 - **Persistent Mode / Specializer / Loop Autotuner outer loops**: the exported decision, eviction, gate, checkpoint, and PDL kernels execute in XL-compiled C99 via `ctypes`, while orchestration, JSON cache persistence, `zlib` slab storage, and JSONL WAL/artifact I/O run in Python stdlib.
 
+## `v1.8.0` Max-Perf Activation & Pure-XL Batch Loops
+
+Auto-activated host AVX-512F/DQ/VL/BW (`XL_AVX512=0` / `XL_AVX2=0` overrides), explicit FMA/FMSUB/FNMADD/sqrt/min/max intrinsics, 4-way multi-accumulator single-`sum`/`max` reductions, `default_c_flags()` (`-fno-finite-math-only` when `fast_math=True`), CUDA SFU + warp-shuffle tail, WASM32 `-mbulk-memory`, and zero-FFI-crossing batch kernels (Xeon 2.0 GHz AVX-512, GCC 13.3):
+
+| Benchmark | BEFORE (`v1.7.0`) | AFTER (`v1.8.0`) | Delta |
+| :--- | ---: | ---: | ---: |
+| `loop_pdl_exclusive` (`1000×32`) | `433.797 ms` | **`15.878 ms`** | **`27.32×`** |
+| `loop_depth_prefix` (`1000×8`) | `84.980 ms` | **`17.205 ms`** | **`4.94×`** |
+| `persistent_tournament` (`1000×8`) | `24.406 ms` | **`7.045 ms`** | **`3.46×`** |
+| `dot(4096)` microbench (IEEE) | `1.673 µs` | **`1.259 µs`** | **`1.33×`** |
+| `xenopy` `262k` encode / decode | `2.492` / `0.804 ms` | **`2.294` / `0.705 ms`** | **`1.09×` / `1.14×`** |
+| `79`-kernel `run_bench.py` vs equal-flags C | `46/79` (`1.63×`) | **`55/79` (`2.56×`)** | `0` parity / `0` special fails |
+| `79`-kernel `run_bench.py` vs asm subset | `2/3` (`0.99×`) | **`3/3` (`1.45×`)** | `dot_f32` `2.01×` vs AVX2 asm |
+
+Honest trade-off: `-fno-finite-math-only` preserves `0/79` parity under AVX-512F by avoiding glibc finite-only libmvec drift on `rope_f32`/`rope_backward_f32`, which slows `softmax_scaling_large_f32` (`334.7 → 693.5 µs`) and `rope_f32` (`18.4 → 57.1 µs`); on small/medium Transformer shapes on this 2.0 GHz Xeon, `XL_AVX512=0` measured faster (`med-4L`: `1.149 ms` AVX2 vs `1.376 ms` AVX-512F).
+
 ## XENO Ecosystem
 
 | Repository | Role | Live GitHub Pages |
 | :--- | :--- | :--- |
 | **[`bahira/bahira.github.io`](https://github.com/bahira/bahira.github.io)** | Ecosystem Observatory Hub & Top 10 `M1`–`M10` Portal | **[bahira.github.io](https://bahira.github.io/)** |
 | **[`bahira/xeno`](https://github.com/bahira/xeno)** | Lossless `BF16` codec, `XPv4-ADAPTIVE`, `XENO-PTE`, `XENO-LAZARUS`, CUDA `sm_75+`, Lean 4 | **[bahira.github.io/xeno](https://bahira.github.io/xeno/)** |
-| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v1.6.0 AI-native language → C99 / AVX-512 `vpternlogd` / CUDA `lop3` / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
+| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v1.8.0 AI-native language → C99 / AVX-512F+FMA / WASM32 / CUDA / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
 | **[`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs)** | Transparent compressed VFS (`LD_PRELOAD` / Win32 IAT), `XENO-PTE`, `XENO-LAZARUS`, `XVM` | **[bahira.github.io/xeno-osfs](https://bahira.github.io/xeno-osfs/)** |
 | **[`bahira/SpearVM`](https://github.com/bahira/SpearVM)** | CPU SIMD math, `SPUR-64` & `SPUR-TERNLOG` W^X JIT, `SPUR-KAN`, `XPv4` | **[bahira.github.io/SpearVM](https://bahira.github.io/SpearVM/)** |
 | **[`bahira/xeno-browser`](https://github.com/bahira/xeno-browser)** | Auto-hybrid browser, `PDF-SHIELD`, `GSUB-SHIELD`, `XMVP`, `H264-BIPRED-CNN` | **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)** |

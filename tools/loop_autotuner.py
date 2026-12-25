@@ -89,7 +89,14 @@ def _det_normal(seed: int, step: int, micro: int, salt: str = "") -> float:
 
 def compile_loop_runtime_kernels(out_dir: Optional[Path | str] = None) -> Tuple[ctypes.CDLL, Path]:
     """Compile ``tests/loop_runtime.xl`` via ``xlc.py`` into a temp directory outside the repo."""
-    src_hash = hashlib.sha256(XL_SOURCE.read_bytes()).hexdigest()[:12]
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import xlc  # noqa: PLC0415
+
+    c_flags = xlc.default_c_flags(fast_math=False)
+    h = hashlib.sha256(XL_SOURCE.read_bytes())
+    h.update(" ".join(c_flags).encode("utf-8"))
+    src_hash = h.hexdigest()[:12]
     target_dir = (
         Path(out_dir)
         if out_dir is not None
@@ -126,7 +133,7 @@ def compile_loop_runtime_kernels(out_dir: Optional[Path | str] = None) -> Tuple[
             stdout=subprocess.DEVNULL,
         )
         cc = shutil.which("gcc") or shutil.which("clang") or "gcc"
-        flags = ["-O2", "-shared"]
+        flags = [*c_flags, "-shared"]
         if sys.platform != "win32":
             flags.append("-fPIC")
         subprocess.check_call(
@@ -180,14 +187,36 @@ def compile_loop_runtime_kernels(out_dir: Optional[Path | str] = None) -> Tuple[
     ]
     lib.xl_loop_pdl_exclusive_us_f64.restype = ctypes.c_double
 
+    lib.xl_loop_depth_prefix_all_i32.argtypes = [
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.xl_loop_depth_prefix_all_i32.restype = None
+
+    lib.xl_loop_pdl_exclusive_all_f64.argtypes = [
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.xl_loop_pdl_exclusive_all_f64.restype = None
+
     return lib, so_path
 
 
 class LoopRuntimeKernels:
-    """Thin typed wrapper over the 6 compiled native XL looped-LLM runtime kernels."""
+    """Thin typed wrapper over the 8 compiled native XL looped-LLM runtime kernels."""
 
     def __init__(self, out_dir: Optional[Path | str] = None) -> None:
         self.lib, self.so_path = compile_loop_runtime_kernels(out_dir=out_dir)
+        self._depths_buf = (ctypes.c_int32 * MAX_BATCH_DEPTHS)()
+        self._counts_buf = (ctypes.c_int32 * MAX_BATCH_DEPTHS)()
+        self._scores_buf = (ctypes.c_double * MAX_HEAD_SCORES)()
+        self._starts_buf = (ctypes.c_double * MAX_PDL_EVENTS)()
+        self._ends_buf = (ctypes.c_double * MAX_PDL_EVENTS)()
+        self._excl_buf = (ctypes.c_double * MAX_PDL_EVENTS)()
 
     def depth_prefix_active(
         self,
@@ -195,11 +224,34 @@ class LoopRuntimeKernels:
         loop_idx: int,
         n: Optional[int] = None,
     ) -> int:
-        buf = (ctypes.c_int32 * MAX_BATCH_DEPTHS)()
-        count = len(depths) if n is None else int(n)
-        for i in range(min(len(depths), MAX_BATCH_DEPTHS)):
+        buf = self._depths_buf
+        k = min(len(depths), MAX_BATCH_DEPTHS)
+        for i in range(k):
             buf[i] = int(depths[i])
+        for i in range(k, MAX_BATCH_DEPTHS):
+            buf[i] = 0
+        count = len(depths) if n is None else int(n)
         return int(self.lib.xl_loop_depth_prefix_active_i32(buf, count, int(loop_idx)))
+
+    def depth_prefix_all(
+        self,
+        depths: Sequence[int],
+        max_loops: int,
+        n: Optional[int] = None,
+    ) -> List[int]:
+        lim_l = max(0, min(int(max_loops), MAX_BATCH_DEPTHS))
+        if lim_l == 0:
+            return []
+        buf = self._depths_buf
+        out = self._counts_buf
+        k = min(len(depths), MAX_BATCH_DEPTHS)
+        for i in range(k):
+            buf[i] = int(depths[i])
+        for i in range(k, MAX_BATCH_DEPTHS):
+            buf[i] = 0
+        count = len(depths) if n is None else int(n)
+        self.lib.xl_loop_depth_prefix_all_i32(buf, count, lim_l, out)
+        return [int(out[i]) for i in range(lim_l)]
 
     def state_ckpt_rows(self, stride: int, w: int, a: int, b: int) -> int:
         return int(
@@ -218,10 +270,13 @@ class LoopRuntimeKernels:
         tau: float,
         n_scores: Optional[int] = None,
     ) -> int:
-        buf = (ctypes.c_double * MAX_HEAD_SCORES)()
-        count = len(scores) if n_scores is None else int(n_scores)
-        for i in range(min(len(scores), MAX_HEAD_SCORES)):
+        buf = self._scores_buf
+        k = min(len(scores), MAX_HEAD_SCORES)
+        for i in range(k):
             buf[i] = float(scores[i])
+        for i in range(k, MAX_HEAD_SCORES):
+            buf[i] = 0.0
+        count = len(scores) if n_scores is None else int(n_scores)
         return int(
             self.lib.xl_loop_depth_head_choose_i32(buf, count, int(k_min), float(tau))
         )
@@ -258,16 +313,41 @@ class LoopRuntimeKernels:
         idx: int,
         n: Optional[int] = None,
     ) -> float:
-        s_buf = (ctypes.c_double * MAX_PDL_EVENTS)()
-        e_buf = (ctypes.c_double * MAX_PDL_EVENTS)()
-        count = min(len(starts), len(ends)) if n is None else int(n)
-        for i in range(min(len(starts), MAX_PDL_EVENTS)):
+        s_buf = self._starts_buf
+        e_buf = self._ends_buf
+        ks = min(len(starts), MAX_PDL_EVENTS)
+        ke = min(len(ends), MAX_PDL_EVENTS)
+        for i in range(ks):
             s_buf[i] = float(starts[i])
-        for i in range(min(len(ends), MAX_PDL_EVENTS)):
+        for i in range(ks, MAX_PDL_EVENTS):
+            s_buf[i] = 0.0
+        for i in range(ke):
             e_buf[i] = float(ends[i])
+        for i in range(ke, MAX_PDL_EVENTS):
+            e_buf[i] = 0.0
+        count = min(len(starts), len(ends)) if n is None else int(n)
         return float(
             self.lib.xl_loop_pdl_exclusive_us_f64(s_buf, e_buf, count, int(idx))
         )
+
+    def pdl_exclusive_all(
+        self,
+        starts: Sequence[float],
+        ends: Sequence[float],
+        n: Optional[int] = None,
+    ) -> List[float]:
+        count = min(len(starts), len(ends)) if n is None else int(n)
+        lim = max(0, min(count, MAX_PDL_EVENTS))
+        if lim == 0:
+            return []
+        s_buf = self._starts_buf
+        e_buf = self._ends_buf
+        out = self._excl_buf
+        for i in range(lim):
+            s_buf[i] = float(starts[i])
+            e_buf[i] = float(ends[i])
+        self.lib.xl_loop_pdl_exclusive_all_f64(s_buf, e_buf, lim, out)
+        return [float(out[i]) for i in range(lim)]
 
 
 # ---------------------------------------------------------------------------
@@ -993,6 +1073,8 @@ class PDLCriticalPathProfiler:
         starts = [ev[1] for ev in self._events]
         ends = [ev[2] for ev in self._events]
         used_xl = True
+        xl_n = min(n, MAX_PDL_EVENTS)
+        xl_excls = self.kernels.pdl_exclusive_all(starts, ends, n=xl_n)
         running_max_end = float("-inf")
         rows: List[Dict[str, Any]] = []
         total_span = 0.0
@@ -1000,8 +1082,8 @@ class PDLCriticalPathProfiler:
 
         for i, (name, s, e) in enumerate(self._events):
             span_us = e - s
-            if i < MAX_PDL_EVENTS:
-                excl_us = self.kernels.pdl_exclusive_us(starts, ends, i, n=min(n, MAX_PDL_EVENTS))
+            if i < xl_n:
+                excl_us = xl_excls[i]
             else:
                 used_xl = False
                 eff_start = max(s, running_max_end)

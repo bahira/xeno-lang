@@ -50,10 +50,11 @@ def build_decoder(tmp: str):
     lib_path = os.path.join(tmp, "tiny_gpt.dll" if os.name == "nt" else "libtiny_gpt.so")
     with open(c_path, "w", encoding="utf-8") as fh:
         fh.write(generated)
-    command = ["gcc", "-O3", "-std=c11", "-shared", "-I",
+    c_flags = xlc.default_c_flags(fast_math=False)
+    command = ["gcc", *c_flags, "-std=c11", "-shared", "-I",
                os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", lib_path]
     if os.name != "nt":
-        command.insert(4, "-fPIC")
+        command.insert(command.index("-shared"), "-fPIC")
     built = subprocess.run(command, capture_output=True, text=True)
     if built.returncode:
         raise RuntimeError(built.stderr)

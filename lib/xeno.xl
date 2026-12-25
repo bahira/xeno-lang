@@ -45,13 +45,16 @@ fn xeno_pack(enc: u8[ENC_N], x: f32[N]) -> void {
     let base: usize = blk * B
     let eb: usize = blk * (B + 1)
     let emax: u32 = 0
+    let bfs: u32[B]
     for j in 0..B {
-      let e: u32 = (bf16_rne(x[base + j]) >> 7) & 0xFF
+      let bf: u32 = bf16_rne(x[base + j])
+      bfs[j] = bf
+      let e: u32 = (bf >> 7) & 0xFF
       if e > emax { emax = e }
     }
     enc[eb] = u8(emax)
     for j in 0..B {
-      let bf: u32 = bf16_rne(x[base + j])
+      let bf: u32 = bfs[j]
       let s: u32 = bf >> 15
       let e: u32 = (bf >> 7) & 0xFF
       let d: u32 = emax > e ? emax - e : 0

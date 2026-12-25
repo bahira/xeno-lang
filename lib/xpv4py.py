@@ -11,6 +11,7 @@ The XL source is compiled once per (rows, pages, dim, k) into a cached shared
 library, so repeated calls are cheap. Requires gcc on PATH and numpy.
 """
 import ctypes
+import hashlib
 import os
 import re
 import stat
@@ -80,7 +81,12 @@ def _build(rows, pages, dim, k):
     for label, v in (("rows", rows), ("pages", pages), ("dim", dim), ("k", k)):
         if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
             raise ValueError(f"{label} must be a positive int, got {v!r}")
-    key = f"{rows}_{pages}_{dim}_{k}"
+    c_flags = xlc.default_c_flags(fast_math=False)
+    h = hashlib.sha256()
+    with open(os.path.join(HERE, "xpv4.xl"), "rb") as fh:
+        h.update(fh.read())
+    h.update(" ".join(c_flags).encode("utf-8"))
+    key = f"{rows}_{pages}_{dim}_{k}_{h.hexdigest()[:12]}"
     if key in _LIBS:
         return _LIBS[key]
 
@@ -91,7 +97,7 @@ def _build(rows, pages, dim, k):
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     lib_path = os.path.join(d, "xpv4" + ext)
     if not os.path.exists(lib_path) and not os.path.islink(lib_path):  # disk cache: compile once across processes
-        _compile(rows, pages, dim, k, d, lib_path, ext)
+        _compile(rows, pages, dim, k, d, lib_path, ext, c_flags)
 
     _check_safe_lib(lib_path, uid)
     lib = ctypes.CDLL(lib_path)
@@ -103,7 +109,7 @@ def _build(rows, pages, dim, k):
     return lib
 
 
-def _compile(rows, pages, dim, k, d, lib_path, ext):
+def _compile(rows, pages, dim, k, d, lib_path, ext, c_flags):
     with open(os.path.join(HERE, "xpv4.xl"), encoding="utf-8") as fh:
         src = fh.read()
     for name, val in (("D", dim), ("ROWS", rows), ("PAGES", pages), ("K", k)):
@@ -122,7 +128,7 @@ def _compile(rows, pages, dim, k, d, lib_path, ext):
         with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
             fh.write(code)
 
-        cmd = ["gcc", "-O3", *xlc.default_simd_flags(), "-std=c11", "-I", os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", tmp_lib]
+        cmd = ["gcc", *c_flags, "-std=c11", "-I", os.path.join(ROOT, "runtime"), c_path, "-lm", "-o", tmp_lib]
         # Windows: export every symbol and link the runtime statically so the DLL
         # has no MinGW dependencies to find on PATH. POSIX: -shared -fPIC.
         if sys.platform == "win32":

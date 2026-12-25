@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 # Single source of truth for the release; pyproject reads it via attr.
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 from xlc_core import (  # noqa: E402
     emit_cert_c,
@@ -38,8 +38,8 @@ from xlc_core import (  # noqa: E402
 def default_simd_flags() -> list[str]:
     """Return compiler SIMD flags supported by the current host CPU.
 
-    Avoids hardcoding `-mavx2 -mfma` on ARM64 or older x86_64 hosts; callers
-    can override with `XL_AVX2=1` or `XL_AVX2=0`.
+    Avoids hardcoding x86 flags on ARM64 or older x86_64 hosts; callers can
+    override with `XL_AVX2=1`, `XL_AVX2=0`, or `XL_AVX512=0`.
     """
     env = os.environ.get("XL_AVX2")
     if env == "0":
@@ -60,8 +60,11 @@ def default_simd_flags() -> list[str]:
                             out.append("-mavx2")
                         if "fma" in toks:
                             out.append("-mfma")
-                        if os.environ.get("XL_AVX512") == "1" and "avx512f" in toks:
+                        if os.environ.get("XL_AVX512") != "0" and "avx512f" in toks:
                             out.append("-mavx512f")
+                            for ext in ("avx512dq", "avx512vl", "avx512bw"):
+                                if ext in toks:
+                                    out.append(f"-m{ext}")
                         return out
         except OSError:
             return []
@@ -89,7 +92,7 @@ def default_simd_flags() -> list[str]:
 def default_avx512_flags() -> list[str]:
     """Return SIMD flags including `-mavx512f` when supported by the host CPU."""
     flags = default_simd_flags()
-    if "-mavx512f" in flags:
+    if "-mavx512f" in flags or os.environ.get("XL_AVX512") == "0":
         return flags
     if sys.platform.startswith("linux"):
         try:
@@ -102,6 +105,16 @@ def default_avx512_flags() -> list[str]:
                         break
         except OSError:
             pass
+    return flags
+
+
+def default_c_flags(*, fast_math: bool = False, openmp: bool = False) -> list[str]:
+    """Return recommended C optimization flags for the current host CPU."""
+    flags = ["-O3", *default_simd_flags(), "-fno-math-errno", "-fopenmp-simd"]
+    if fast_math:
+        flags.extend(["-ffast-math", "-fno-finite-math-only"])
+    if openmp:
+        flags.append("-fopenmp")
     return flags
 
 # --------------------------------------------------------------------------
@@ -2336,12 +2349,63 @@ SIMD_PREAMBLE = [
     "                                 _mm256_set1_ps(0.5f));",
     "    return _mm256_round_ps(_mm256_add_ps(v, h), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);",
     "}",
+    "static inline __m256 xl_vfmadd_ps_256(__m256 a, __m256 b, __m256 c) {",
+    "#ifdef __FMA__",
+    "    return _mm256_fmadd_ps(a, b, c);",
+    "#else",
+    "    return _mm256_add_ps(_mm256_mul_ps(a, b), c);",
+    "#endif",
+    "}",
+    "static inline __m256 xl_vfmsub_ps_256(__m256 a, __m256 b, __m256 c) {",
+    "#ifdef __FMA__",
+    "    return _mm256_fmsub_ps(a, b, c);",
+    "#else",
+    "    return _mm256_sub_ps(_mm256_mul_ps(a, b), c);",
+    "#endif",
+    "}",
+    "static inline __m256 xl_vfnmadd_ps_256(__m256 a, __m256 b, __m256 c) {",
+    "#ifdef __FMA__",
+    "    return _mm256_fnmadd_ps(a, b, c);",
+    "#else",
+    "    return _mm256_sub_ps(c, _mm256_mul_ps(a, b));",
+    "#endif",
+    "}",
     "#elif defined(__ARM_NEON)",
     "#include <arm_neon.h>",
     "static inline float32x4_t xl_vround_f32(float32x4_t v) {",
     "    uint32x4_t h = vorrq_u32(vandq_u32(vreinterpretq_u32_f32(v), vdupq_n_u32(0x80000000u)),",
     "                             vdupq_n_u32(0x3f000000u));",
     "    return vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(v, vreinterpretq_f32_u32(h))));",
+    "}",
+    "static inline float32x4_t xl_vfmadd_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
+    "#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA)",
+    "    return vfmaq_f32(c, a, b);",
+    "#else",
+    "    return vaddq_f32(vmulq_f32(a, b), c);",
+    "#endif",
+    "}",
+    "static inline float32x4_t xl_vfmsub_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
+    "#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA)",
+    "    return vfmaq_f32(vnegq_f32(c), a, b);",
+    "#else",
+    "    return vsubq_f32(vmulq_f32(a, b), c);",
+    "#endif",
+    "}",
+    "static inline float32x4_t xl_vfnmadd_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
+    "#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA)",
+    "    return vfmsq_f32(c, a, b);",
+    "#else",
+    "    return vsubq_f32(c, vmulq_f32(a, b));",
+    "#endif",
+    "}",
+    "static inline float32x4_t xl_vsqrt_f32(float32x4_t v) {",
+    "#if defined(__aarch64__)",
+    "    return vsqrtq_f32(v);",
+    "#else",
+    "    float t[4]; vst1q_f32(t, v);",
+    "    for (int k = 0; k < 4; ++k) t[k] = sqrtf(t[k]);",
+    "    return vld1q_f32(t);",
+    "#endif",
     "}",
     "#elif defined(__wasm_simd128__)",
     "#include <wasm_simd128.h>",
@@ -3134,6 +3198,36 @@ class Codegen:
             return f"{fn}({a}, {b})"
         return None
 
+    def vfma(self, isa: str, a: str, b: str, c: str) -> str:
+        """a * b + c using hardware FMA where available."""
+        if isa == "avx512":
+            return f"_mm512_fmadd_ps({a}, {b}, {c})"
+        if isa == "avx2":
+            return f"xl_vfmadd_ps_256({a}, {b}, {c})"
+        if isa == "neon":
+            return f"xl_vfmadd_f32({a}, {b}, {c})"
+        return f"wasm_f32x4_add(wasm_f32x4_mul({a}, {b}), {c})"
+
+    def vfmsub(self, isa: str, a: str, b: str, c: str) -> str:
+        """a * b - c using hardware FMSUB where available."""
+        if isa == "avx512":
+            return f"_mm512_fmsub_ps({a}, {b}, {c})"
+        if isa == "avx2":
+            return f"xl_vfmsub_ps_256({a}, {b}, {c})"
+        if isa == "neon":
+            return f"xl_vfmsub_f32({a}, {b}, {c})"
+        return f"wasm_f32x4_sub(wasm_f32x4_mul({a}, {b}), {c})"
+
+    def vfnmadd(self, isa: str, a: str, b: str, c: str) -> str:
+        """c - a * b using hardware FNMADD where available."""
+        if isa == "avx512":
+            return f"_mm512_fnmadd_ps({a}, {b}, {c})"
+        if isa == "avx2":
+            return f"xl_vfnmadd_ps_256({a}, {b}, {c})"
+        if isa == "neon":
+            return f"xl_vfnmadd_f32({a}, {b}, {c})"
+        return f"wasm_f32x4_sub({c}, wasm_f32x4_mul({a}, {b}))"
+
     def vload(self, isa: str, kind: str, addr: str) -> str:
         if isa == "avx512":
             return (f"_mm512_loadu_ps({addr})" if kind == "f32"
@@ -3300,6 +3394,35 @@ class Codegen:
             z = self.vset1(isa, v[0], "0")
             return (v[0], self.vbin(isa, "-", v[0], z, v[1]))
         if isinstance(e, Bin) and e.op in ("+", "-", "*", "/"):
+            if e.op in ("+", "-"):
+                sub_pre: list[str] = []
+                sub_luts = dict(luts) if luts is not None else None
+                if isinstance(e.left, Bin) and e.left.op == "*":
+                    la = self.vexpr(e.left.left, isa, vmap, var, off, sub_pre, sub_luts)
+                    lb = self.vexpr(e.left.right, isa, vmap, var, off, sub_pre, sub_luts)
+                    rc = self.vexpr(e.right, isa, vmap, var, off, sub_pre, sub_luts)
+                    if (la is not None and lb is not None and rc is not None
+                            and la[0] == "f32" and lb[0] == "f32" and rc[0] == "f32"):
+                        if pre is not None:
+                            pre.extend(sub_pre)
+                        if luts is not None and sub_luts is not None:
+                            luts.update(sub_luts)
+                        fn = self.vfma if e.op == "+" else self.vfmsub
+                        return ("f32", fn(isa, la[1], lb[1], rc[1]))
+                sub_pre = []
+                sub_luts = dict(luts) if luts is not None else None
+                if isinstance(e.right, Bin) and e.right.op == "*":
+                    la = self.vexpr(e.left, isa, vmap, var, off, sub_pre, sub_luts)
+                    rb = self.vexpr(e.right.left, isa, vmap, var, off, sub_pre, sub_luts)
+                    rc = self.vexpr(e.right.right, isa, vmap, var, off, sub_pre, sub_luts)
+                    if (la is not None and rb is not None and rc is not None
+                            and la[0] == "f32" and rb[0] == "f32" and rc[0] == "f32"):
+                        if pre is not None:
+                            pre.extend(sub_pre)
+                        if luts is not None and sub_luts is not None:
+                            luts.update(sub_luts)
+                        fn = self.vfma if e.op == "+" else self.vfnmadd
+                        return ("f32", fn(isa, rb[1], rc[1], la[1]))
             a = self.vexpr(e.left, isa, vmap, var, off, pre, luts)
             b = self.vexpr(e.right, isa, vmap, var, off, pre, luts)
             if a is None or b is None or a[0] != b[0]:
@@ -3456,6 +3579,40 @@ class Codegen:
                     if isa == "wasm128":
                         return ("i32", f"wasm_i32x4_max(wasm_i32x4_min({cs[0]}, {cs[2]}), {cs[1]})")
                     return ("i32", f"vmaxq_s32(vminq_s32({cs[0]}, {cs[2]}), {cs[1]})")
+            if n == "fma" and len(kinds) == 3 and all(k == "f32" for k in kinds):
+                return ("f32", self.vfma(isa, cs[0], cs[1], cs[2]))
+            if n == "sqrt" and len(kinds) == 1 and kinds[0] == "f32":
+                if isa == "avx512":
+                    return ("f32", f"_mm512_sqrt_ps({cs[0]})")
+                if isa == "avx2":
+                    return ("f32", f"_mm256_sqrt_ps({cs[0]})")
+                if isa == "wasm128":
+                    return ("f32", f"wasm_f32x4_sqrt({cs[0]})")
+                return ("f32", f"xl_vsqrt_f32({cs[0]})")
+            if n in ("fmin", "min", "fmax", "max") and len(kinds) == 2 and kinds[0] == kinds[1]:
+                is_min = n in ("fmin", "min")
+                if kinds[0] == "f32":
+                    if isa == "avx512":
+                        fn = "_mm512_min_ps" if is_min else "_mm512_max_ps"
+                    elif isa == "avx2":
+                        fn = "_mm256_min_ps" if is_min else "_mm256_max_ps"
+                    elif isa == "wasm128":
+                        fn = "wasm_f32x4_pmin" if is_min else "wasm_f32x4_pmax"
+                    else:
+                        fn = "vminq_f32" if is_min else "vmaxq_f32"
+                    if isa in ("avx512", "avx2") and isinstance(e.args[0], Num) and not isinstance(e.args[1], Num):
+                        return ("f32", f"{fn}({cs[1]}, {cs[0]})")
+                    return ("f32", f"{fn}({cs[0]}, {cs[1]})")
+                if kinds[0] == "i32":
+                    if isa == "avx512":
+                        fn = "_mm512_min_epi32" if is_min else "_mm512_max_epi32"
+                    elif isa == "avx2":
+                        fn = "_mm256_min_epi32" if is_min else "_mm256_max_epi32"
+                    elif isa == "wasm128":
+                        fn = "wasm_i32x4_min" if is_min else "wasm_i32x4_max"
+                    else:
+                        fn = "vminq_s32" if is_min else "vmaxq_s32"
+                    return ("i32", f"{fn}({cs[0]}, {cs[1]})")
             return None
         if isinstance(e, Ternary):
             c = e.cond
@@ -3546,19 +3703,57 @@ class Codegen:
                 rhs_names = collect_names(st.expr)
                 if acc_name in seen_names or acc_name in rhs_names or (rhs_names & sum_accs):
                     return None
-                v = self.vexpr(st.expr, isa, vmap, var, off, pre)
+                fma_ab: Optional[tuple[str, str]] = None
+                v: Optional[tuple[str, str]] = None
+                if isinstance(st.expr, Bin) and st.expr.op == "*":
+                    sub_pre: list[str] = []
+                    vl = self.vexpr(st.expr.left, isa, vmap, var, off, sub_pre)
+                    vr = self.vexpr(st.expr.right, isa, vmap, var, off, sub_pre)
+                    if (vl is not None and vr is not None
+                            and vl[0] == "f32" and vr[0] == "f32"):
+                        pre.extend(sub_pre)
+                        fma_ab = (vl[1], vr[1])
+                        v = ("f32", self.vbin(isa, "*", "f32", vl[1], vr[1]) or "")
+                if v is None:
+                    v = self.vexpr(st.expr, isa, vmap, var, off, pre)
                 if v is None or v[0] != "f32":
                     return None
                 seen_names |= rhs_names
                 sum_accs.add(acc_name)
-                reds.append({"kind": "sum", "acc": acc_name, "vexpr": v[1]})
+                r_entry: dict[str, Any] = {"kind": "sum", "acc": acc_name, "vexpr": v[1]}
+                if fma_ab is not None:
+                    r_entry["fma_ab"] = fma_ab
+                reds.append(r_entry)
                 continue
             if (isinstance(st, Assign) and isinstance(st.target, Index)
                     and st.op in ("=", "+=")):
                 addr = self.vaddr(st.target, var, off)
                 t = st.target.ty
+                if addr is None or t is None:
+                    return None
+                if (st.op == "+=" and t.base == "f32"
+                        and isinstance(st.expr, Bin) and st.expr.op == "*"):
+                    sub_pre = []
+                    sub_luts = dict(luts) if luts is not None else None
+                    vl = self.vexpr(st.expr.left, isa, vmap, var, off, sub_pre, sub_luts)
+                    vr = self.vexpr(st.expr.right, isa, vmap, var, off, sub_pre, sub_luts)
+                    if (vl is not None and vr is not None
+                            and vl[0] == "f32" and vr[0] == "f32"):
+                        pre.extend(sub_pre)
+                        if luts is not None and sub_luts is not None:
+                            luts.update(sub_luts)
+                        fma_e = self.vfma(isa, vl[1], vr[1], self.vload(isa, "f32", addr))
+                        if isa == "avx512":
+                            lines.append(f"_mm512_storeu_ps({addr}, {fma_e});")
+                        elif isa == "wasm128":
+                            lines.append(f"wasm_v128_store({addr}, {fma_e});")
+                        elif isa == "avx2":
+                            lines.append(f"_mm256_storeu_ps({addr}, {fma_e});")
+                        else:
+                            lines.append(f"vst1q_f32({addr}, {fma_e});")
+                        continue
                 v = self.vexpr(st.expr, isa, vmap, var, off, pre, luts)
-                if addr is None or t is None or v is None:
+                if v is None:
                     return None
                 if st.op == "+=":
                     line = self.vacc_store(isa, t.base, addr, v)
@@ -3934,7 +4129,11 @@ class Codegen:
             self.ind += 1
             for line in p["pre"]:
                 self.emit(line)
-            self.emit(f"{va} = {self.vbin(isa, '+', 'f32', va, p['red']['vexpr'])};")
+            fma_ab = p["red"].get("fma_ab")
+            if fma_ab is not None:
+                self.emit(f"{va} = {self.vfma(isa, fma_ab[0], fma_ab[1], va)};")
+            else:
+                self.emit(f"{va} = {self.vbin(isa, '+', 'f32', va, p['red']['vexpr'])};")
             self.ind -= 1
             self.emit("}")
             if isa == "avx512":
@@ -4163,18 +4362,24 @@ class Codegen:
         if not (isinstance(s.start, Num) and not num_is_float(s.start.raw)
                 and int(s.start.raw, 0) == 0):
             return False
+        const_end = self._const_int_or_none(s.end)
+        if const_end is not None and const_end <= 0:
+            return False
         plans: dict[str, list[dict[str, Any]]] = {}
         for isa in ("avx512", "avx2", "neon", "wasm128"):
+            if const_end is not None and const_end < VLANES[isa]:
+                continue
             luts: dict[str, str] = {}
             p = self.vplan(s.body, isa, s.var, luts=luts)
             if p is None:
                 continue
             ps = [p]
             reds = p.get("reds", [])
-            if not reds or (len(reds) == 1 and reds[0]["kind"] == "argmax"):
-                # map / argmax loops are independent per chunk: four vectors per
-                # iteration give the back end room to overlap the work
-                for k in range(1, 4):
+            if not reds or (len(reds) == 1 and reds[0]["kind"] in ("argmax", "sum", "max")):
+                # map / argmax / single-sum / single-max loops are independent
+                # per chunk: four vectors/accumulators give ILP and hide FMA latency
+                max_u = 4 if const_end is None else min(4, max(1, const_end // VLANES[isa]))
+                for k in range(1, max_u):
                     q = self.vplan(s.body, isa, s.var, str(k * VLANES[isa]), luts=luts)
                     if q is None:
                         break
@@ -4270,6 +4475,24 @@ class Codegen:
         reds = plans[0].get("reds") or ([red] if red is not None else [])
         is_sum = bool(reds) and all(r["kind"] == "sum" for r in reds)
         is_argmax = len(reds) == 1 and reds[0]["kind"] == "argmax"
+        is_single_sum = len(reds) == 1 and reds[0]["kind"] == "sum"
+        is_single_max = len(reds) == 1 and reds[0]["kind"] == "max"
+        max_fn = ("_mm512_max_ps" if isa == "avx512"
+                  else ("_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"))
+
+        def _emit_red_update(acc_var: str, rdict: dict[str, Any]) -> None:
+            if rdict["kind"] == "sum":
+                fma_ab = rdict.get("fma_ab")
+                if fma_ab is not None:
+                    self.emit(f"{acc_var} = {self.vfma(isa, fma_ab[0], fma_ab[1], acc_var)};")
+                else:
+                    self.emit(f"{acc_var} = {self.vbin(isa, '+', 'f32', acc_var, rdict['vexpr'])};")
+            else:
+                if isa == "wasm128":
+                    self.emit(f"{acc_var} = wasm_f32x4_pmax({acc_var}, {rdict['vexpr']});")
+                else:
+                    self.emit(f"{acc_var} = {max_fn}({rdict['vexpr']}, {acc_var});")
+
         luts = plans[0].get("luts", {})
         if luts:
             self.emit(f"if ({end} >= 512) {{")
@@ -4295,20 +4518,56 @@ class Codegen:
         # (unsigned wrap) and then flags the scalar tail as out-of-bounds UB
         vn = self.fresh("_vn")
         self.emit(f"const size_t {vn} = {end} & ~(size_t){lanes - 1};")
-        if (not reds or is_argmax) and len(plans) > 1:
+        if (not reds or is_argmax or is_single_sum or is_single_max) and len(plans) > 1:
             step = lanes * len(plans)
             vns = self.fresh("_vns")
             self.emit(f"const size_t {vns} = {end} & ~(size_t){step - 1};")
-            self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
-            self.ind += 1
-            if is_argmax:
-                self._emit_argmax_step(plans, var, accs[0], isa, lanes)
-            else:
-                for p in plans:
+            if is_single_sum or is_single_max:
+                uinit = "0" if is_single_sum else "-INFINITY"
+                extra_accs = [self.fresh("_vu") for _ in range(1, len(plans))]
+                all_accs = [accs[0], *extra_accs]
+                self.emit(f"if ({vns} > 0) {{")
+                self.ind += 1
+                for ea in extra_accs:
+                    self.emit(f"{self.vtype(isa, 'f32')} {ea} = {self.vset1(isa, 'f32', uinit)};")
+                self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
+                self.ind += 1
+                for av, p in zip(all_accs, plans):
                     for line in p["pre"] + p["lines"]:
                         self.emit(line)
-            self.ind -= 1
-            self.emit("}")
+                    p_reds = p.get("reds") or ([p["red"]] if p["red"] is not None else [])
+                    _emit_red_update(av, p_reds[0])
+                self.ind -= 1
+                self.emit("}")
+
+                def _merge_acc(dst: str, src: str) -> None:
+                    if is_single_sum:
+                        self.emit(f"{dst} = {self.vbin(isa, '+', 'f32', dst, src)};")
+                    elif isa == "wasm128":
+                        self.emit(f"{dst} = wasm_f32x4_pmax({dst}, {src});")
+                    else:
+                        self.emit(f"{dst} = {max_fn}({src}, {dst});")
+
+                if len(all_accs) == 4:
+                    _merge_acc(all_accs[0], all_accs[1])
+                    _merge_acc(all_accs[2], all_accs[3])
+                    _merge_acc(all_accs[0], all_accs[2])
+                else:
+                    for ea in all_accs[1:]:
+                        _merge_acc(all_accs[0], ea)
+                self.ind -= 1
+                self.emit("}")
+            else:
+                self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
+                self.ind += 1
+                if is_argmax:
+                    self._emit_argmax_step(plans, var, accs[0], isa, lanes)
+                else:
+                    for p in plans:
+                        for line in p["pre"] + p["lines"]:
+                            self.emit(line)
+                self.ind -= 1
+                self.emit("}")
         self.emit(f"for (; {var} < {vn}; {var} += {lanes}) {{")
         self.ind += 1
         if is_argmax:
@@ -4318,16 +4577,11 @@ class Codegen:
                 self.emit(line)
             if is_sum:
                 for acc, r in zip(accs, reds):
-                    self.emit(f"{acc} = {self.vbin(isa, '+', 'f32', acc, r['vexpr'])};")
+                    _emit_red_update(acc, r)
             elif reds:
                 # max(v, m): on a NaN v the second operand (m) survives, which
                 # is exactly what `if (v > m) m = v` does
-                if isa == "wasm128":
-                    self.emit(f"{accs[0]} = wasm_f32x4_pmax({accs[0]}, {reds[0]['vexpr']});")
-                else:
-                    fn = ("_mm512_max_ps" if isa == "avx512"
-                          else ("_mm256_max_ps" if isa == "avx2" else "vmaxq_f32"))
-                    self.emit(f"{accs[0]} = {fn}({reds[0]['vexpr']}, {accs[0]});")
+                _emit_red_update(accs[0], reds[0])
         self.ind -= 1
         self.emit("}")
         if reds and not is_argmax:
@@ -5180,8 +5434,8 @@ def compile_wasm_binary(src: str, out_wasm: str, *, clang: str = "clang",
         with open(c_path, "w", encoding="utf-8") as f:
             f.write(c_code)
         cmd = [
-            clang, "--target=wasm32", "-O3", "-msimd128",
-            "-ffreestanding", "-fno-builtin", "-nostdlib",
+            clang, "--target=wasm32", "-O3", "-msimd128", "-mbulk-memory",
+            "-fno-math-errno", "-ffreestanding", "-fno-builtin", "-nostdlib",
             "-Wl,--no-entry", "-Wl,--export-memory",
             *extra_flags, c_path, "-o", out_wasm,
         ]

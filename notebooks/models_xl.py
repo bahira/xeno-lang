@@ -177,13 +177,21 @@ fn addb<M: usize>(x: f32[M], w: f32[WT], off: usize) -> void {{
   for i in 0..M {{ x[i] += w[off + i] }}
 }}
 
-// rotary embedding of one head: pairs (d, d + HD/2), HF rotate_half order
-fn rope<S: usize>(x: f32[S], pos: usize, off: usize) -> void {{
+// rotary embedding tables for one token position (computed once across all layers)
+fn rope_sincos(rcos: f32[HALF], rsin: f32[HALF], pos: usize) -> void {{
   for d in 0..HALF {{
     let inv: f32 = 1.0 / pow(THETA, f32(2 * d) / f32(HD))
     let ang: f32 = f32(pos) * inv
-    let c: f32 = cos(ang)
-    let s: f32 = sin(ang)
+    rcos[d] = cos(ang)
+    rsin[d] = sin(ang)
+  }}
+}}
+
+// rotary embedding of one head: pairs (d, d + HD/2), HF rotate_half order
+fn rope<S: usize>(x: f32[S], rcos: f32[HALF], rsin: f32[HALF], off: usize) -> void {{
+  for d in 0..HALF {{
+    let c: f32 = rcos[d]
+    let s: f32 = rsin[d]
     let a: f32 = x[off + d]
     let b: f32 = x[off + d + HALF]
     x[off + d] = a * c - b * s
@@ -223,11 +231,54 @@ fn forward(logits: f32[V], hn_out: f32[D], tok: usize[1], pos: usize[1], w: f32[
            kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
   let h: f32[D]
   for d in 0..D {{ h[d] = w[tok[0] * D + d] }}
+  let rcos: f32[HALF]
+  let rsin: f32[HALF]
+  rope_sincos(rcos, rsin, pos[0])
 {body}
   let hn: f32[D]
   rmsnorm(hn, h, w, NORM)
   for d in 0..D {{ hn_out[d] = hn[d] }}
   matvec(logits, w, LM, hn)
+}}
+
+@export
+fn prefill_tokens(logits: f32[V], hn_out: f32[D], toks: usize[SMAX], ntok: usize, start_pos: usize,
+                  w: f32[WT], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
+  let tb: usize[1]
+  let pb: usize[1]
+  for i in 0..ntok {{
+    tb[0] = toks[i]
+    pb[0] = start_pos + i
+    forward(logits, hn_out, tb, pb, w, kc, vc, cc)
+  }}
+}}
+
+@export
+fn generate_greedy(out_toks: usize[SMAX], logits: f32[V], hn_out: f32[D],
+                   seed_tok: usize, start_pos: usize, ngen: usize,
+                   w: f32[WT], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
+  let tb: usize[1]
+  let pb: usize[1]
+  let cur: usize = seed_tok
+  for step in 0..ngen {{
+    if step == 0 {{
+      out_toks[0] = cur
+    }} else {{
+      tb[0] = cur
+      pb[0] = start_pos + step - 1
+      forward(logits, hn_out, tb, pb, w, kc, vc, cc)
+      let best_i: usize = 0
+      let best_v: f32 = logits[0]
+      for vi in 1..V {{
+        if logits[vi] > best_v {{
+          best_v = logits[vi]
+          best_i = vi
+        }}
+      }}
+      cur = best_i
+      out_toks[step] = cur
+    }}
+  }}
 }}
 """
 
@@ -247,8 +298,8 @@ ATTN_LAYER = """
   matvec(v_{i}, w, {WV}, n_{i})
 {bias}
 {qknorm}
-  for hh in 0..NH {{ rope(q_{i}, pos[0], hh * HD) }}
-  for hh in 0..NKV {{ rope(k_{i}, pos[0], hh * HD) }}
+  for hh in 0..NH {{ rope(q_{i}, rcos, rsin, hh * HD) }}
+  for hh in 0..NKV {{ rope(k_{i}, rcos, rsin, hh * HD) }}
   for d in 0..KV {{
     kc[{i}][pos[0]][d] = k_{i}[d]
     vc[{i}][pos[0]][d] = v_{i}[d]
@@ -350,7 +401,7 @@ class XLModel:
             fh.write(code)
         ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
         lib_path = os.path.join(self._tmp, "model" + ext)
-        cmd = ["gcc", "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"),
+        cmd = ["gcc", *xlc.default_c_flags(fast_math=False), "-std=c11", "-I", os.path.join(ROOT, "runtime"),
                c_path, "-lm", "-o", lib_path]
         if sys.platform == "win32":
             cmd[1:1] = ["-shared", "-static", "-Wl,--export-all-symbols"]
@@ -364,10 +415,16 @@ class XLModel:
         U = ctypes.POINTER(ctypes.c_size_t)
         self.lib.xl_forward.argtypes = [F, F, U, U, F, F, F, F]
         self.lib.xl_forward.restype = None
+        self.lib.xl_prefill_tokens.argtypes = [F, F, U, ctypes.c_size_t, ctypes.c_size_t, F, F, F, F]
+        self.lib.xl_prefill_tokens.restype = None
+        self.lib.xl_generate_greedy.argtypes = [U, F, F, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, F, F, F, F]
+        self.lib.xl_generate_greedy.restype = None
         self.logits = np.zeros(c.V, np.float32)
         self.hn = np.zeros(c.D, np.float32)
         self._tok = np.zeros(1, np.uintp)
         self._pos = np.zeros(1, np.uintp)
+        self._toks_buf = np.zeros(c.SMAX, np.uintp)
+        self._out_toks = np.zeros(c.SMAX, np.uintp)
 
     def step(self, token: int, pos: int) -> np.ndarray:
         self._tok[0] = token
@@ -384,10 +441,52 @@ class XLModel:
         )
         return self.logits.copy()
 
-    def prefill(self, tokens: list[int]) -> np.ndarray:
+    def prefill(self, tokens: list[int], start_pos: int = 0) -> np.ndarray:
+        ntok = len(tokens)
+        if 0 < ntok <= self.c.SMAX and start_pos + ntok <= self.c.SMAX:
+            self._toks_buf[:ntok] = tokens
+            F = ctypes.POINTER(ctypes.c_float)
+            U = ctypes.POINTER(ctypes.c_size_t)
+            self.lib.xl_prefill_tokens(
+                self.logits.ctypes.data_as(F),
+                self.hn.ctypes.data_as(F),
+                self._toks_buf.ctypes.data_as(U),
+                ntok,
+                start_pos,
+                self.weights.ctypes.data_as(F),
+                self.kc.ctypes.data_as(F),
+                self.vc.ctypes.data_as(F),
+                self.cc.ctypes.data_as(F),
+            )
+            return self.logits.copy()
         out = None
-        for pos, t in enumerate(tokens):
-            out = self.step(t, pos)
+        for i, t in enumerate(tokens):
+            out = self.step(t, start_pos + i)
+        return out
+
+    def generate_greedy(self, seed_tok: int, start_pos: int, ngen: int) -> list[int]:
+        if ngen <= 0:
+            return []
+        if ngen <= self.c.SMAX and (ngen == 1 or start_pos + ngen - 1 <= self.c.SMAX):
+            F = ctypes.POINTER(ctypes.c_float)
+            U = ctypes.POINTER(ctypes.c_size_t)
+            self.lib.xl_generate_greedy(
+                self._out_toks.ctypes.data_as(U),
+                self.logits.ctypes.data_as(F),
+                self.hn.ctypes.data_as(F),
+                int(seed_tok),
+                int(start_pos),
+                int(ngen),
+                self.weights.ctypes.data_as(F),
+                self.kc.ctypes.data_as(F),
+                self.vc.ctypes.data_as(F),
+                self.cc.ctypes.data_as(F),
+            )
+            return [int(self._out_toks[i]) for i in range(ngen)]
+        out = [int(seed_tok)]
+        for step in range(ngen - 1):
+            lg = self.step(out[-1], start_pos + step)
+            out.append(int(lg.argmax()))
         return out
 
 
@@ -655,10 +754,7 @@ def hf_run(model_id: str, n_gen: int = 5) -> int:
     print(f"prefill logits: max |xl - hf| = {d:.3e} (scale {scale:.3f}), "
           f"argmax {int(got.argmax())} / {int(ref.argmax())}")
 
-    xl_tokens = [int(got.argmax())]
-    for pos in range(len(ids), len(ids) + n_gen - 1):
-        lg = xl.step(xl_tokens[-1], pos)
-        xl_tokens.append(int(lg.argmax()))
+    xl_tokens = xl.generate_greedy(int(got.argmax()), len(ids), n_gen)
     hf_tokens = hf.generate(torch.tensor([ids]), max_new_tokens=n_gen, do_sample=False,
                             pad_token_id=tok.eos_token_id or 0)[0, len(ids):].tolist()
     print("XL greedy:", xl_tokens, "->", repr(tok.decode(xl_tokens)))

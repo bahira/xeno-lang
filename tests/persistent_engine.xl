@@ -187,3 +187,26 @@ fn persistent_should_launch_step_i32(elapsed_s: f64, deadline_s: f64, step_ewma_
   }
   return 0
 }
+
+@export
+fn persistent_tournament_best_i32(scores: f64[N_STRAT], costs: f64[N_STRAT], tests_ok: i32[N_STRAT], n_cand: i32, risk_penalty: f64) -> i32 {
+  let n: i32 = n_cand
+  if n <= 0 {
+    return -1
+  }
+  if n > i32(N_STRAT) {
+    n = i32(N_STRAT)
+  }
+  let best_idx: i32 = -1
+  let best_val: f64 = -1.0e30
+  for i in 0..n {
+    if tests_ok[i] != 0 {
+      let sc: f64 = scores[i] - risk_penalty * costs[i]
+      if best_idx < 0 || sc > best_val {
+        best_val = sc
+        best_idx = i
+      }
+    }
+  }
+  return best_idx
+}

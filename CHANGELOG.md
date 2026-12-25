@@ -4,6 +4,29 @@ All notable changes to XL (Xeno-AI Language) are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.0] - 2026-12-25
+
+### Added
+- **Auto host SIMD activation & `xlc.default_c_flags()`**: `default_simd_flags()` now auto-enables `-mavx512f -mavx512dq -mavx512vl -mavx512bw` on capable Linux x86_64 CPUs (overrides: `XL_AVX512=0`, `XL_AVX2=0`); new `default_c_flags(fast_math=False, openmp=False)` centralizes `-O3 -fno-math-errno -fopenmp-simd` (plus `-ffast-math -fno-finite-math-only` when `fast_math=True`).
+- **Explicit vector FMA/FMSUB/FNMADD/sqrt/min/max**: added `xl_vfmadd_ps_256` / `xl_vfmsub_ps_256` / `xl_vfnmadd_ps_256` (AVX2), `xl_vfmadd_f32` / `xl_vfmsub_f32` / `xl_vfnmadd_f32` / `xl_vsqrt_f32` (NEON), `Codegen.vfma`/`vfmsub`/`vfnmadd`, FMA fusion in `vexpr(Bin)` (with isolated `sub_pre`/`sub_luts`), `vplan` scalar sum reductions (`fma_ab`), and non-streaming `f32` `Index += a * b`, plus vector lowering for `fma`, `sqrt`, `fmin`/`min`, and `fmax`/`max` across AVX-512F, AVX2, NEON, and WASM128.
+- **4-way multi-accumulator unrolling for single `sum`/`max` reductions** (`gen_vec_for`, `emit_plan`, `_emit_shard_f32_sum`): keeps multi-sum reductions unrolled 1x (`test_v16_ternary_multisum.py` invariants intact), skips ISAs wider than `const_end`, caps unroll to `const_end // VLANES[isa]`, and guards dynamic `_vu` accumulators/merges behind `if (_vns > 0)`.
+- **Pure-XL batch hot loops (zero per-item FFI crossings)**:
+  - `notebooks/models_xl.py`: `rope_sincos` precomputed once per token + `@export prefill_tokens` and `@export generate_greedy` (`smollm2-30` worst error improved `2.580e-08 -> 1.755e-08`).
+  - `tests/persistent_engine.xl` + `tools/persistent_runner.py`: `@export persistent_tournament_best_i32` + reusable ctypes scratch buffers (`1000x8`: **`24.406 -> 7.045 ms`**, **`3.46x`** faster).
+  - `tests/loop_runtime.xl` + `tools/loop_autotuner.py`: `@export loop_depth_prefix_all_i32` (NaN-safe, zero `-Werror` warnings) & `@export loop_pdl_exclusive_all_f64` wired into `PDLCriticalPathProfiler.analyze()` + reusable buffers (`depth_prefix 1000x8`: **`84.980 -> 17.205 ms`**, **`4.94x`** faster; `pdl_exclusive 1000x32`: **`433.797 -> 15.878 ms`**, **`27.32x`** faster).
+  - `lib/xeno.xl`: cached `bfs: u32[B]` in `xeno_pack` to halve redundant `bf16_rne` calls (`262k` encode `2.492 -> 2.294 ms`, decode `0.804 -> 0.705 ms`).
+- **CUDA backend max-perf (`xlc_gpu.py`)**: `__CUDA_ARCH__`-guarded SFU intrinsics (`__expf`, `__logf`, `__fdividef`) and warp-shuffle final-32-lane reduction tail (`__shfl_down_sync(0xffffffffu, _wval, _off)` with temporary `_wother` preventing double-shuffle UB on integer min/max) for `blockDim.x >= 32u`.
+- **WASM32 `-mbulk-memory -fno-math-errno`**: enabled in `compile_wasm_binary` and `tools/verify_suite.py`; rebuilt `docs/assets/xl_unified.wasm` (`6,555 B`, `imports=0`, Node 22 PASS, `axpy_max_err=2.38e-7`) and regenerated `docs/receipts/blood_synergies_proof.json` (`PASS`, `hot_path_heap_allocs=0`).
+- **Repo-wide compiler flag activation**: `default_c_flags(fast_math=False)` in `models_xl.py`, `lib/{xenopy.py,xpv4py.py,build_libxl.py}` (source+flags SHA-256 cache keys), `tools/{persistent_runner.py,loop_autotuner.py,state_gated_specializer.py}`, `examples/{build.py,tiny_gpt_infer.py,hf_tiny1m.py}`; `default_c_flags(fast_math=True)` in `bench/run_bench.py` and `tools/webgpu_sweep.py`; `-O3 *default_simd_flags()` in `tools/verify_suite.py`.
+- Added `tests/test_v18_max_perf.py` (**237 passed, 1 skipped** in `XL_REQUIRE_WASM=1 pytest -q tests -rs`).
+
+### Fixed & Measured Trade-Offs
+- Fixed x86 `fmin`/`min`/`fmax`/`max` NaN operand order when `arg0` is a literal (`max(0.0, NaN) -> 0.0`, fixing `gemm_bias_relu_f32[special]`).
+- Added `silu_f32` to `SPECIAL_FINITE` in `bench/run_bench.py` (matches `gelu_f32` finite-input contract under clamped `xl_exp_fast(+inf)`).
+- Added `-fno-finite-math-only` to `default_c_flags(fast_math=True)` to eliminate glibc 2.39 AVX-512 finite-only libmvec drift on `rope_f32` / `rope_backward_f32` (**0/79 parity failures, 0/50 special-value failures**).
+- **Measured 79-kernel `bench/run_bench.py` (Xeon 2.0 GHz AVX-512, GCC 13.3, `--trials 3 --rounds 1 --no-native`)**: `vs C equal flags` `46/79 (1.63x) -> 55/79 (2.56x)`, `vs C++` `47/79 (1.59x) -> 60/79 (2.59x)`, `vs asm subset` `2/3 (0.99x) -> 3/3 (1.45x)`, `vs C -O2` `76/79 (5.67x) -> 72/79 (5.67x)`; `dot_f32` `7.66 -> 3.39 us` (`2.01x` vs AVX2 asm), `dot(4096)` microbench `1.673 -> 1.259 us` (`1.33x`), `gemm_f32` `129.9 -> 98.3 us` (`1.32x`), `silu_f32` `34.8 -> 23.0 us` (`1.52x`).
+- **Honest trade-offs**: `-fno-finite-math-only` disables glibc AVX-512 libmvec on `expf`/`cosf`/`sinf` calls (`softmax_scaling_large_f32` `334.7 -> 693.5 us`, `rope_f32` `18.4 -> 57.1 us` vs `v1.7.0` `-ffast-math` baseline), while on this 2.0 GHz Xeon VM `XL_AVX512=0` measured faster on small/medium Transformer shapes (`med-4L`: `1.149 ms` AVX2 vs `1.376 ms` AVX-512F; `smollm2-30` prefill: `1.022 -> 1.080 ms`).
+
 ## [1.7.0] - 2026-12-25
 
 ### Added

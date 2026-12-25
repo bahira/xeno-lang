@@ -28,7 +28,7 @@ for n in sizes:
                     "-o", str(b / f"webgpu_bench_{n}.wgsl")], check=True)
     subprocess.run([sys.executable, str(root / "xlc.py"), str(xl),
                     "-o", str(b / "webgpu_bench.c")], check=True)
-    subprocess.run(["gcc", "-O3", *xlc.default_simd_flags(), "-ffast-math", "-fopenmp-simd",
+    subprocess.run(["gcc", *xlc.default_c_flags(fast_math=True),
                     "-I", str(root / "runtime"), "-I", str(b), f"-DN={n}",
                     str(root / "tools" / "webgpu_bench_cpu.c"), "-lm",
                     "-o", str(b / f"webgpu_bench_cpu_{n}.exe")], check=True)
