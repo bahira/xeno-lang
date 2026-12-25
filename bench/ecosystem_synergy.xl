@@ -1,0 +1,61 @@
+// Cross-Ecosystem Synergy Kernels in XL (xlc.py -> C99 / AVX2 / AVX-512 / NEON / WASM128, xlc_gpu.py -> CUDA / WGSL)
+// All @export kernels return void and write to explicit output buffers for GPU compatibility.
+// Unites:
+//   1. kernel-forge x Vaektor           (S1 small-angle SE(3) se3_B & se3_C)
+//   2. omega-inference x xeno-db x xpv4 (dual AABB / Cauchy-Schwarz upper bound)
+//   3. xeno-llamacpp                    (B243 ternary dot kernel)
+//   4. xeno-osfs                        (XVM v6 TCQ8/NF4 LUT zero-unpack dot)
+
+const N: usize = 256
+const D: usize = 64
+
+@export
+fn s1_se3_eval(theta: f32[N], out_b: f32[N], out_c: f32[N]) -> void {
+  for i in 0..N {
+    let t: f32 = theta[i]
+    let t2: f32 = t * t
+    out_b[i] = 0.5 - t2 * 0.0416666667 + t2 * t2 * 0.00138888889
+    out_c[i] = 0.1666666667 - t2 * 0.00833333333 + t2 * t2 * 0.000198412698
+  }
+}
+
+@export
+fn dual_bound_scan(q: f32[D], lo: f32[D], hi: f32[D], center: f32[D], radius: f32, qnorm: f32, out: f32[1]) -> void {
+  let ub_box: f32 = 0.0
+  let dot_c: f32 = 0.0
+  for i in 0..D {
+    let qi: f32 = q[i]
+    let h_term: f32 = qi * hi[i]
+    let l_term: f32 = qi * lo[i]
+    ub_box += h_term > l_term ? h_term : l_term
+    dot_c += qi * center[i]
+  }
+  let ub_ball: f32 = dot_c + qnorm * radius
+  out[0] = ub_box < ub_ball ? ub_box : ub_ball
+}
+
+@export
+fn b243_trit_dot(x: f32[N], t: i32[N], out: f32[1]) -> void {
+  let acc: f32 = 0.0
+  for i in 0..N {
+    let ti: i32 = t[i]
+    if ti > 0 {
+      acc += x[i]
+    } else {
+      if ti < 0 {
+        acc -= x[i]
+      }
+    }
+  }
+  out[0] = acc
+}
+
+@export
+fn xvm_lut_dot(x: f32[N], idx: i32[N], lut: f32[16], out: f32[1]) -> void {
+  let acc: f32 = 0.0
+  for i in 0..N {
+    let k: i32 = idx[i] & 15
+    acc += x[i] * lut[k]
+  }
+  out[0] = acc
+}
