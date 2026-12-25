@@ -17,6 +17,7 @@ GPU kernel must match the CPU kernel of the same source) plus one timing.
 """
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -193,7 +194,9 @@ def main() -> int:
 
     gcc = shutil.which("gcc") or "gcc"
     obj = os.path.join(out, "out_cpu.o")
-    cmd = [gcc, "-O3", "-mavx2", "-mfma", "-std=c11", "-I", os.path.join(ROOT, "runtime"),
+    # -mavx2/-mfma only exist on x86; aarch64 (DGX Spark) rejects them.
+    arch_flags = ["-mavx2", "-mfma"] if platform.machine().lower() in ("x86_64", "amd64") else []
+    cmd = [gcc, "-O3", *arch_flags, "-std=c11", "-I", os.path.join(ROOT, "runtime"),
            "-Dxl_pack_and_scale=xl_pack_and_scale_cpu",
            "-Dxl_vec_silu=xl_vec_silu_cpu",
            "-Dxl_vec_silu_big=xl_vec_silu_big_cpu",
@@ -204,8 +207,14 @@ def main() -> int:
         return 1
     print(f"[gcc] CPU reference compiled: {os.path.basename(obj)}")
 
-    nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
-    if not os.path.exists(nvcc) and not shutil.which("nvcc"):
+    nvcc = shutil.which("nvcc")
+    if nvcc is None:
+        for cand in ("/usr/local/cuda/bin/nvcc", "/usr/local/cuda-13/bin/nvcc",
+                     "/usr/local/cuda-13.0/bin/nvcc"):
+            if os.path.exists(cand):
+                nvcc = cand
+                break
+    if nvcc is None:
         print("[nvcc] not found: GPU part skipped (run this on the Colab T4 runtime)")
         return 0
     exe = os.path.join(out, "verify")

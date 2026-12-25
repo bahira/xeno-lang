@@ -2,6 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# nvcc lives in /usr/local/cuda/bin, which is often not on the login PATH on DGX Spark.
+if ! command -v nvcc >/dev/null 2>&1; then
+    for d in /usr/local/cuda/bin /usr/local/cuda-13/bin /usr/local/cuda-13.0/bin; do
+        if [ -x "$d/nvcc" ]; then
+            export PATH="$d:$PATH"
+            break
+        fi
+    done
+fi
+
 echo "=== DGX Spark CUDA Bench: xeno-lang (XL v1.6.0) ==="
 echo "Host: $(uname -m) | $(uname -sr)"
 if command -v nvidia-smi >/dev/null 2>&1; then
