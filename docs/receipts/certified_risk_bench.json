@@ -1,0 +1,71 @@
+{
+  "suite": "certified-risk-scorer-demo",
+  "status": "PASS",
+  "environment": {
+    "os": "Linux",
+    "machine": "x86_64",
+    "python": "3.12.16",
+    "cc": "gcc",
+    "c_flags": [
+      "-O3",
+      "-mavx2",
+      "-mfma",
+      "-mavx512f",
+      "-mavx512dq",
+      "-mavx512vl",
+      "-mavx512bw",
+      "-fno-math-errno",
+      "-fopenmp-simd",
+      "-Wall",
+      "-Wextra",
+      "-Werror"
+    ]
+  },
+  "certificate": {
+    "schema": "kernelforge.bernstein_cert/1.0",
+    "name": "tanh",
+    "domain": [
+      -2.0,
+      2.0
+    ],
+    "degree": 15,
+    "sup_bound": 1.547127e-05,
+    "sha256": "ceaeec583b394f19795a8478903e496095ad4eb26e19800eef3f552c798487f0",
+    "tamper_1bit_rejected": true
+  },
+  "parity": {
+    "batch_rows": 1024,
+    "features_per_row": 16,
+    "max_abs_diff_vs_horner": 1.082e-07,
+    "max_abs_diff_vs_libm_tanh": 6.164e-06,
+    "decisions_match_horner": "1024/1024",
+    "decisions_match_libm": "1024/1024"
+  },
+  "kulisch_pnl": {
+    "legs": 128,
+    "exact_expected": 126.0,
+    "naive_float64_result": 0.0,
+    "naive_abs_error": 126.0,
+    "xl_kulisch_result": 126.0,
+    "xl_abs_error": 0.0
+  },
+  "benchmark": {
+    "rounds": 5,
+    "xl_iters_per_round": 200,
+    "py_iters_per_round": 20,
+    "python_median_us": 2773.68,
+    "xl_c99_median_us": 25.53,
+    "speedup_vs_python": 108.6,
+    "xl_throughput_rows_per_s": 40109353
+  },
+  "multi_target": {
+    "cuda_ok": true,
+    "wgsl_ok": true,
+    "wgsl_scope": "score_batch_certified (f32; WGSL has no f64)",
+    "wasm_c_ok": true,
+    "wasm_bin_checked": false,
+    "wasm_bin_bytes": null,
+    "wasm_bin_imports": null
+  },
+  "xl_manifest_sha256": "d128c7a9e5617fd57e4f82a0326b2398382d954217376fe556158729fafe7d03"
+}
