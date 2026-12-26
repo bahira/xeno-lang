@@ -1,0 +1,51 @@
+// Certified deterministic risk scorer & Kulisch-exact portfolio PnL.
+// Single XL source targeting C99 (AVX-512/AVX2/NEON), WASM32 SIMD128, CUDA, and WGSL.
+// Designed for auditable Fintech / EU AI Act / Edge-Privacy workloads (zero heap alloc).
+
+@certified("tanh")
+@pure
+@export
+fn score_batch_certified(
+  features: f32[16384],
+  weights: f32[16],
+  bias: f32[1],
+  probs_out: f32[1024],
+  decisions_out: i32[1024]
+) -> void {
+  let b: f32 = bias[0]
+  for row in 0..1024 {
+    let base: usize = row * 16
+    let acc: f32 = b
+    for f in 0..16 {
+      acc = acc + features[base + f] * weights[f]
+    }
+    let z: f32 = clamp(acc, -2.0, 2.0)
+    let t: f32 = cert_eval("tanh", z)
+    let p: f32 = 0.5 * (1.0 + t)
+    probs_out[row] = p
+    if p < 0.35 {
+      decisions_out[row] = 0
+    } else {
+      if p < 0.65 {
+        decisions_out[row] = 1
+      } else {
+        decisions_out[row] = 2
+      }
+    }
+  }
+}
+
+@kulisch
+@pure
+@export
+fn portfolio_pnl_kulisch(
+  positions: f64[128],
+  deltas: f64[128],
+  out: f64[1]
+) -> void {
+  let acc: f64 = 0.0
+  for i in 0..128 {
+    acc = acc + positions[i] * deltas[i]
+  }
+  out[0] = acc
+}

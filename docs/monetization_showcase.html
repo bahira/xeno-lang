@@ -1,77 +1,538 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" data-theme="dark">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
-<title>XENO &amp; XPv4 — Compute &amp; Compression Showcase</title>
-<style>
-  :root { --bg:#0b1020; --card:#131b33; --txt:#f1f5f9; --mut:#94a3b8; --acc:#38bdf8; --ok:#34d399; --bd:#243154; }
-  * { box-sizing:border-box; margin:0; padding:0; }
-  body { font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--txt); line-height:1.55; padding:2rem 1rem; }
-  .wrap { max-width:920px; margin:0 auto; }
-  .hero { background:linear-gradient(135deg,#131b33,#1a2647); border:1px solid var(--bd); border-radius:16px; padding:2rem; margin-bottom:1.5rem; }
-  h1 { font-size:1.85rem; margin-bottom:.5rem; }
-  .sub { color:var(--mut); max-width:68ch; margin-bottom:1.25rem; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:1rem; margin-bottom:1.5rem; }
-  .card { background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:1.25rem; }
-  .price { font-size:1.5rem; font-weight:700; color:var(--ok); margin:.35rem 0 .6rem; }
-  ul { padding-left:1.15rem; color:var(--mut); font-size:.92rem; }
-  li { margin-bottom:.35rem; }
-  .btn { display:inline-block; margin-top:.9rem; padding:.6rem 1.05rem; border-radius:10px; background:var(--acc); color:#06101f; font-weight:700; text-decoration:none; font-size:.9rem; }
-  .btn.sec { background:transparent; color:var(--txt); border:1px solid var(--bd); margin-left:.5rem; }
-  .foot { color:var(--mut); font-size:.85rem; display:flex; flex-wrap:wrap; gap:1rem; justify-content:space-between; border-top:1px solid var(--bd); padding-top:1rem; }
-</style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="XL v1.8.0 × Levier-IA — Noyaux IA & calcul numérique certifiés en C99 AVX-512, WASM32 SIMD128 0-import (6,5 KB) et CUDA. Sprints d'accélération B2B, packs certifiés EU AI Act / RGPD.">
+  <title>XL v1.8.0 × Levier-IA — Noyaux IA &amp; Calcul Certifié (B2B)</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+:root {
+  color-scheme: dark;
+  --bg: #060913;
+  --bg-2: #0a1020;
+  --surface: rgba(14, 21, 38, 0.86);
+  --surface-hover: #141e36;
+  --border: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(56, 189, 248, 0.42);
+  --text: #e6edf7;
+  --text-muted: #93a4bd;
+  --text-dim: #64748b;
+  --accent: #22d3ee;
+  --accent-2: #34d399;
+  --accent-3: #a78bfa;
+  --accent-warn: #fbbf24;
+  --glow-a: rgba(34, 211, 238, 0.14);
+  --glow-b: rgba(52, 211, 153, 0.11);
+  --glow-c: rgba(167, 139, 250, 0.10);
+  --shadow: 0 20px 60px rgba(2, 6, 23, 0.55);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f7fb;
+  --bg-2: #e9eff7;
+  --surface: rgba(255, 255, 255, 0.92);
+  --surface-hover: #f0f5fc;
+  --border: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(2, 132, 199, 0.42);
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-dim: #64748b;
+  --accent: #0284c7;
+  --accent-2: #059669;
+  --accent-3: #7c3aed;
+  --accent-warn: #d97706;
+  --glow-a: rgba(2, 132, 199, 0.10);
+  --glow-b: rgba(5, 150, 105, 0.08);
+  --glow-c: rgba(124, 58, 237, 0.08);
+  --shadow: 0 14px 36px rgba(15, 23, 42, 0.08);
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  color: var(--text);
+  background:
+    radial-gradient(900px 460px at 8% -4%, var(--glow-a), transparent 60%),
+    radial-gradient(760px 440px at 94% 6%, var(--glow-c), transparent 60%),
+    radial-gradient(840px 520px at 52% 96%, var(--glow-b), transparent 62%),
+    var(--bg);
+  background-attachment: fixed;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+code {
+  background: rgba(148, 163, 184, 0.14);
+  padding: 0.12em 0.36em;
+  border-radius: 5px;
+  font-size: 0.87em;
+}
+pre {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1rem 1.15rem;
+  overflow-x: auto;
+  font-size: 0.81rem;
+  line-height: 1.5;
+  margin: 0.75rem 0 0;
+}
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  border-bottom: 1px solid var(--border);
+}
+.topbar-inner {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0.65rem 1.1rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 1rem;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  font-size: 0.96rem;
+  white-space: nowrap;
+}
+.brand:hover { text-decoration: none; }
+.brand-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: 0 0 12px var(--accent);
+}
+.eco-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  margin-left: auto;
+}
+.eco-link {
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 0.28rem 0.6rem;
+  border-radius: 999px;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.eco-link:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border);
+  text-decoration: none;
+}
+.eco-link.active {
+  color: #060913;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+}
+[data-theme="light"] .eco-link.active { color: #ffffff; }
+.theme-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 0.3rem 0.68rem;
+  font-size: 0.78rem;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-weight: 600;
+}
+.theme-btn:hover { border-color: var(--border-strong); }
+.wrap {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 2.3rem 1.15rem 4rem;
+}
+.hero {
+  padding: 1.6rem 0 2.1rem;
+  border-bottom: 1px solid var(--border);
+}
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.74rem;
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--accent);
+  border: 1px solid var(--border-strong);
+  background: rgba(34, 211, 238, 0.08);
+  padding: 0.28rem 0.72rem;
+  border-radius: 999px;
+  margin-bottom: 1rem;
+}
+h1 {
+  margin: 0;
+  font-size: clamp(1.95rem, 4.1vw, 3.05rem);
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+  font-weight: 850;
+}
+.grad {
+  background: linear-gradient(120deg, var(--accent) 0%, var(--accent-2) 48%, var(--accent-3) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.hero-sub {
+  margin: 0.95rem 0 1.4rem;
+  max-width: 72ch;
+  color: var(--text-muted);
+  font-size: 1.03rem;
+}
+.cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  align-items: center;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.6rem 1.08rem;
+  border-radius: 10px;
+  font-size: 0.87rem;
+  font-weight: 650;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+.btn:hover { transform: translateY(-1px); border-color: var(--border-strong); text-decoration: none; }
+.btn-primary {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #041016;
+  border-color: transparent;
+}
+[data-theme="light"] .btn-primary { color: #ffffff; }
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+  gap: 0.9rem;
+  margin-top: 1.65rem;
+}
+.kpi {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 1.05rem 1.15rem;
+  box-shadow: var(--shadow);
+}
+.kpi-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+}
+.kpi-val {
+  margin-top: 0.3rem;
+  font-size: 1.5rem;
+  font-weight: 800;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.kpi-val.c1 { color: var(--accent); }
+.kpi-val.c2 { color: var(--accent-2); }
+.kpi-val.c3 { color: var(--accent-3); }
+.kpi-val.cw { color: var(--accent-warn); }
+.kpi-note { font-size: 0.81rem; color: var(--text-muted); margin-top: 0.25rem; }
+section { margin-top: 2.7rem; }
+h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1.48rem;
+  letter-spacing: -0.02em;
+}
+.sec-lead { margin: 0 0 1.25rem; color: var(--text-muted); font-size: 0.95rem; max-width: 74ch; }
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 1.28rem 1.32rem;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+}
+.card.featured { border-color: var(--border-strong); }
+.card h3 { margin: 0.25rem 0 0.35rem; font-size: 1.08rem; }
+.price {
+  font-family: var(--font-mono);
+  font-size: 1.45rem;
+  font-weight: 800;
+  color: var(--accent-2);
+  margin: 0.35rem 0 0.25rem;
+}
+.price-sub { font-size: 0.8rem; color: var(--text-dim); margin-bottom: 0.85rem; }
+.card ul { margin: 0 0 1.15rem; padding-left: 1.18rem; color: var(--text-muted); font-size: 0.9rem; flex: 1; }
+.card li { margin-bottom: 0.42rem; }
+.pill {
+  display: inline-block;
+  width: fit-content;
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  padding: 0.18rem 0.56rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  background: rgba(148, 163, 184, 0.08);
+  margin-bottom: 0.35rem;
+}
+.pill.ok { color: var(--accent-2); border-color: rgba(52, 211, 153, 0.42); background: rgba(52, 211, 153, 0.09); }
+.pill.info { color: var(--accent); border-color: rgba(34, 211, 238, 0.42); background: rgba(34, 211, 238, 0.09); }
+.pill.purp { color: var(--accent-3); border-color: rgba(167, 139, 250, 0.42); background: rgba(167, 139, 250, 0.09); }
+.tbl-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+th, td { text-align: left; padding: 0.62rem 0.75rem; border-bottom: 1px solid var(--border); }
+th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); font-family: var(--font-mono); }
+td.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.limits {
+  background: rgba(251, 191, 36, 0.06);
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  border-radius: 14px;
+  padding: 1.25rem 1.35rem;
+}
+.limits h3 { margin: 0 0 0.55rem; color: var(--accent-warn); font-size: 1rem; }
+.limits ul { margin: 0; padding-left: 1.2rem; color: var(--text-muted); font-size: 0.9rem; }
+.limits li { margin: 0.32rem 0; }
+footer {
+  margin-top: 3.4rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 0.83rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8rem 1.6rem;
+  justify-content: space-between;
+}
+footer a { color: var(--text-muted); }
+@media (max-width: 680px) {
+  .eco-switcher { margin-left: 0; }
+}
+  </style>
 </head>
 <body>
-<div class="wrap">
-  <section class="hero">
-    <h1>XENO &amp; XPv4 — Zero-Materialization Compute &amp; Compression</h1>
-    <p class="sub">Accélération d'inférence et de calcul numérique sans décompression intermédiaire en RAM : noyaux C99/AVX2/GPU, élagage dual-bound XPv4 et pipelines CI autonomes.</p>
-    <a class="btn" href="https://ko-fi.com/bahira" target="_blank" rel="noopener">Accéder aux offres (Ko-fi)</a>
-    <a class="btn sec" href="https://github.com/bahira/xeno-lang" target="_blank" rel="noopener">Repo xeno-lang v0.4</a>
-  </section>
-
-  <section class="grid">
-    <div class="card">
-      <h3>Pack Technique XENO &amp; XPv4</h3>
-      <div class="price">15 EUR</div>
-      <ul>
-        <li>Notes d'architecture Zero-Materialization &amp; parité bit-exacte</li>
-        <li>Références de noyaux SIMD / dual-bound pruning</li>
-        <li>Accès immédiat en ligne</li>
-      </ul>
-      <a class="btn" href="https://ko-fi.com/bahira" target="_blank" rel="noopener">Commander (15 EUR)</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html"><span class="brand-dot"></span><span>XL v1.8.0 &middot; Levier-IA</span></a>
+      <nav class="eco-switcher" aria-label="Navigation XL">
+        <a class="eco-link" href="index.html">Vue d'ensemble</a>
+        <a class="eco-link" href="playground.html">Playground WASM</a>
+        <a class="eco-link" href="xeno-stack.html">XENO Stack</a>
+        <a class="eco-link active" href="monetization_showcase.html">Services &amp; B2B</a>
+        <a class="eco-link" href="https://github.com/bahira/xeno-lang">GitHub</a>
+      </nav>
+      <button class="theme-btn" id="themeToggle" type="button" aria-label="Basculer le thème">Light</button>
     </div>
+  </header>
 
-    <div class="card">
-      <h3>Audit Express BF16 / C-AVX2</h3>
-      <div class="price">99 EUR</div>
-      <ul>
-        <li>Diagnostic goulots mémoire, cache &amp; vectorisation</li>
-        <li>Plan d'optimisation mesuré &amp; recommandations concrètes</li>
-        <li>Livraison rapide avec rapport synthétique</li>
-      </ul>
-      <a class="btn" href="https://ko-fi.com/bahira" target="_blank" rel="noopener">Réserver l'audit (99 EUR)</a>
-    </div>
+  <main class="wrap">
+    <section class="hero" style="margin-top:0">
+      <div class="eyebrow">Ingénierie B2B &middot; C99 AVX-512 &middot; WASM32 0-import &middot; CUDA &middot; Audit EU AI Act / RGPD</div>
+      <h1>Noyaux IA &amp; Calcul <span class="grad">Certifiés, Sans Dépendance</span></h1>
+      <p class="hero-sub">
+        Une source statique <code>.xl</code> compilée vers <strong>C99</strong> (AVX-512F/AVX2/NEON), <strong>WASM32 SIMD128</strong> autonome (<code>6,5 KB</code>, <code>0</code> import, <code>0</code> malloc), <strong>CUDA</strong> et <strong>WGSL</strong>.
+        Pas de runtime PyTorch/ONNX de 2&nbsp;Go, zéro donnée envoyée vers un GPU cloud, preuves cryptographiques SHA-256 intégrées.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="mailto:romain@levier-ia.fr?subject=Audit%2048h%20XL%20%E2%80%94%20Hot-path%20%2F%20Certification">Demander un audit 48h</a>
+        <a class="btn" href="playground.html">Tester le WASM 6,5 KB live</a>
+        <a class="btn" href="receipts/certified_risk_bench.json">Voir le receipt JSON</a>
+      </div>
 
-    <div class="card">
-      <h3>Sprint Intégration &amp; CI Autonome</h3>
-      <div class="price">Sur devis</div>
-      <ul>
-        <li>Intégration de noyaux haute performance &amp; garde-fous de parité</li>
-        <li>Automatisation GitHub Actions &amp; rapports statiques</li>
-        <li>Accompagnement architecture IA / calcul</li>
-      </ul>
-      <a class="btn" href="https://github.com/bahira" target="_blank" rel="noopener">Contacter via GitHub</a>
-    </div>
-  </section>
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Démo Risk Scorer (1 024×16)</div>
+          <div class="kpi-val c2">108,6×</div>
+          <div class="kpi-note"><code>25,53 µs</code> C99 vs <code>2 773,68 µs</code> Python &middot; <strong>40,1M rows/s</strong> &middot; parité <code>1024/1024</code></div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Précision @kulisch (PnL 128 jambes)</div>
+          <div class="kpi-val c1">0,0 err</div>
+          <div class="kpi-note">XL exact <code>126.0</code> vs boucle IEEE-754 naïve <code>0.0</code> (erreur <code>126.0</code>)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">WASM32 SIMD128 autonome</div>
+          <div class="kpi-val c3">6 555 B</div>
+          <div class="kpi-note"><code>imports=0</code> &middot; <code>hot_path_heap_allocs=0</code> &middot; 100&nbsp;% RGPD client-side</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Benchmarks CI &amp; Preuves</div>
+          <div class="kpi-val cw">434×–524×</div>
+          <div class="kpi-note"><code>omega-inference</code> vs Python &middot; <strong>237 tests</strong> verts &middot; BMC <code>5/5</code> invariants</div>
+        </div>
+      </div>
+    </section>
 
-  <footer class="foot">
-    <span>GitHub : <a style="color:var(--acc)" href="https://github.com/bahira">github.com/bahira</a></span>
-    <span>Hugging Face : <a style="color:var="acc" href="https://huggingface.co/ichibanm/Qwen4-35B-A3B-XENO">ichibanm/Qwen4-35B-A3B-XENO</a></span>
-    <span>Ko-fi : <a style="color:var(--acc)" href="https://ko-fi.com/bahira">ko-fi.com/bahira</a></span>
-  </footer>
-</div>
+    <section id="offres">
+      <h2>Offres B2B (via Levier-IA)</h2>
+      <p class="sec-lead">
+        Le compilateur <code>xl-lang</code> reste <strong>100&nbsp;% open-source (MIT)</strong>. Ces engagements couvrent l'accélération de vos chemins critiques, la certification cryptographique/numérique et l'intégration en production.
+      </p>
+      <div class="grid-3">
+        <article class="card featured">
+          <span class="pill ok">Cash &amp; ROI rapide &middot; 5–10 jours</span>
+          <h3>Sprint Accélération «&nbsp;Python/C → XL Natif&nbsp;»</h3>
+          <div class="price">3 500 – 12 000 €</div>
+          <div class="price-sub">Forfait clé en main selon périmètre</div>
+          <ul>
+            <li>Audit de votre boucle Python / NumPy / C la plus coûteuse (CPU ou GPU).</li>
+            <li>Portage vers un module C99 / WASM32 / CUDA <strong>bit-exact</strong>, zéro malloc sur le hot-path.</li>
+            <li>Suite de tests de parité CI + benchmark reproductible (flags égaux, rapport honnête).</li>
+            <li>Objectif contractuel de gain <strong>≥5×</strong> documenté avant livraison finale.</li>
+          </ul>
+          <a class="btn btn-primary" href="mailto:romain@levier-ia.fr?subject=Sprint%20Acceleration%20XL%20-%20Levier-IA">Lancer un sprint</a>
+        </article>
+
+        <article class="card">
+          <span class="pill info">EU AI Act &middot; Fintech &middot; Edge RGPD</span>
+          <h3>Pack Noyaux Certifiés &amp; SLA</h3>
+          <div class="price">1 500 €/mois</div>
+          <div class="price-sub">ou licence annuelle 10 000 – 40 000 €/an</div>
+          <ul>
+            <li>Noyaux <code>@certified</code> (polynômes minimax signés SHA-256, rejet 1-bit tamper) et <code>@kulisch</code> exact.</li>
+            <li>Bundle WASM32 <code>0</code>-import exécuté dans le navigateur ou Cloudflare Worker (<strong>0&nbsp;€ GPU serveur</strong>).</li>
+            <li>Dossier d'audit reproductible : ASan/UBSan clean, BMC (<code>5/5</code> invariants), receipts JSON horodatés.</li>
+            <li>Support technique, mises à jour compilateur et maintien de la parité CI.</li>
+          </ul>
+          <a class="btn" href="mailto:romain@levier-ia.fr?subject=Pack%20Noyaux%20Certifies%20XL%20-%20Levier-IA">Demander une démo</a>
+        </article>
+
+        <article class="card">
+          <span class="pill purp">R&amp;D &middot; Industrie &middot; Embarqué</span>
+          <h3>Distillation SuperSpear → XL &amp; Architecture</h3>
+          <div class="price">1 200 €/j</div>
+          <div class="price-sub">ou forfait sur cahier des charges</div>
+          <ul>
+            <li>Remplacement de modèles ML ou simulateurs physiques lents par formules fermées (<code>--from-superspear --target all</code>).</li>
+            <li>Inférence C99 autonome pour petits modèles (SLM / MLP / arbres / codecs) sur Arm64, IPC ou DGX Spark.</li>
+            <li>Backends personnalisés (AVX-512, NEON, CUDA <code>sm_75–sm_121</code>, WGSL) et intégration CI autonome.</li>
+            <li>Accompagnement dossier R&amp;D / CIR / BPI France sur la brique compilateur vérifié.</li>
+          </ul>
+          <a class="btn" href="mailto:romain@levier-ia.fr?subject=Architecture%20et%20Distillation%20XL%20-%20Levier-IA">Discuter du besoin</a>
+        </article>
+      </div>
+    </section>
+
+    <section id="demo">
+      <h2>Preuve concrète : Scorer de Risque Certifié + PnL <code>@kulisch</code></h2>
+      <p class="sec-lead">
+        Une seule source <a href="https://github.com/bahira/xeno-lang/blob/main/examples/certified_risk_scorer.xl"><code>examples/certified_risk_scorer.xl</code></a> compilée sous <code>gcc -O3 -mavx2 -mfma -mavx512f ... -Wall -Wextra -Werror</code>. Tous les chiffres ci-dessous proviennent directement du receipt <a href="receipts/certified_risk_bench.json"><code>certified_risk_bench.json</code></a>.
+      </p>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Mesures vérifiées (batch 1 024 × 16, 5 rounds)</h3>
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr><th>Indicateur</th><th style="text-align:right">Résultat</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Latence Pure Python (médiane)</td><td class="num">2 773,68 µs</td></tr>
+                <tr><td>Latence XL C99 (médiane)</td><td class="num"><strong>25,53 µs</strong></td></tr>
+                <tr><td>Accélération vs Python</td><td class="num"><strong>108,6×</strong></td></tr>
+                <tr><td>Débit mesuré</td><td class="num">40 109 353 rows/s</td></tr>
+                <tr><td>Écart max vs Horner / <code>libm tanh</code></td><td class="num"><code>1.08e-7</code> / <code>6.16e-6</code></td></tr>
+                <tr><td>Parité des décisions</td><td class="num"><strong>1024/1024</strong></td></tr>
+                <tr><td>Rejet d'altération 1-bit SHA-256</td><td class="num"><strong>PASS</strong></td></tr>
+                <tr><td>PnL <code>@kulisch</code> (128 jambes, <code>±1e16</code>)</td><td class="num"><code>126.0</code> (err <code>0.0</code>)</td></tr>
+                <tr><td>PnL boucle IEEE-754 naïve</td><td class="num"><code>0.0</code> (err <code>126.0</code>)</td></tr>
+                <tr><td>Émission multi-cibles</td><td class="num">C99 / CUDA / WGSL* / WASM-C</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p style="font-size:0.79rem;color:var(--text-dim);margin-top:0.75rem;margin-bottom:0">
+            *WGSL ne dispose pas du type <code>f64</code> : la cible WGSL est vérifiée sur le noyau <code>f32</code> <code>score_batch_certified</code>. Certificat <code>tanh</code> degré 15 (<code>sup_bound = 1.547e-5</code>, SHA-256 <code>ceaeec58…87f0</code>).
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>Reproduire l'audit en 1 commande</h3>
+          <pre><code>git clone https://github.com/bahira/xeno-lang
+cd xeno-lang
+python3 examples/bench_certified_risk.py --write-receipt
+pytest -q tests/test_certified_risk_demo.py</code></pre>
+          <p style="margin-top:0.9rem">
+            Preuves complémentaires vérifiées en CI :
+          </p>
+          <ul style="margin-bottom:0.2rem">
+            <li><a href="receipts/certified_risk_bench.json"><code>receipts/certified_risk_bench.json</code></a> — parité, tamper 1-bit, Kulisch, benchmark.</li>
+            <li><a href="receipts/blood_synergies_proof.json"><code>receipts/blood_synergies_proof.json</code></a> — BMC <code>5/5</code> invariants, <code>hot_path_heap_allocs=0</code>, WASM <code>imports=0</code>.</li>
+            <li><a href="https://bahira.github.io/omega-inference/"><code>omega-inference</code></a> — <code>88×–524×</code> vs Python en arithmétique entière exacte.</li>
+            <li><a href="https://doi.org/10.5281/zenodo.25120894">DOI <code>10.5281/zenodo.25120894</code></a> — référence scientifique Zenodo.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="limites">
+      <div class="limits">
+        <h3>Limites honnêtes (transparence ingénieur)</h3>
+        <ul>
+          <li><strong>Pas un concurrent de vLLM / TensorRT-LLM</strong> sur le serving dense de très grands LLM sur GPU datacenter : XL excelle sur les noyaux spécialisés, les petits modèles, l'Edge/WASM et le calcul numérique certifié.</li>
+          <li><strong>Élagage XPv4 dépendant de la distribution</strong> : <code>20×–48×</code> exact sur signaux structurés / aiguilles, mais <code>0&nbsp;%</code> d'élagage sur vecteurs isotropes uniformes haute dimension.</li>
+          <li><strong>Licence ouverte préservée</strong> : aucun paywall sur le compilateur <code>xl-lang</code> (MIT). Les prestations Levier-IA sont optionnelles et régies par contrat écrit (<a href="https://github.com/bahira/xeno-lang/blob/main/LICENSE-COMMERCIAL.md"><code>LICENSE-COMMERCIAL.md</code></a>).</li>
+        </ul>
+      </div>
+    </section>
+
+    <footer>
+      <div><strong>XL v1.8.0 &times; Levier-IA</strong> &middot; Contact B2B : <a href="mailto:romain@levier-ia.fr">romain@levier-ia.fr</a> &middot; Mis à jour le <code>2026-12-26</code></div>
+      <div>
+        <a href="https://github.com/bahira/xeno-lang">GitHub</a>
+        &middot; <a href="https://pypi.org/project/xl-lang/">PyPI xl-lang 1.8.0</a>
+        &middot; <a href="https://doi.org/10.5281/zenodo.25120894">DOI Zenodo</a>
+        &middot; <a href="https://ko-fi.com/bahira">Sponsor open-source (Ko-fi)</a>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+(function() {
+  const key = 'xeno_dso_theme';
+  const saved = localStorage.getItem(key);
+  if (saved === 'light' || saved === 'dark') {
+    document.documentElement.setAttribute('data-theme', saved);
+  }
+  const btn = document.getElementById('themeToggle');
+  if (!btn) return;
+  const sync = () => {
+    const t = document.documentElement.getAttribute('data-theme') || 'dark';
+    btn.textContent = t === 'light' ? 'Dark' : 'Light';
+  };
+  sync();
+  btn.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    const nxt = cur === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', nxt);
+    localStorage.setItem(key, nxt);
+    sync();
+  });
+})();
+  </script>
 </body>
 </html>
