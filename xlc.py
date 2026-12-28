@@ -23,6 +23,9 @@ from typing import Any, Optional
 __version__ = "1.8.0"
 
 from xlc_core import (  # noqa: E402
+    PROP_SCALAR_CTYPES,
+    build_facts_report,
+    check_xl_properties,
     emit_cert_c,
     emit_cert_wgsl,
     eval_superspear_ast,
@@ -138,6 +141,7 @@ ATTRS = {
     "export", "inline", "align", "stream",
     "spear_fast", "parallel_det", "verify_freivalds", "persistent",
     "packed", "warp_reduce", "kulisch", "certified", "pure", "soa",
+    "no_alloc", "no_io", "prop",
 }
 PACKED_FORMATS = {"raw", "xbt1", "tcq8", "b243", "int4", "fitq2", "exl3"}
 
@@ -664,6 +668,12 @@ class Parser:
             raise XLError("@soa applies to struct declarations, not functions", tok.line, tok.col)
         if attrs.get("pure"):
             raise XLError("@pure takes no arguments", tok.line, tok.col)
+        if attrs.get("no_alloc"):
+            raise XLError("@no_alloc takes no arguments", tok.line, tok.col)
+        if attrs.get("no_io"):
+            raise XLError("@no_io takes no arguments", tok.line, tok.col)
+        if attrs.get("prop"):
+            raise XLError("@prop takes no arguments", tok.line, tok.col)
         self.expect("fn")
         name = self.expect_id()
         generics = self.parse_generics()
@@ -961,6 +971,8 @@ FAST1 = {
 FAST2 = {"swiglu_fast", "spear_fast_swiglu"}
 STR_FNS = {"str_len", "str_eq", "str_cmp", "str_concat", "str_free"}
 HEAP_FNS = {"alloc", "free"}
+ALLOC_FNS = HEAP_FNS | {"str_concat", "str_free"}
+IO_FNS = {"print", "newline"}
 PACKED_FNS = {
     "b243_pack5", "b243_unpack", "int4_pack2", "int4_lo", "int4_hi",
     "bf16_to_f32", "f32_to_bf16", "dp4a_s8", "dp4a_u8s8", "fitq2_hash_u32",
@@ -1115,6 +1127,7 @@ class Checker:
         self.instantiating: list[tuple[str, tuple[int, ...]]] = []
         self.checked_instances: set[tuple[str, tuple[int, ...]]] = set()
         self.externs: set[str] = set()
+        self.fn_effects: dict[str, dict[str, Any]] = {}
         self.current_ret = Type("void")
         self.loop_depth = 0
         self.loop_vars: list[str] = []
@@ -1276,6 +1289,12 @@ class Checker:
                     raise XLError("@certified applies to functions, not structs", d.line, d.col)
                 if "pure" in d.attrs:
                     raise XLError("@pure applies to functions, not structs", d.line, d.col)
+                if "no_alloc" in d.attrs:
+                    raise XLError("@no_alloc applies to functions, not structs", d.line, d.col)
+                if "no_io" in d.attrs:
+                    raise XLError("@no_io applies to functions, not structs", d.line, d.col)
+                if "prop" in d.attrs:
+                    raise XLError("@prop applies to functions, not structs", d.line, d.col)
                 if "soa" in d.attrs:
                     if "packed" in d.attrs:
                         raise XLError(
@@ -1390,7 +1409,7 @@ class Checker:
         for d in self.prog.decls:
             if isinstance(d, Fn) and not d.extern and not d.generics:
                 self.check_fn(d)
-        self._check_pure_fns()
+        self._check_capabilities()
 
     def _collect_calls(self, node: Any) -> list[str]:
         calls: list[str] = []
@@ -1414,29 +1433,83 @@ class Checker:
                         stack.append(item)
         return calls
 
-    def _check_pure_fns(self) -> None:
-        impure_builtins = STR_FNS | HEAP_FNS | {"print", "newline", "alloc", "free"}
+    def _check_capabilities(self) -> None:
+        impure_builtins = STR_FNS | HEAP_FNS | IO_FNS
         fn_bodies: dict[str, Block] = {
             d.name: d.body
             for d in self.prog.decls
             if isinstance(d, Fn) and not d.extern
         }
         for d in self.prog.decls:
-            if not (isinstance(d, Fn) and not d.extern and "pure" in d.attrs):
+            if not (isinstance(d, Fn) and not d.extern):
                 continue
+            direct_calls = sorted(set(self._collect_calls(d.body)))
             visited: set[str] = {d.name}
+            seen_via: dict[tuple[str, str], None] = {}
+            transitive: set[str] = set()
             work: list[tuple[str, str]] = [(c, d.name) for c in self._collect_calls(d.body)]
             while work:
                 callee, via = work.pop()
-                if callee in impure_builtins or callee in self.externs:
+                transitive.add(callee)
+                seen_via[(callee, via)] = None
+                if "pure" in d.attrs and (callee in impure_builtins or callee in self.externs):
                     raise XLError(
                         f"@pure function {d.name!r} cannot call impure function {callee!r} (via {via!r})",
+                        d.line, d.col, getattr(d, "file", None),
+                    )
+                if "no_alloc" in d.attrs and (callee in ALLOC_FNS or callee in self.externs):
+                    raise XLError(
+                        f"@no_alloc function {d.name!r} cannot call allocating/extern function {callee!r} (via {via!r})",
+                        d.line, d.col, getattr(d, "file", None),
+                    )
+                if "no_io" in d.attrs and (callee in IO_FNS or callee in self.externs):
+                    raise XLError(
+                        f"@no_io function {d.name!r} cannot call I/O/extern function {callee!r} (via {via!r})",
                         d.line, d.col, getattr(d, "file", None),
                     )
                 if callee in fn_bodies and callee not in visited:
                     visited.add(callee)
                     for sub in self._collect_calls(fn_bodies[callee]):
                         work.append((sub, callee))
+
+            def pick(pred: Any) -> list[dict[str, str]]:
+                items = sorted({(c, v) for (c, v) in seen_via if pred(c)})
+                return [{"callee": c, "via": v} for c, v in items]
+
+            alloc_hits = pick(lambda c: c in ALLOC_FNS)
+            io_hits = pick(lambda c: c in IO_FNS)
+            str_hits = pick(lambda c: c in STR_FNS)
+            ext_hits = pick(lambda c: c in self.externs)
+            self.fn_effects[d.name] = {
+                "direct_calls": direct_calls,
+                "transitive_calls": sorted(transitive),
+                "alloc_calls": alloc_hits,
+                "io_calls": io_hits,
+                "str_calls": str_hits,
+                "extern_calls": ext_hits,
+                "inferred_zero_alloc": not alloc_hits and not ext_hits,
+                "inferred_zero_io": not io_hits and not ext_hits,
+                "inferred_pure": not alloc_hits and not io_hits and not str_hits and not ext_hits,
+            }
+
+            if "prop" in d.attrs:
+                if d.generics:
+                    raise XLError(
+                        f"@prop function {d.name!r} cannot be generic",
+                        d.line, d.col, getattr(d, "file", None),
+                    )
+                params, ret = self.fns[d.name]
+                if ret.is_array or ret.ptr or ret.base not in ("bool", "i32"):
+                    raise XLError(
+                        f"@prop function {d.name!r} must return bool or i32, got {ret}",
+                        d.line, d.col, getattr(d, "file", None),
+                    )
+                for pname, pt in params:
+                    if pt.is_array or pt.ptr or pt.base not in PROP_SCALAR_CTYPES:
+                        raise XLError(
+                            f"@prop function {d.name!r}: parameter {pname!r} must be a supported scalar, got {pt}",
+                            d.line, d.col, getattr(d, "file", None),
+                        )
 
     def check_var_name(self, name: str) -> None:
         """A variable would hide the struct typedef inside its C scope."""
@@ -2438,6 +2511,10 @@ class Codegen:
         self._kulisch_declared: set[str] = set()
         self._kulisch_raw_depth: int = 0
         self._ren: dict[str, str] = {}
+        self.fn_facts: dict[str, dict[str, Any]] = {}
+        self._cur_loops: list[dict[str, Any]] = []
+        self._cur_while_loops: int = 0
+        self._recording_facts: bool = True
         self.fn_asts: dict[str, Fn] = {
             d.name: d for d in prog.decls
             if isinstance(d, Fn) and not d.extern and not d.generics
@@ -2445,6 +2522,10 @@ class Codegen:
         self.pure_u8_f32: set[str] = {
             name for name, fn in self.fn_asts.items() if self._is_pure_u8_f32(fn)
         }
+
+    def _record_loop(self, entry: dict[str, Any]) -> None:
+        if self._recording_facts:
+            self._cur_loops.append(entry)
 
     def _is_pure_expr(self, e: Optional[Node], seen_calls: Optional[set[str]] = None) -> bool:
         if e is None:
@@ -2647,7 +2728,7 @@ class Codegen:
             if isinstance(d, Fn) and not d.extern and not d.generics:
                 params, ret = self.ck.fns[d.name]
                 sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
-                quals = "XL_EXPORT " if "export" in d.attrs else "static inline "
+                quals = "XL_EXPORT " if ("export" in d.attrs or "prop" in d.attrs) else "static inline "
                 out.append(f"{quals}{self.ctype(ret)} xl_{d.name}({sig});")
         for fn, _, name, params, ret in specs:
             sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
@@ -2957,8 +3038,15 @@ class Codegen:
             self.emit(f"#define XL_WARP_REDUCE_{name.upper()}_WIDTH {wwidth}")
         if "pure" in fn.attrs:
             self.emit("/* @pure: zero-io zero-alloc */")
+        elif "no_alloc" in fn.attrs and "no_io" in fn.attrs:
+            self.emit("/* @no_alloc @no_io: zero-io zero-alloc */")
+        elif "no_alloc" in fn.attrs:
+            self.emit("/* @no_alloc: zero-heap-alloc */")
+        elif "no_io" in fn.attrs:
+            self.emit("/* @no_io: zero-io */")
         sig = ", ".join(self.param_decl(n, t) for n, t in params) or "void"
-        quals = "XL_EXPORT " if "export" in fn.attrs else "static inline "
+        is_c_export = "export" in fn.attrs or ("prop" in fn.attrs and not isinstance(self, WasmCodegen))
+        quals = "XL_EXPORT " if is_c_export else "static inline "
         self.emit(f"{quals}{self.ctype(ret)} xl_{name}({sig}) {{")
         self.ind += 1
         env = {n: t for n, t in params}
@@ -2970,6 +3058,9 @@ class Codegen:
         self._kulisch_accs = self._find_kulisch_accs(fn)
         self._kulisch_declared = set()
         self._kulisch_raw_depth = 0
+        self._cur_loops = []
+        self._cur_while_loops = 0
+        self._recording_facts = True
         self.gen_block(fn.body, env, top=True)
         if self.used_stream:
             # non-temporal stores are unordered until fenced: make every write
@@ -2984,6 +3075,57 @@ class Codegen:
         self._kulisch_declared = set()
         self.ind -= 1
         self.emit("}")
+
+        eff = self.ck.fn_effects.get(fn.name, {})
+        vec_loops = sum(1 for lp in self._cur_loops if lp.get("vectorized"))
+        scalar_loops = len(self._cur_loops) - vec_loops
+        max_lanes = 0
+        isa_set: set[str] = set()
+        for lp in self._cur_loops:
+            for isa_name, isa_info in lp.get("isas", {}).items():
+                isa_set.add(isa_name)
+                lanes = int(isa_info.get("lanes", 0))
+                if lanes > max_lanes:
+                    max_lanes = lanes
+        body_text = "\n".join(self.lines)
+        declared_caps = sorted(
+            a for a in ("pure", "no_alloc", "no_io") if a in fn.attrs
+        )
+        self.fn_facts[name] = {
+            "name": name,
+            "c_symbol": f"xl_{name}",
+            "exported": "export" in fn.attrs,
+            "is_prop": "prop" in fn.attrs,
+            "line": getattr(fn, "line", 0),
+            "module": (
+                os.path.splitext(os.path.basename(fn.file))[0]
+                if getattr(fn, "file", None) else None
+            ),
+            "attrs": sorted(fn.attrs.keys()),
+            "capabilities": {
+                "declared": declared_caps,
+                "inferred_zero_alloc": bool(eff.get("inferred_zero_alloc", True)),
+                "inferred_zero_io": bool(eff.get("inferred_zero_io", True)),
+                "inferred_pure": bool(eff.get("inferred_pure", True)),
+            },
+            "allocates": eff.get("alloc_calls", []),
+            "io": eff.get("io_calls", []),
+            "extern_calls": eff.get("extern_calls", []),
+            "calls": eff.get("direct_calls", []),
+            "transitive_calls": eff.get("transitive_calls", []),
+            "simd": {
+                "vectorized_loops": vec_loops,
+                "scalar_loops": scalar_loops,
+                "total_for_loops": len(self._cur_loops),
+                "while_loops": self._cur_while_loops,
+                "max_lanes": max_lanes,
+                "isas": sorted(isa_set),
+                "used_stream_stores": bool(self.used_stream),
+            },
+            "loops": list(self._cur_loops),
+            "c_lines": len(self.lines),
+            "c_bytes": len(body_text.encode("utf-8")),
+        }
         return self.lines
 
     def gen_block(self, b: Block, env: dict[str, Type], top: bool = False) -> None:
@@ -3053,19 +3195,50 @@ class Codegen:
                 tmp = self.fresh("_z")
                 self.emit(f"{self.ctype(bt)} *{tmp} = {addr};")
                 self.emit(f"memset({tmp}, 0, (size_t){count} * sizeof(*{tmp}));")
+                self._record_loop({
+                    "line": getattr(s, "line", 0),
+                    "var": s.var,
+                    "vectorized": False,
+                    "lowering": "memset_zero",
+                    "isas": {},
+                })
                 return
             if "parallel_det" in self.fn_attrs and not self._in_parallel_det:
                 if self.gen_parallel_det_for(s, env):
                     return
             if "warp_reduce" in self.fn_attrs:
                 if self.gen_warp_reduce_for(s, env):
+                    self._record_loop({
+                        "line": getattr(s, "line", 0),
+                        "var": s.var,
+                        "vectorized": False,
+                        "lowering": "warp_reduce",
+                        "isas": {},
+                    })
                     return
             if self.gen_ternlog_vec_for(s, env):
                 return
-            if not self._block_updates_kulisch(s.body) and self.gen_vec_for(s, env):
+            kulisch_blocked = self._block_updates_kulisch(s.body)
+            if not kulisch_blocked and self.gen_vec_for(s, env):
                 return
             if self.gen_guarded_call_for(s, env):
                 return
+            if kulisch_blocked:
+                scalar_reason = "kulisch_accumulator"
+            elif not (isinstance(s.start, Num) and not num_is_float(s.start.raw)
+                      and int(s.start.raw, 0) == 0):
+                scalar_reason = "nonzero_start"
+            else:
+                ce = self._const_int_or_none(s.end)
+                scalar_reason = "non_positive_bound" if (ce is not None and ce <= 0) else "not_vectorizable_body"
+            self._record_loop({
+                "line": getattr(s, "line", 0),
+                "var": s.var,
+                "vectorized": False,
+                "lowering": "scalar",
+                "reason": scalar_reason,
+                "isas": {},
+            })
             v = s.var
             end = self.fresh("_end")
             # hoist the end bound: it must be evaluated once, not per iteration
@@ -3079,6 +3252,8 @@ class Codegen:
             self.emit("}")
             return
         if isinstance(s, While):
+            if self._recording_facts:
+                self._cur_while_loops += 1
             self.emit(f"while ({self.expr(s.cond)}) {{")
             self.ind += 1
             self.gen_block(s.body, dict(env))
@@ -4040,7 +4215,12 @@ class Codegen:
         self.emit("}")
         self.emit(f"for (; {var} < {end}; ++{var}) {{")
         self.ind += 1
-        self.gen_block(s.body, inner)
+        prev_rec = self._recording_facts
+        self._recording_facts = False
+        try:
+            self.gen_block(s.body, inner)
+        finally:
+            self._recording_facts = prev_rec
         self.ind -= 1
         self.emit("}")
         self.ind -= 1
@@ -4048,10 +4228,22 @@ class Codegen:
         self.emit("#else")
         self.emit(f"for (size_t {var} = 0; {var} < {end}; ++{var}) {{")
         self.ind += 1
-        self.gen_block(s.body, inner)
+        prev_rec = self._recording_facts
+        self._recording_facts = False
+        try:
+            self.gen_block(s.body, inner)
+        finally:
+            self._recording_facts = prev_rec
         self.ind -= 1
         self.emit("}")
         self.emit("#endif")
+        self._record_loop({
+            "line": getattr(s, "line", 0),
+            "var": s.var,
+            "vectorized": True,
+            "lowering": "ternlog_avx512",
+            "isas": {"avx512": {"lanes": 16, "unroll": 1, "step": 16}},
+        })
         return True
 
     def _is_parallel_safe_outer(self, s: For, outer_locals: set[str]) -> bool:
@@ -4204,11 +4396,16 @@ class Codegen:
                 self.emit("#else")
                 self.emit(f"for (size_t {s.var} = {lo_v}; {s.var} < {hi_v}; ++{s.var}) {{")
                 self.ind += 1
-                for st in s.body.stmts:
-                    if isinstance(st, Assign) and isinstance(st.target, Ident) and st.op == "+=" and st.target.name == acc_name:
-                        self.emit(f"{sa_v} += {self.expr(st.expr)};")
-                    else:
-                        self.gen_stmt(st, inner)
+                prev_rec = self._recording_facts
+                self._recording_facts = False
+                try:
+                    for st in s.body.stmts:
+                        if isinstance(st, Assign) and isinstance(st.target, Ident) and st.op == "+=" and st.target.name == acc_name:
+                            self.emit(f"{sa_v} += {self.expr(st.expr)};")
+                        else:
+                            self.gen_stmt(st, inner)
+                finally:
+                    self._recording_facts = prev_rec
                 self.ind -= 1
                 self.emit("}")
                 self.emit("#endif")
@@ -4218,6 +4415,18 @@ class Codegen:
             self.ind -= 1
             self.emit("}")
             self.emit(f"for (int {sh_i} = 0; {sh_i} < {shards}; ++{sh_i}) {acc_name} += {sh_acc}[{sh_i}];")
+            p_isas: dict[str, Any] = {
+                "avx2": {"lanes": VLANES["avx2"], "unroll": 1, "step": VLANES["avx2"], "shards": shards}
+            }
+            if p512 is not None:
+                p_isas["avx512"] = {"lanes": VLANES["avx512"], "unroll": 1, "step": VLANES["avx512"], "shards": shards}
+            self._record_loop({
+                "line": getattr(s, "line", 0),
+                "var": s.var,
+                "vectorized": True,
+                "lowering": "parallel_det_simd",
+                "isas": p_isas,
+            })
             return True
 
         # Case B: independent outer row / map loop with fixed shard partitioning
@@ -4344,7 +4553,12 @@ class Codegen:
             self.emit("}")
             self.emit(f"for (; {var} < {end}; ++{var}) {{")
             self.ind += 1
-            self.gen_block(s.body, inner)
+            prev_rec = self._recording_facts
+            self._recording_facts = False
+            try:
+                self.gen_block(s.body, inner)
+            finally:
+                self._recording_facts = prev_rec
             self.ind -= 1
             self.emit("}")
             self.ind -= 1
@@ -4352,10 +4566,29 @@ class Codegen:
         self.emit("#else")
         self.emit(f"for (size_t {var} = 0; {var} < {end}; ++{var}) {{")
         self.ind += 1
-        self.gen_block(s.body, inner)
+        prev_rec = self._recording_facts
+        self._recording_facts = False
+        try:
+            self.gen_block(s.body, inner)
+        finally:
+            self._recording_facts = prev_rec
         self.ind -= 1
         self.emit("}")
         self.emit("#endif")
+        self._record_loop({
+            "line": getattr(s, "line", 0),
+            "var": s.var,
+            "vectorized": True,
+            "lowering": "guarded_simd_call",
+            "isas": {
+                isa: {
+                    "lanes": VLANES[isa],
+                    "unroll": len(chunks),
+                    "step": VLANES[isa] * len(chunks),
+                }
+                for isa, chunks in plans.items()
+            },
+        })
         return True
 
     def gen_vec_for(self, s: For, env: dict[str, Type]) -> bool:
@@ -4403,10 +4636,33 @@ class Codegen:
         self.emit("#else")
         self.emit(f"for (size_t {s.var} = 0; {s.var} < {end}; ++{s.var}) {{")
         self.ind += 1
-        self.gen_block(s.body, inner)
+        prev_rec = self._recording_facts
+        self._recording_facts = False
+        try:
+            self.gen_block(s.body, inner)
+        finally:
+            self._recording_facts = prev_rec
         self.ind -= 1
         self.emit("}")
         self.emit("#endif")
+        isa_facts: dict[str, Any] = {}
+        for isa, ps in plans.items():
+            reds = [r["kind"] for r in ps[0].get("reds", [])]
+            if not reds and ps[0].get("red") is not None:
+                reds = [ps[0]["red"]["kind"]]
+            isa_facts[isa] = {
+                "lanes": VLANES[isa],
+                "unroll": len(ps),
+                "step": VLANES[isa] * len(ps),
+                "reductions": reds,
+            }
+        self._record_loop({
+            "line": getattr(s, "line", 0),
+            "var": s.var,
+            "vectorized": True,
+            "lowering": "simd_vec",
+            "isas": isa_facts,
+        })
         return True
 
     def _emit_argmax_step(self, chunks: list[dict[str, Any]], var: str, acc: str,
@@ -5339,6 +5595,12 @@ def _manifest_entries(prog: Program, ck: Checker, cg: Codegen,
             e["kulisch"] = True
         if "pure" in d.attrs:
             e["pure"] = True
+        if "no_alloc" in d.attrs:
+            e["no_alloc"] = True
+        if "no_io" in d.attrs:
+            e["no_io"] = True
+        if "prop" in d.attrs:
+            e["prop"] = True
         if "certified" in d.attrs and cert_map:
             cname = ck.fn_cert_names.get(d.name)
             if cname is not None:
@@ -5503,6 +5765,100 @@ def load_modules(root: str, sources: dict[str, str]) -> Program:
     return Program(decls)
 
 
+def _checker_only_facts(
+    prog: Program,
+    ck: Checker,
+    *,
+    target: str,
+    source_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build factual capability/call report for GPU targets without CPU SIMD claims."""
+    fn_facts: list[dict[str, Any]] = []
+    for d in prog.decls:
+        if not (isinstance(d, Fn) and not d.extern):
+            continue
+        eff = ck.fn_effects.get(d.name, {})
+        fn_facts.append({
+            "name": d.name,
+            "c_symbol": f"xl_{d.name}",
+            "exported": "export" in d.attrs,
+            "is_prop": "prop" in d.attrs,
+            "line": getattr(d, "line", 0),
+            "module": (
+                os.path.splitext(os.path.basename(d.file))[0]
+                if getattr(d, "file", None) else None
+            ),
+            "attrs": sorted(d.attrs.keys()),
+            "capabilities": {
+                "declared": sorted(a for a in ("pure", "no_alloc", "no_io") if a in d.attrs),
+                "inferred_zero_alloc": bool(eff.get("inferred_zero_alloc", True)),
+                "inferred_zero_io": bool(eff.get("inferred_zero_io", True)),
+                "inferred_pure": bool(eff.get("inferred_pure", True)),
+            },
+            "allocates": eff.get("alloc_calls", []),
+            "io": eff.get("io_calls", []),
+            "extern_calls": eff.get("extern_calls", []),
+            "calls": eff.get("direct_calls", []),
+            "transitive_calls": eff.get("transitive_calls", []),
+            "simd": {
+                "vectorized_loops": 0,
+                "scalar_loops": 0,
+                "total_for_loops": 0,
+                "while_loops": 0,
+                "max_lanes": 0,
+                "isas": [],
+                "used_stream_stores": False,
+            },
+            "loops": [],
+            "c_lines": 0,
+            "c_bytes": 0,
+        })
+    return build_facts_report(
+        fn_facts, target=target, compiler_version=__version__, source_name=source_name
+    )
+
+
+def generate_with_facts(
+    prog: Program,
+    *,
+    target: str = "c",
+    certs: Optional[list[dict[str, Any]]] = None,
+    require_certs: bool = False,
+    source_name: Optional[str] = None,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    """Check a merged program and return ``(code, manifest, signed_facts_report)``."""
+    ck = Checker(prog)
+    ck.check()
+    verified = _validate_program_certs(ck, certs, require_if_used=require_certs)
+    c = WasmCodegen(prog, ck) if target == "wasm" else Codegen(prog, ck)
+    c.certs = verified
+    code = c.generate()
+    manifest = _manifest_entries(prog, ck, c, target=target, certs=verified)
+    facts = build_facts_report(
+        list(c.fn_facts.values()),
+        target=target,
+        compiler_version=__version__,
+        source_name=source_name,
+    )
+    return code, manifest, facts
+
+
+def compile_source_with_facts(
+    src: str,
+    *,
+    target: str = "c",
+    certs: Optional[list[dict[str, Any]]] = None,
+    require_certs: bool = False,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    """Compile an XL source string and return ``(code, manifest, signed_facts_report)``."""
+    prog = Parser(lex(src)).parse()
+    for d in prog.decls:
+        if isinstance(d, Import):
+            raise XLError("import needs a file to resolve against: compile the file",
+                          d.line, d.col)
+    return generate_with_facts(prog, target=target, certs=certs, require_certs=require_certs)
+
+
 def compile_path(path: str, *,
                  certs: Optional[list[dict[str, Any]]] = None,
                  require_certs: bool = False) -> tuple[str, list[dict[str, Any]], dict[str, str]]:
@@ -5532,7 +5888,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="XL compiler")
     ap.add_argument("--version", action="version", version=f"xlc {__version__}")
     ap.add_argument("input")
-    ap.add_argument("-o", "--output", required=True)
+    ap.add_argument("-o", "--output", required=False)
     ap.add_argument("--target", choices=["c", "wasm", "cuda", "wgsl", "all"], default="c")
     ap.add_argument("--host", action="store_true", help="cuda: emit host launchers")
     ap.add_argument("--cuda-graph", action="store_true", help="cuda: emit CUDA Graphs capture/replay wrappers")
@@ -5546,9 +5902,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                     help="superspear: static vector length N (default: 256)")
     ap.add_argument("--emit-xl", help="superspear: optionally save lowered .xl source to this path")
     ap.add_argument("--manifest")
+    ap.add_argument("--facts", help="write signed xlc.facts.v1 JSON report to this path")
+    ap.add_argument("--check-props", action="store_true",
+                    help="compile in a temp dir and run deterministic @prop property checks + shrinking")
+    ap.add_argument("--prop-runs", type=int, default=200,
+                    help="number of stratified random trials per @prop function (default: 200)")
+    ap.add_argument("--prop-seed", type=int, default=20261228,
+                    help="deterministic seed for --check-props (default: 20261228)")
+    ap.add_argument("--prop-json", help="write signed xlc.propcheck.v1 JSON receipt to this path")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    if not args.check_props and not args.output:
+        ap.error("the following arguments are required: -o/--output")
     sources: dict[str, str] = {}
     tmp_dir_obj = None
+    manifest: Any = []
+    facts_report: Optional[dict[str, Any]] = None
+    prop_report: Optional[dict[str, Any]] = None
     try:
         verified_certs = [load_and_verify_cert(p, error_cls=XLError) for p in args.cert_json]
         input_path = args.input
@@ -5574,61 +5943,111 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         prog = load_modules(input_path, sources)
         certs_arg = verified_certs or None
-        if args.target == "c":
-            code, manifest = generate(prog, certs=certs_arg, require_certs=True)
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(code)
-        elif args.target == "wasm":
-            if args.output.endswith(".wasm"):
-                with open(input_path, "r", encoding="utf-8") as f:
-                    src = f.read()
-                info = compile_wasm_binary(src, args.output, certs=certs_arg, require_certs=True)
-                manifest = info["manifest"]
-            else:
-                code, manifest = generate_wasm(prog, certs=certs_arg, require_certs=True)
+        src_label = os.path.basename(input_path)
+
+        if args.output:
+            if args.target == "c":
+                if args.facts:
+                    code, manifest, facts_report = generate_with_facts(
+                        prog, target="c", certs=certs_arg, require_certs=True, source_name=src_label
+                    )
+                else:
+                    code, manifest = generate(prog, certs=certs_arg, require_certs=True)
                 with open(args.output, "w", encoding="utf-8") as f:
                     f.write(code)
-        elif args.target in ("cuda", "wgsl"):
-            import xlc_gpu
-            # enforce strict required cert check for CLI
-            ck_tmp = Checker(prog)
-            ck_tmp.check()
-            _validate_program_certs(ck_tmp, certs_arg, require_if_used=True)
-            code, manifest = xlc_gpu.compile_gpu_source(
-                target=args.target, host=args.host, cuda_graph=args.cuda_graph,
-                path=input_path, certs=certs_arg,
-            )
-            with open(args.output, "w", encoding="utf-8") as f:
-                f.write(code)
-        else:  # all: args.output is an output directory
-            import xlc_gpu
-            os.makedirs(args.output, exist_ok=True)
-            stem = os.path.splitext(os.path.basename(input_path))[0]
-            c_code, c_man = generate(prog, certs=certs_arg, require_certs=True)
-            w_code, w_man = generate_wasm(prog, certs=certs_arg, require_certs=True)
-            cu_code, cu_man = xlc_gpu.compile_gpu_source(
-                target="cuda", host=args.host, cuda_graph=args.cuda_graph,
-                path=input_path, certs=certs_arg,
-            )
-            with open(os.path.join(args.output, f"{stem}.c"), "w", encoding="utf-8") as f:
-                f.write(c_code)
-            with open(os.path.join(args.output, f"{stem}.wasm.c"), "w", encoding="utf-8") as f:
-                f.write(w_code)
-            with open(os.path.join(args.output, f"{stem}.cu"), "w", encoding="utf-8") as f:
-                f.write(cu_code)
-            manifest = {"c": c_man, "wasm": w_man, "cuda": cu_man}
-            try:
-                wgsl_code, wgsl_man = xlc_gpu.compile_gpu_source(
-                    target="wgsl", path=input_path, certs=certs_arg,
+            elif args.target == "wasm":
+                if args.output.endswith(".wasm"):
+                    with open(input_path, "r", encoding="utf-8") as f:
+                        src = f.read()
+                    info = compile_wasm_binary(src, args.output, certs=certs_arg, require_certs=True)
+                    manifest = info["manifest"]
+                    if args.facts:
+                        _, _, facts_report = generate_with_facts(
+                            prog, target="wasm", certs=certs_arg, require_certs=True, source_name=src_label
+                        )
+                else:
+                    if args.facts:
+                        code, manifest, facts_report = generate_with_facts(
+                            prog, target="wasm", certs=certs_arg, require_certs=True, source_name=src_label
+                        )
+                    else:
+                        code, manifest = generate_wasm(prog, certs=certs_arg, require_certs=True)
+                    with open(args.output, "w", encoding="utf-8") as f:
+                        f.write(code)
+            elif args.target in ("cuda", "wgsl"):
+                import xlc_gpu
+                # enforce strict required cert check for CLI
+                ck_tmp = Checker(prog)
+                ck_tmp.check()
+                _validate_program_certs(ck_tmp, certs_arg, require_if_used=True)
+                code, manifest = xlc_gpu.compile_gpu_source(
+                    target=args.target, host=args.host, cuda_graph=args.cuda_graph,
+                    path=input_path, certs=certs_arg,
                 )
-                with open(os.path.join(args.output, f"{stem}.wgsl"), "w", encoding="utf-8") as f:
-                    f.write(wgsl_code)
-                manifest["wgsl"] = wgsl_man
-            except (XLError, xlc_gpu.xlc.XLError) as wx:
-                manifest["wgsl_error"] = wx.msg
-        if args.manifest:
-            with open(args.manifest, "w", encoding="utf-8") as f:
-                json.dump(manifest, f, indent=2)
+                with open(args.output, "w", encoding="utf-8") as f:
+                    f.write(code)
+                if args.facts:
+                    facts_report = _checker_only_facts(
+                        prog, ck_tmp, target=args.target, source_name=src_label
+                    )
+            else:  # all: args.output is an output directory
+                import xlc_gpu
+                os.makedirs(args.output, exist_ok=True)
+                stem = os.path.splitext(os.path.basename(input_path))[0]
+                if args.facts:
+                    c_code, c_man, facts_report = generate_with_facts(
+                        prog, target="c", certs=certs_arg, require_certs=True, source_name=src_label
+                    )
+                else:
+                    c_code, c_man = generate(prog, certs=certs_arg, require_certs=True)
+                w_code, w_man = generate_wasm(prog, certs=certs_arg, require_certs=True)
+                cu_code, cu_man = xlc_gpu.compile_gpu_source(
+                    target="cuda", host=args.host, cuda_graph=args.cuda_graph,
+                    path=input_path, certs=certs_arg,
+                )
+                with open(os.path.join(args.output, f"{stem}.c"), "w", encoding="utf-8") as f:
+                    f.write(c_code)
+                with open(os.path.join(args.output, f"{stem}.wasm.c"), "w", encoding="utf-8") as f:
+                    f.write(w_code)
+                with open(os.path.join(args.output, f"{stem}.cu"), "w", encoding="utf-8") as f:
+                    f.write(cu_code)
+                manifest = {"c": c_man, "wasm": w_man, "cuda": cu_man}
+                try:
+                    wgsl_code, wgsl_man = xlc_gpu.compile_gpu_source(
+                        target="wgsl", path=input_path, certs=certs_arg,
+                    )
+                    with open(os.path.join(args.output, f"{stem}.wgsl"), "w", encoding="utf-8") as f:
+                        f.write(wgsl_code)
+                    manifest["wgsl"] = wgsl_man
+                except (XLError, xlc_gpu.xlc.XLError) as wx:
+                    manifest["wgsl_error"] = wx.msg
+            if args.manifest:
+                with open(args.manifest, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, indent=2)
+        elif args.facts or args.manifest:
+            _, manifest, facts_report = generate_with_facts(
+                prog, target=args.target if args.target in ("c", "wasm") else "c",
+                certs=certs_arg, require_certs=True, source_name=src_label,
+            )
+            if args.manifest:
+                with open(args.manifest, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, indent=2)
+
+        if args.facts and facts_report is not None:
+            with open(args.facts, "w", encoding="utf-8") as ff:
+                json.dump(facts_report, ff, indent=2)
+
+        if args.check_props:
+            prop_report = check_xl_properties(
+                sys.modules[__name__],
+                input_path,
+                is_path=True,
+                runs=args.prop_runs,
+                seed=args.prop_seed,
+            )
+            if args.prop_json:
+                with open(args.prop_json, "w", encoding="utf-8") as pf:
+                    json.dump(prop_report, pf, indent=2)
     except XLError as ex:
         src = sources.get(ex.file) if ex.file else None
         if src is None and sources:
@@ -5648,8 +6067,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         if tmp_dir_obj is not None:
             tmp_dir_obj.cleanup()
-    n_k = len(manifest) if isinstance(manifest, list) else len(manifest.get("c", []))
-    print(f"xlc: {args.input} -> {args.output} [{args.target}] ({n_k} exported kernels)")
+    if args.output:
+        n_k = len(manifest) if isinstance(manifest, list) else len(manifest.get("c", []))
+        print(f"xlc: {args.input} -> {args.output} [{args.target}] ({n_k} exported kernels)")
+    if prop_report is not None:
+        print(
+            f"xlc: propcheck {prop_report['status']} "
+            f"({prop_report['passed_props']}/{prop_report['total_props']} passed, "
+            f"runs={prop_report['runs']}, seed={prop_report['seed']})"
+        )
+        for r in prop_report["results"]:
+            if r["status"] != "PASS":
+                print(
+                    f"  FAIL {r['name']}: minimal={r['minimal_counterexample']} "
+                    f"(from {r['initial_counterexample']} in {r['shrink_steps']} shrink steps, "
+                    f"replay={r['replay_reproduces']}, --prop-seed {r['seed']})",
+                    file=sys.stderr,
+                )
+        if prop_report["status"] != "PASS":
+            return 1
     return 0
 
 

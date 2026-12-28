@@ -1667,6 +1667,12 @@ def _build_gpu_manifest(prog: "xlc.Program", ck: "xlc.Checker", target: str,
                 entry["kulisch"] = True
             if "pure" in d.attrs:
                 entry["pure"] = True
+            if "no_alloc" in d.attrs:
+                entry["no_alloc"] = True
+            if "no_io" in d.attrs:
+                entry["no_io"] = True
+            if "prop" in d.attrs:
+                entry["prop"] = True
             if "certified" in d.attrs and cert_map:
                 cname = ck.fn_cert_names.get(d.name)
                 if cname is not None:
