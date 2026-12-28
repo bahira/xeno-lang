@@ -79,6 +79,18 @@ def _check_safe_lib(path, uid):
         raise RuntimeError(f"shared library owned by uid {st.st_uid}, expected {uid}: {path}")
 
 
+def _cache_digest(xl_path, c_flags):
+    h = hashlib.sha256()
+    with open(xl_path, "rb") as fh:
+        h.update(fh.read())
+    h.update(b"\0xl_version\0" + xlc.__version__.encode("utf-8"))
+    rt_path = os.path.join(ROOT, "runtime", "xl_runtime.h")
+    with open(rt_path, "rb") as fh:
+        h.update(b"\0xl_runtime\0" + hashlib.sha256(fh.read()).digest())
+    h.update(b"\0cflags\0" + " ".join(c_flags).encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
 def _lib():
     global _LIB
     if _LIB is not None:
@@ -88,11 +100,7 @@ def _lib():
     ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
     xl_path = os.path.join(HERE, "xeno.xl")
     c_flags = xlc.default_c_flags(fast_math=False)
-    h = hashlib.sha256()
-    with open(xl_path, "rb") as fh:
-        h.update(fh.read())
-    h.update(" ".join(c_flags).encode("utf-8"))
-    lib_path = os.path.join(cache, f"xeno_{h.hexdigest()[:12]}{ext}")
+    lib_path = os.path.join(cache, f"xeno_{_cache_digest(xl_path, c_flags)}{ext}")
     if not os.path.exists(lib_path) and not os.path.islink(lib_path):
         code, _manifest, _sources = xlc.compile_path(xl_path)
         fd_c, c_path = tempfile.mkstemp(prefix="xeno-", suffix=".c", dir=cache)

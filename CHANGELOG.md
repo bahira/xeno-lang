@@ -4,6 +4,31 @@ All notable changes to XL (Xeno-AI Language) are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - 2026-12-28
+
+### Added
+- **SIMD Turbo Boost & `TOP_10` #1/#2 (`xlc_core/codegen_c.py`, `runtime/xl_runtime.h`)**:
+  - Branchless vectorized fast-math transcendentals (`xl_vexp_fast_*`, `xl_vtanh_fast_*`, `xl_vsigmoid_fast_*`, `xl_vsilu_fast_*`, `xl_vgelu_fast_*`) across AVX-512, AVX2, NEON, and WASM32 SIMD128 (`XL_SIMD_FN`, zero `-Wunused-function`), plus fused store-and-sum (`out[i]=e; s+=e`).
+  - Compound stores (`-=`, `*=`, `/=`), non-zero loop starts (`start != 0`), single-var `argmax_f32` (`if a[i] > a[bi]`), `max/fmax/min/fmin` reductions, loop-invariant `Index` broadcast, in-register horizontal reductions (`_mm512_reduce_*`, `xl_vh*_256`, `xl_vh*`, `xl_vh*_wasm128`), clamped `i8` wraparound elision, aligned `@align(64)` loads/stores, 4-way FMA `@parallel_det` accumulators, Cody-Waite `xl_exp_fast`, 2-way FMA `xl_freivalds_verify_f32`, and AVX-512/AVX2 `xl_box_dot_ub`/`xl_box_abs_lb`.
+  - Full `f64` SIMD (`VLANES_F64`), `f32<->f64` widening/narrowing, `i8->f32`, `u32>>`, `madd_epi16` (`i8*i8`), and bit-exact RNE `bf16` pack `u16`. Explicit SIMD on `bench/kernels.xl` rises from `46/79` -> **`67/79` direct / `70/79` direct+transitive** (`76/79` wins vs `-O2`, geomean `6.36x`, `0` parity/special-value fails).
+- **GPU parallelizer & affine disjointness (`xlc_core/ir.py`, `xlc_gpu.py`, `tools/reduce2pass.{cu,wgsl}`)**:
+  - Sound affine disjointness restoring `xeno_bf16_pack_unpack_f32` (`52/63` CUDA parallel) and `rope_half_f32` while keeping `racy_shift` and `out[i,0];out[1,i]` serial.
+  - Uniform top-level early-return `if n == 0 { return }` guard unblocking `5/5` `lib/{nn,quant}.xl` kernels, `max/min` and fused store+sum reductions, WGSL `ptr<function>`/inlined helpers (`11->5` `bench/kernels.xl` failures), write-only H->D `cudaMemcpy` skip, dynamic `blocks`, `-I`/`include_dirs` forwarding, `auto_2pass` symbol namespacing, CUDA `xl_clamp` overloads (`f64`/`u32`/`i64`/`u64`/`usize`), `cudaGraphDestroy` cleanup, and `*_ws` Freivalds (`dim > 512`).
+- **Native `xlc fmt`, `xlc bench`, `xlc test`, `Parser.parse_all()`, & array `@prop` (`xlc_core/{fmt,bench,cli,parser,checker,propcheck}.py`, `xlc.py`)**:
+  - Canonical comment/string-safe `xlc fmt` (`--check`/`--diff`/`--write`), 64B-aligned `CLOCK_MONOTONIC` `xlc bench` emitting signed `xlc.bench.v1` receipts, and `xlc test` with `-I`/`--cert-*`/`--bounds-check`/detected `cc`.
+  - `Parser.parse_all()` multi-error recovery, searched-paths missing-import diagnostics, self-import forwarding-shim skip (preserving solo cycles), `--target all` WGSL `stderr` warning, and static/dynamic array `@prop` testing with SIMD-tail-stratified generation + 2-stage shrinking.
+- **Safe JS WASM bindings, `xlc.jit(Path)`, & signed receipts (`xlc_core/{bindings,jit,facts,certs}.py`, `docs/receipts/*.json`)**:
+  - `xl_wasm_reset()` live-view snapshot (`alloc`/`reset`/`view`), 2D nested/flat JS shape inference, `BigInt` `i64`/`u64`, `_written_array_params` readback gating, `bool` tuple return, `%.17g`/`%llu` in `xlc run`, strict `_bind_array` validation, and `xlc.jit(Path)` with recursive import/runtime/`cc`/cert cache hashing + atomic `os.replace`.
+  - `certs.py` preserves `kernel-forge` content-addressed `sha256` after Ed25519 signing (`xl-cert-v1:`), allowlists `kernelforge.bernstein_cert/1.0`, widens WGSL `f32` `sup_bound`, and signs `docs/receipts/*.json` (`receipt_sha256` verified by `xeno-audit-cli --verify-receipt`).
+- **LSP Phase 2 & VS Code (`xl_lsp.py`, `editors/vscode/`)**:
+  - UTF-16 delta `semanticTokens/full`, `inlayHint`, `foldingRange`, `workspace/symbol` (`<=256` files), in-scope param/local completion, `references`, `prepareRename`/`rename`, `signatureHelp`, `formatting` (`xlc_core.fmt`), `codeAction`, `119/119` `_BUILTIN_DOCS`, `name_line`/`name_col`, `shutdown_seen` rc `1`, `-32601`, `--help`/`--version`, `.vscodeignore`, `vscode-languageclient`, and `17/17` + `119/119` TextMate parity.
+- **Stdlib, promoted runtime kernels, & live Jewels WASM (`lib/*.xl`, `examples/nn_quant_demo.xl`, `docs/playground.html`, `docs/assets/xl_unified.wasm`)**:
+  - Added `lib/nn.xl` (`5,981 B` 0-import WASM) & `lib/quant.xl` (`3,602 B` 0-import WASM, bit-exact 65,536 `f16` unpack), promoted `{persistent_engine,loop_runtime,specializer_gates,dflash_tree,xvm6_xolap_kernels}.xl` from `tests/` into `lib/` (with 1-line `tests/` shims), added dynamic `xeno`/`xpv4` exports, 4 `lib/autodiff.xl` ops (`OP_ADD_ROW`, `OP_SCALE`, `OP_RMSNORM`, `OP_CROSS_ENTROPY`), `xlc_core/py.typed`, complete `xlc_core.__all__`, `tests/test_examples_smoke.py`, and `tests/test_dx_parity.py`.
+  - Rebuilt 0-import `docs/assets/xl_unified.wasm` (`16,822 B`, `imports: 0`, `has_simd128: true`, 14 exports) with Card 5 live Algebraic Jewels (`Kulisch92`, `RBF 0-FN`, `M61 Freivalds 1-bit tamper catch`) and generic/`struct`/`view1d<T>` Studio parser fixes.
+- **Freestanding WASM32 math parity (`xlc_core/codegen_c.py`) & `runtime/xl_runtime.h`**:
+  - Added `atan`, `atan2`, `asin`, `acos`, `sinh`, `cosh`, `expm1`, `log1p`, `erfc`, `copysign`, `huber`, `smoothstep`, `smootherstep`, `lorentz`, `abs`, `xl_freivalds_verify_f32`, signed/NaN-safe `pow`, full double-precision `f64` math, `xl_clamp_u64` + C++17/C99 overloads, `isfinite`, and UB-free `xl_exp_fast`.
+  - Verified **`408 passed, 1 skipped, 30 subtests passed`** (`XL_REQUIRE_WASM=1 pytest -q`), `shift_left.py` `errors=0 warnings=0`, `ecosystem_parity.py` `errors=0`, `W2_C_SANITIZERS_7_OF_7_PASS`, and `W2_CHROME_PLAYGROUND_5CARDS_OK`.
+
 ## [2.0.0] - 2026-12-28
 
 ### Added

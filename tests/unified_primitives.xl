@@ -110,3 +110,24 @@ fn simd_axpy_silu(x: f32[256], y: f32[256], out: f32[256]) {
     out[i] = silu_fast(x[i]) + y[i]
   }
 }
+
+@export
+@pure
+fn jewels_rbf_prefilter(x: f32[64], keep: i32[64], tau: f32) -> void {
+  let u_cut: u32 = valuation_rbf_ucut(tau)
+  for i in 0..64 {
+    keep[i] = valuation_rbf_keep_f32(x[i], u_cut)
+  }
+}
+
+@export
+@pure
+fn jewels_kulisch92_dot(a: f64[4], b: f64[4], out: f64[1]) -> void {
+  out[0] = kulisch92_dot_f64(a, b, 4)
+}
+
+@export
+@pure
+fn jewels_m61_verify(y: i64[4], mat_a: i64[16], x: i64[4], out_ok: i32[1]) -> void {
+  out_ok[0] = freivalds_matvec_m61(y, mat_a, x, 4, 4, u64(0))
+}

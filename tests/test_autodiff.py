@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Reverse-mode autodiff gradcheck (issue #9): lib/autodiff.xl vs finite differences.
 
 The C driver builds the analytic gradient by recording a scalar loss on the XL
@@ -32,6 +32,7 @@ except ImportError:  # pragma: no cover - numpy is the optional second opinion
 EXPORTS = {
     "tape_init", "ad_leaf", "ad_add", "ad_mul", "ad_matmul", "ad_sum",
     "ad_relu", "ad_softmax", "ad_silu", "ad_spear_silu", "ad_spear_sigmoid",
+    "ad_add_row", "ad_scale", "ad_rmsnorm", "ad_cross_entropy",
     "ad_backward", "ad_value", "ad_grad",
 }
 
@@ -338,7 +339,7 @@ class TestAutodiff(unittest.TestCase):
         # the manifest covers the whole module graph: tensor's 23 exports plus ours
         names = {m["name"] for m in manifest}
         self.assertLessEqual(EXPORTS, names)
-        self.assertEqual(37, len(names))
+        self.assertEqual(41, len(names))
         with tempfile.TemporaryDirectory() as d:
             c = os.path.join(d, "autodiff.c")
             drv = os.path.join(d, "main.c")

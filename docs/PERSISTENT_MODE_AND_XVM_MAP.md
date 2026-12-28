@@ -2,7 +2,7 @@
 
 Ce document référence :
 1. Les **Top 10 primitives natives XL Persistent Mode** (exécutées par deadline temporelle, sans plafond d’effort fixe).
-2. La **Carte XVM complète** (`XVM v1` → `XVM v5` + 3 VM/noyaux adjacents).
+2. La **Carte XVM complète** (`XVM v1` → `XVM v6 + XVM-CERT` + 3 VM/noyaux adjacents).
 3. La **matrice d’extension XVM** dans le reste de l’écosystème `bahira/*`.
 
 ---
@@ -30,7 +30,7 @@ Sources :
 
 ---
 
-## 2. Carte XVM complète (`XVM v1` → `XVM v5` + projets adjacents)
+## 2. Carte XVM complète (`XVM v1` → `XVM v6 + XVM-CERT` + projets adjacents)
 
 | Génération | Repo / Modules | Mécanisme réel | Budget / Garanties | Limite / Scope |
 | :--- | :--- | :--- | :--- | :--- |
@@ -39,6 +39,7 @@ Sources :
 | **`XVM v3`** | `bahira/xeno` (upstream) / `bahira/xeno-osfs` (`osfs/libxenofs.c`, `osfs/win/xenofs_win.c`) | VFS compressé transparent (`LD_PRELOAD` `PROT_NONE`/`SIGSEGV` + `FALLOC_FL_PUNCH_HOLE` sur Linux ; IAT Win32 sur Windows) | FIFO / LFU / aging-LFU memfd window ; piège `EIO`/`SIGBUS` sur corruption | Transparent POSIX/Win32 ; ~13× plus lent que `mmap` chaud sur petite banque 36 MiB / fenêtre 2 MiB |
 | **`XVM v4`** | `bahira/xeno-osfs` (`osfs/vm/{xvm.h,xvm.c,xvm_cli.c,xvm_kernels.xl,xvm_kernels.c}`) | VM bytecode tensorielle (8 opcodes : `NOP`, `RMSNORM`, `GEMV_BF16`, `ACT`, `SWIGLU`, `ADD`, `SOFTMAX_ARGMAX`, `HALT`) + tile-skip Cauchy-Schwarz `XVMI` | Exécute des banques `.xeno` (`XNF2`) > RAM via `XENO-OS` | Mode `spear_fast` = ReLU décalés / rationnelle non bornée (`spear_fast != xl_exact`) |
 | **`XVM v5`** | `bahira/xeno-lang` (`tests/persistent_engine.xl`, `tools/persistent_runner.py`) | `XVMPersistentArena` pour runs Persistent Mode : slabs `zlib` + `SHA-256` + `xl_persistent_xvm_arena_evict_i32` | `max_slots` + `ram_budget_bytes` ; champion `pinned` protégé | Checkpoints d’optimisation JSON/Python |
+| **`XVM v6 + XVM-CERT`** | `bahira/xeno-osfs` (`tests/test_xvm_v6_cert.c`, `xvm.h`) + `bahira/xeno-lang` (`tests/xvm6_xolap_kernels.xl`) | `XBT1` BF16 sans dépaquetage, `TCQ8` Hadamard-128 trellis (2.375 bpp), `Q4-SPEAR` (4.25 bpp), SuperPage Cauchy-Schwarz `xvm6_superpage_skip_i32`, `XOLAP` zone-map pruning, guérison Lazarus-ECC (1–4 octets) et reçu Merkle SHA-256 + Freivalds `F_{2^61-1}` | Rejet contrôle négatif 5 octets (`rc == -5`) et altération 1 bit | Suite de référence C/XL (`test_xvm_v6_cert.c` / `tests/test_xvm6_xolap.py`) |
 
 ### Projets VM / bare-metal adjacents (non « XVM »)
 - **`bahira/SpearVM` (`SPUR-64`)** : VM bytecode à registres + JIT W^X x86-64 (`src/spur_posix.c`) + maths SIMD.

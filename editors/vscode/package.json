@@ -2,7 +2,7 @@
   "name": "xl-lang",
   "displayName": "XL (Xeno-AI Language)",
   "description": "Syntax highlighting and xl-lsp v3 language server integration for XL (.xl).",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "publisher": "bahira",
   "license": "MIT",
   "engines": {
@@ -19,6 +19,9 @@
     "onLanguage:xl"
   ],
   "main": "./extension.js",
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
   "contributes": {
     "languages": [
       {
@@ -35,9 +38,36 @@
         "path": "./syntaxes/xl.tmLanguage.json"
       }
     ],
+    "commands": [
+      {
+        "command": "xl.check",
+        "title": "XL: Check"
+      },
+      {
+        "command": "xl.build",
+        "title": "XL: Build"
+      },
+      {
+        "command": "xl.run",
+        "title": "XL: Run"
+      },
+      {
+        "command": "xl.test",
+        "title": "XL: Check Properties (Test)"
+      },
+      {
+        "command": "xl.facts",
+        "title": "XL: Emit Compiler Facts"
+      }
+    ],
     "configuration": {
       "title": "XL Language",
       "properties": {
+        "xl.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the xl-lsp language server."
+        },
         "xl.lsp.command": {
           "type": "string",
           "default": "xl-lsp",
@@ -50,6 +80,17 @@
             "type": "string"
           },
           "description": "Extra CLI arguments passed to xl-lsp."
+        },
+        "xl.lsp.trace.server": {
+          "type": "string",
+          "enum": ["off", "messages", "verbose"],
+          "default": "off",
+          "description": "Trace communication between VS Code and xl-lsp."
+        },
+        "xl.compiler.command": {
+          "type": "string",
+          "default": "xlc",
+          "description": "Path or command name for the xlc compiler executable."
         }
       }
     }

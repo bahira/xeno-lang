@@ -83,3 +83,68 @@ fn xeno_unpack(out: f32[N], enc: u8[ENC_N]) -> void {
     }
   }
 }
+
+// ------------------------------------------------------- dynamic-shape exports
+
+@export
+fn bf16_pack_dyn(out: u16[n], x: f32[n], n: usize) -> void {
+  for i in 0..n { out[i] = u16(bf16_rne(x[i])) }
+}
+
+@export
+fn bf16_unpack_dyn(out: f32[n], q: u16[n], n: usize) -> void {
+  for i in 0..n { out[i] = from_bits_f32(u32(q[i]) << 16) }
+}
+
+@export
+fn xeno_pack_dyn(enc: u8[enc_n], x: f32[n], n: usize, enc_n: usize) -> bool {
+  if (n % B) != 0 || (enc_n % (B + 1)) != 0 || (enc_n / (B + 1)) != (n / B) {
+    return false
+  }
+  let nb: usize = n / B
+  for blk in 0..nb {
+    let base: usize = blk * B
+    let eb: usize = blk * (B + 1)
+    let emax: u32 = 0
+    let bfs: u32[B]
+    for j in 0..B {
+      let bf: u32 = bf16_rne(x[base + j])
+      bfs[j] = bf
+      let e: u32 = (bf >> 7) & 0xFF
+      if e > emax { emax = e }
+    }
+    enc[eb] = u8(emax)
+    for j in 0..B {
+      let bf: u32 = bfs[j]
+      let s: u32 = bf >> 15
+      let e: u32 = (bf >> 7) & 0xFF
+      let d: u32 = emax > e ? emax - e : 0
+      let dd: u32 = d > 7 ? 7 : d
+      let m: u32 = (bf & 0x7F) >> 3
+      enc[eb + 1 + j] = u8((s << 7) | (dd << 4) | m)
+    }
+  }
+  return true
+}
+
+@export
+fn xeno_unpack_dyn(out: f32[n], enc: u8[enc_n], n: usize, enc_n: usize) -> bool {
+  if (n % B) != 0 || (enc_n % (B + 1)) != 0 || (enc_n / (B + 1)) != (n / B) {
+    return false
+  }
+  let nb: usize = n / B
+  for blk in 0..nb {
+    let base: usize = blk * B
+    let eb: usize = blk * (B + 1)
+    let es: u32 = u32(enc[eb])
+    for j in 0..B {
+      let c: u32 = u32(enc[eb + 1 + j])
+      let s: u32 = c >> 7
+      let dd: u32 = (c >> 4) & 7
+      let m: u32 = ((c & 15) << 3) | 4
+      let e: u32 = es > dd ? es - dd : 0
+      out[base + j] = es == 0 ? from_bits_f32(s << 31) : from_bits_f32((s << 31) | (e << 23) | (m << 16))
+    }
+  }
+  return true
+}

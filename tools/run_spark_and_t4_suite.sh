@@ -4,7 +4,7 @@
 #   1. bahira/xeno-lang (main): verify_suite.py, test_blood_synergies.py, CUDA codegen & reduce2pass
 #   2. bahira/xeno-osfs (main): test_xvm_v6_hardening.c (--wrap=malloc), xvm_v6_dgx_spark.cu
 #   3. bahira/xeno-video (main): test_lazarus_hardening.c (--wrap=malloc), test_lazarus.c
-#   4. bahira/TensorFold (sync/upstream-blood-hardening): zig fmt, test-model-check-host, test-prop-host
+#   4. bahira/TensorFold (main, override with --tf-branch): zig fmt, test-model-check-host, test-prop-host
 #      (+ optional -Dgpu=spark server build on sm_121 DGX Spark only)
 set -euo pipefail
 
@@ -13,6 +13,7 @@ LOCAL_ROOT=""
 CPU_ONLY=0
 SKIP_ZIG=0
 BUILD_SPARK_SERVER=0
+TF_BRANCH="main"
 RECEIPT_PATH="/tmp/xeno_hw_verify_receipt.json"
 
 while [ $# -gt 0 ]; do
@@ -22,6 +23,7 @@ while [ $# -gt 0 ]; do
         --cpu-only) CPU_ONLY=1; shift ;;
         --skip-zig) SKIP_ZIG=1; shift ;;
         --build-spark-server) BUILD_SPARK_SERVER=1; shift ;;
+        --tf-branch) TF_BRANCH="$2"; shift 2 ;;
         --receipt) RECEIPT_PATH="$2"; shift 2 ;;
         -h|--help)
             sed -n '2,9p' "$0"
@@ -83,7 +85,7 @@ else
     clone_repo "bahira/xeno-osfs" "main" "$WORKDIR/xeno-osfs"
     clone_repo "bahira/xeno-video" "main" "$WORKDIR/xeno-video"
     if [ "$SKIP_ZIG" -eq 0 ]; then
-        clone_repo "bahira/TensorFold" "sync/upstream-blood-hardening" "$WORKDIR/TensorFold"
+        clone_repo "bahira/TensorFold" "$TF_BRANCH" "$WORKDIR/TensorFold"
     fi
     XL_DIR="$WORKDIR/xeno-lang"
     OSFS_DIR="$WORKDIR/xeno-osfs"
@@ -229,7 +231,7 @@ fi
 
 mkdir -p "$(dirname "$RECEIPT_PATH")"
 python3 - <<PY
-import datetime, json
+import datetime, hashlib, json
 receipt = {
     "suite": "xeno-tensorfold-spark-t4-hardware-verify",
     "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -257,6 +259,8 @@ receipt = {
         "tensorfold_spark_server_build": "$TF_SPARK_BUILD_STATUS",
     },
 }
+canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode("utf-8")
+receipt["receipt_sha256"] = hashlib.sha256(canonical).hexdigest()
 with open("$RECEIPT_PATH", "w", encoding="utf-8") as fh:
     json.dump(receipt, fh, indent=2)
     fh.write("\n")

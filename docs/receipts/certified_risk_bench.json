@@ -53,10 +53,10 @@
     "rounds": 5,
     "xl_iters_per_round": 200,
     "py_iters_per_round": 20,
-    "python_median_us": 1570.67,
-    "xl_c99_median_us": 20.63,
-    "speedup_vs_python": 76.1,
-    "xl_throughput_rows_per_s": 49645115
+    "python_median_us": 1573.49,
+    "xl_c99_median_us": 21.58,
+    "speedup_vs_python": 72.9,
+    "xl_throughput_rows_per_s": 47454895
   },
   "multi_target": {
     "cuda_ok": true,
@@ -67,5 +67,6 @@
     "wasm_bin_bytes": 2208,
     "wasm_bin_imports": 0
   },
-  "xl_manifest_sha256": "6d977fd82f42356583f5f0ce5b2ea6376cf823b99dbd42bd017b5d3e6a8b85c0"
+  "xl_manifest_sha256": "6d977fd82f42356583f5f0ce5b2ea6376cf823b99dbd42bd017b5d3e6a8b85c0",
+  "receipt_sha256": "f5c2ffbb9e5b17cbee2b497858e5bb25246a0ced423ec25d154291e34e469865"
 }

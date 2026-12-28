@@ -180,7 +180,7 @@ def test_xlc_cli_run_check_info_cert_and_imports():
         ri = subprocess.run([sys.executable, str(ROOT / "xlc.py"), "info"], capture_output=True, text=True)
         assert ri.returncode == 0
         info = json.loads(ri.stdout)
-        assert info["version"] == "2.0.0"
+        assert info["version"] == xlc.__version__
 
         # xlc run
         prog = tdir / "hello.xl"

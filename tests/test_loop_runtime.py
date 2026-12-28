@@ -88,9 +88,10 @@ def test_manifest_zero_warnings_and_no_f_suffix_in_f64(kernels: LoopRuntimeKerne
         stdout=subprocess.DEVNULL,
     )
     c_src = c_path.read_text(encoding="utf-8")
-    # Ensure no f-suffix float literals leak into f64 kernels.
-    assert "0.0f" not in c_src
-    assert "1.0f" not in c_src
+    kernel_body = c_src[c_src.index("XL_EXPORT "):]
+    # Ensure no f-suffix float literals leak into f64 kernels (ignore SIMD_PREAMBLE f32 helpers).
+    assert "0.0f" not in kernel_body
+    assert "1.0f" not in kernel_body
     cc = shutil.which("gcc") or shutil.which("clang") or "gcc"
     res = subprocess.run(
         [

@@ -37,8 +37,12 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if (REPO_ROOT / "xlc.py").is_file() and str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+import xlc  # noqa: E402
+
 RUNTIME_DIR = REPO_ROOT / "runtime"
-XL_SOURCE = REPO_ROOT / "tests" / "loop_runtime.xl"
+XL_SOURCE = xlc.find_lib_dir() / "loop_runtime.xl"
 XLC_PATH = REPO_ROOT / "xlc.py"
 
 XENO_ABI_TAG = "0x00040101u"

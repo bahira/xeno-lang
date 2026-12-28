@@ -414,7 +414,7 @@ int main(void) {
     float a[3] = {1, 2, 3}, b[3];
     xl_rt_copy_f32(b, a, 3);
     printf("%s %u %f\n", xl_version_string(), xl_version(), b[2]);
-    return (xl_version() == XL_VERSION && XL_VERSION_MAJOR == 1 && b[2] == 3.0f) ? 0 : 1;
+    return (xl_version() == XL_VERSION && XL_VERSION_MAJOR == 2 && b[2] == 3.0f) ? 0 : 1;
 }
 '''
         with tempfile.TemporaryDirectory() as d:

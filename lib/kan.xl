@@ -6,7 +6,9 @@
 const KAN_BINS: usize = 256
 
 fn kan_lut256_eval(lut: f32[256], x: f32, lo: f32, inv_step: f32) -> f32 {
-  let pos: f32 = clamp((x - lo) * inv_step, 0.0, 255.0)
+  let raw: f32 = (x - lo) * inv_step
+  if (bits_f32(raw) & 0x7FFFFFFF) > 0x7F800000 { return raw }
+  let pos: f32 = clamp(raw, 0.0, 255.0)
   let idx: usize = usize(pos)
   let next: usize = idx < 255 ? idx + 1 : 255
   let frac: f32 = pos - f32(idx)
@@ -31,10 +33,15 @@ fn kan_cubic_horner_f32(
   lo: f32, inv_step: f32
 ) -> void {
   for i in 0..256 {
-    let pos: f32 = clamp((x[i] - lo) * inv_step, 0.0, 63.9999)
-    let seg: usize = usize(pos)
-    let s: usize = seg < 64 ? seg : 63
-    let t: f32 = pos - f32(s)
-    out[i] = ((c3[s] * t + c2[s]) * t + c1[s]) * t + c0[s]
+    let raw: f32 = (x[i] - lo) * inv_step
+    if (bits_f32(raw) & 0x7FFFFFFF) > 0x7F800000 {
+      out[i] = raw
+    } else {
+      let pos: f32 = clamp(raw, 0.0, 63.9999)
+      let seg: usize = usize(pos)
+      let s: usize = seg < 64 ? seg : 63
+      let t: f32 = pos - f32(s)
+      out[i] = ((c3[s] * t + c2[s]) * t + c1[s]) * t + c0[s]
+    }
   }
 }

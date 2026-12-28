@@ -141,9 +141,10 @@ from xlc_core.ast_nodes import (
     walk_stmts,
 )
 from xlc_core.cli import main as _cli_main, render_error
+from xlc_core.parser import parse_all
 from xlc_core.wasm import _read_uleb128
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 manifest_entries = _manifest_entries
 validate_program_certs = _validate_program_certs
@@ -296,6 +297,7 @@ def load_modules(
     sources: dict[str, str],
     *,
     include_dirs: Optional[list[str]] = None,
+    parse_errors: Optional[list[XLError]] = None,
 ) -> Program:
     """Parse `root` and everything it imports, dependencies first.
 
@@ -303,6 +305,10 @@ def load_modules(
       1. the importing file's directory
       2. each directory in `include_dirs`
       3. the XL stdlib directory (`find_lib_dir()`)
+
+    When `parse_errors` is passed (a list), `Parser.parse_all()` is used so
+    syntax errors are collected into `parse_errors` while valid sibling
+    declarations continue to load.
     """
     decls: list[Any] = []
     done: set[str] = set()
@@ -311,19 +317,41 @@ def load_modules(
     if lib_dir not in search_extra:
         search_extra.append(lib_dir)
 
-    def _resolve_import(importer_path: str, name: str) -> str:
+    def _resolve_import(importer_path: str, name: str) -> tuple[str, list[str]]:
         rel = name + ".xl"
-        candidates = [os.path.normpath(os.path.join(os.path.dirname(importer_path), rel))]
+        importer_key = os.path.normcase(os.path.abspath(importer_path))
+        candidates: list[str] = []
+        seen_keys: set[str] = set()
+
+        def _add_candidate(p: str) -> None:
+            norm = os.path.normpath(p)
+            k = os.path.normcase(os.path.abspath(norm))
+            if k not in seen_keys:
+                seen_keys.add(k)
+                candidates.append(norm)
+
+        _add_candidate(os.path.join(os.path.dirname(importer_path), rel))
         for d in search_extra:
-            cand = os.path.normpath(os.path.join(d, rel))
-            if cand not in candidates:
-                candidates.append(cand)
+            _add_candidate(os.path.join(d, rel))
+
+        self_match: Optional[str] = None
         for cand in candidates:
             if os.path.isfile(cand):
-                return cand
-        return candidates[0]
+                if os.path.normcase(os.path.abspath(cand)) == importer_key:
+                    if self_match is None:
+                        self_match = cand
+                    continue
+                return cand, candidates
+        if self_match is not None:
+            return self_match, candidates
+        return candidates[0], candidates
 
-    def visit(path: str, imp: Optional[Import], stack: list[tuple[str, str]]) -> None:
+    def visit(
+        path: str,
+        imp: Optional[Import],
+        stack: list[tuple[str, str]],
+        searched: Optional[list[str]] = None,
+    ) -> None:
         key = os.path.normcase(os.path.abspath(path))
         if key in done:
             return
@@ -349,26 +377,42 @@ def load_modules(
         except FileNotFoundError:
             if imp is None:
                 raise
+            searched_str = ", ".join(searched) if searched else path
             raise XLError(
-                f"cannot import {imp.name!r}: {path} not found",
+                f"cannot import {imp.name!r}: not found (searched: {searched_str})",
                 imp.line,
                 imp.col,
                 imp.file,
             ) from None
         sources[path] = src
-        try:
-            prog = Parser(lex(src), file=path).parse()
-        except XLError as ex:
-            if ex.file is None:
-                ex.file = path
-            raise
+        if parse_errors is not None:
+            try:
+                toks = lex(src)
+            except XLError as ex:
+                if ex.file is None:
+                    ex.file = path
+                parse_errors.append(ex)
+                prog = Program([])
+            else:
+                prog, perrs = Parser(toks, file=path).parse_all()
+                for ex in perrs:
+                    if ex.file is None:
+                        ex.file = path
+                    parse_errors.append(ex)
+        else:
+            try:
+                prog = Parser(lex(src), file=path).parse()
+            except XLError as ex:
+                if ex.file is None:
+                    ex.file = path
+                raise
         for d in prog.decls:
             d.file = path
         stack.append((key, path))
         for d in prog.decls:
             if isinstance(d, Import):
-                target = _resolve_import(path, d.name)
-                visit(target, d, stack)
+                target, candidates = _resolve_import(path, d.name)
+                visit(target, d, stack, searched=candidates)
         stack.pop()
         done.add(key)
         decls.extend(d for d in prog.decls if not isinstance(d, Import))

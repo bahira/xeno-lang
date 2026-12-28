@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="XL v2.0.0 compiler: dynamic shapes, xlc build (python/js/c), Algebraic Jewels (Mersenne-61 Freivalds, Kulisch92/32, Welford-Bucket, Valuation RBF, Hist-LSE), Ed25519 @certified Bernstein proofs, 52/63 GPU parallelism, xl_lsp v3, and 0-import WASM32 Studio.">
-  <title>XL v2.0.0 — AI-Native Language Compiling to C99, AVX-512, WASM32 &amp; CUDA</title>
+  <meta name="description" content="XL v2.1.0 compiler: dynamic shapes, xlc build/fmt/bench/test, 70/79 SIMD kernels, Algebraic Jewels (Mersenne-61 Freivalds, Kulisch92/32, Welford-Bucket, Valuation RBF, Hist-LSE), Ed25519 @certified Bernstein proofs, 52/63 GPU parallelism, xl_lsp Phase 2, and 0-import WASM32 Studio.">
+  <title>XL v2.1.0 — AI-Native Language Compiling to C99, AVX-512, WASM32 &amp; CUDA</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
 :root {
@@ -410,7 +410,7 @@ footer a { color: var(--text-muted); }
   <main class="wrap" id="top">
     
 <section class="hero" style="margin-top:0">
-  <div class="eyebrow">XL v2.0.0 &middot; AI-Native Compiler &middot; C99 / AVX-512F+FMA / WASM32 / CUDA 2D / WGSL</div>
+  <div class="eyebrow">XL v2.1.0 &middot; AI-Native Compiler &middot; C99 / AVX-512F+FMA / WASM32 / CUDA 2D / WGSL</div>
   <h1>Compile Static &amp; Dynamic <span class="grad">AI Kernels</span> to Fast C99 &amp; Silicon</h1>
   <p class="hero-sub">
     79-kernel parity suite, dynamic shapes (<code>f32[n]</code>, <code>f32[m][n]</code>), <code>xlc build --target python|js|c</code>,
@@ -419,10 +419,17 @@ footer a { color: var(--text-muted); }
   </p>
   <div class="cta-row">
     <a class="btn btn-primary" href="playground.html">Live WASM Studio</a>
-    <a class="btn" href="https://pypi.org/project/xl-lang/">PyPI: xl-lang (2.0.0)</a>
+    <a class="btn" href="https://pypi.org/project/xl-lang/">PyPI: xl-lang (2.1.0)</a>
     <a class="btn" href="xeno-stack.html">XENO Stack</a>
     <a class="btn" href="monetization_showcase.html">Services &amp; B2B</a>
     <a class="btn" href="https://doi.org/10.5281/zenodo.25120894">DOI 25120894</a>
+  </div>
+  <div class="sec-nav" aria-label="Documentation">
+    <a href="https://github.com/bahira/xeno-lang/blob/main/docs/CLI.md">CLI Reference</a>
+    <a href="https://github.com/bahira/xeno-lang/blob/main/docs/API.md">API &amp; Stdlib</a>
+    <a href="https://github.com/bahira/xeno-lang/blob/main/docs/LANGUAGE.md">Language Spec</a>
+    <a href="https://github.com/bahira/xeno-lang/blob/main/docs/LSP.md">LSP &amp; VS Code</a>
+    <a href="https://github.com/bahira/xeno-lang/blob/main/docs/ci/ci_results_run50812888165_e842e85.md">CI Run 50812888165</a>
   </div>
   <div class="cmd-bar">
     <span>pip install xl-lang</span>
@@ -431,7 +438,7 @@ footer a { color: var(--text-muted); }
   <div class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">Python Test Suite</div>
-      <div class="kpi-val c2">275 passed</div>
+      <div class="kpi-val c2">408 passed</div>
       <div class="kpi-note"><code>verify_codex 31/31</code> &middot; <code>wasm32</code> 0-import gate</div>
     </div>
     <div class="kpi">
@@ -445,9 +452,9 @@ footer a { color: var(--text-muted); }
       <div class="kpi-note">Geomean vs C equal-flags (<code>top_k 5.02&times;</code>, honest losses shown)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">79-Kernel Suite</div>
-      <div class="kpi-val cw">5.66&times; / 1.60&times;</div>
-      <div class="kpi-note">vs C <code>-O2</code> (77/79) / vs C equal-flags (47/79)</div>
+      <div class="kpi-label">79-Kernel Suite (CI)</div>
+      <div class="kpi-val cw">4.98&times; / 1.59&times;</div>
+      <div class="kpi-note">Run <a href="https://github.com/bahira/xeno-lang/blob/main/docs/ci/ci_results_run50812888165_e842e85.md"><code>50812888165</code></a> (<code>e842e85</code>): vs <code>-O2</code> (76/79) / equal-flags (54/79). Xeon <code>f7992cc</code>: 5.66&times;/1.60&times;; local v2.0: 5.47&times;/2.31&times;.</div>
     </div>
   </div>
 </section>
@@ -469,22 +476,22 @@ footer a { color: var(--text-muted); }
 </section>
 
 <section id="features">
-  <h2>New in v1.4.2 + Clean-Room Hardening</h2>
+  <h2>New in v2.1.0 + PR #60 Verification</h2>
   <div class="grid-3">
     <div class="card">
-      <h3>M3 &middot; XL-TERNLOG</h3>
-      <p>Runtime-dispatched AVX-512 <code>vpternlogd</code> (256/256 <code>imm8</code> PASS), CUDA PTX <code>lop3.b32</code> (<code>__CUDA_ARCH__ &gt;= 500</code>, built by <code>nvcc sm_75</code> CI), and WGSL bitwise helper.</p>
-      <span class="pill ok">116.43 GS/s &middot; 22.51 ms</span>
+      <h3><code>xlc_core</code>, Capabilities &amp; <code>@prop</code></h3>
+      <p>Modular <code>xlc_core/</code> compiler, dynamic shapes (<code>f32[n]</code>, <code>f32[m][n]</code>), <code>xlc build|run|check|test|fmt|bench|cert|info</code>, <code>--facts</code> signed <code>xlc.facts.v1</code> receipts, <code>@no_alloc</code>/<code>@no_io</code>, and array <code>@prop</code> shrinking.</p>
+      <span class="pill ok">PR #60 merged (e00793b)</span>
     </div>
     <div class="card">
-      <h3>M10 &middot; XPv4-ADAPTIVE</h3>
-      <p>Shared header <code>xl_v04_bucket_xpv4.h</code> (MD5 <code>10b5527a...</code> identical across <code>xeno</code>, <code>xeno-lang</code>, <code>SpearVM</code>): needles <code>20.5&times;&ndash;43.0&times;</code>, Gaussian/uniform recovered to <code>0.84&times;&ndash;0.96&times;</code>.</p>
-      <span class="pill info">ABI 0x00040101u</span>
+      <h3>Algebraic Jewels &amp; <code>@certified</code></h3>
+      <p>Mersenne-61 Freivalds, zero-malloc Kulisch92/32 &amp; Welford-Bucket, 0-mul Valuation RBF, Hist-LSE, sign-safe box bounds, and RFC 8032 Ed25519 Bernstein proofs across C99, live WASM32 Studio, CUDA, and WGSL.</p>
+      <span class="pill info">ABI 0x00040101u &middot; 0-import WASM</span>
     </div>
     <div class="card">
-      <h3>Bonus Compilers &amp; Wheel</h3>
-      <p><code>lib/kan.xl</code>, <code>tools/xl_to_pdf_type4.py</code>, and <code>tools/xl_gsub_compiler.py</code> (888 B <code>.otf</code>, 103 551 inputs/s). Packaged with <code>xenopy.py</code>, <code>xpv4py.py</code>, <code>build_libxl.py</code>.</p>
-      <span class="pill purp">PR #48 merged (f58e013)</span>
+      <h3>M3/M10 Foundation &amp; Tooling</h3>
+      <p><code>XL-TERNLOG</code> (<code>vpternlogd</code> 116.43 GS/s, PTX <code>lop3.b32</code>), <code>xl_v04_bucket_xpv4.h</code> (MD5 <code>10b5527a...</code> across 3 repos), bundled <code>lib/*.xl</code> runtime &amp; ML stdlib, <code>xl_lsp</code> (semantic tokens, inlay hints, folding, workspace symbols), and <code>editors/vscode/</code>.</p>
+      <span class="pill purp">52/63 GPU void parallelism</span>
     </div>
   </div>
 </section>
@@ -516,7 +523,7 @@ footer a { color: var(--text-muted); }
 </section>
 
     <footer>
-      <div><strong>XL · xeno-lang</strong> &middot; Updated <code>2026-12-26</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
+      <div><strong>XL · xeno-lang</strong> &middot; Updated <code>2026-12-28</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
       <div>
         <a href="https://github.com/bahira/xeno-lang">Source on GitHub</a>
         &middot; <a href="monetization_showcase.html">Services &amp; B2B</a>
@@ -582,14 +589,14 @@ footer a { color: var(--text-muted); }
       ]
     },
     suite: {
-      note: 'Full 79-kernel archived suite (f7992cc, GCC 13.3, 3 rounds, median spread 7%). CI values in parentheses.',
+      note: '79-kernel suite: CI run 50812888165 (e842e85, GCC 15.2) = 4.98× vs -O2 (76/79), 1.59× equal-flags (54/79). Archived Xeon f7992cc (3 rounds, 7% spread) = 5.66× / 1.60×. Local v2.0.0 = 5.47× / 2.31×.',
       max: 5.66,
       rows: [
-        ['vs C -O2 (77/79 wins)', 5.66, '5.66× (CI 4.98×)', ''],
-        ['vs C -fno-tree-vectorize', 5.21, '5.21×', ''],
-        ['vs C equal-flags (47/79)', 1.60, '1.60× (CI 1.59×)', 'info'],
-        ['vs C++ (51/79)', 1.59, '1.59×', 'info'],
-        ['vs AVX2 asm (2/3)', 1.05, '1.05×', 'purp'],
+        ['vs C -O2 (CI 76/79)', 4.98, '4.98× (Xeon 5.66×)', ''],
+        ['vs C -fno-tree-vectorize', 5.21, '5.21× (Xeon)', ''],
+        ['vs C equal-flags (CI 54/79)', 1.59, '1.59× (Xeon 1.60×)', 'info'],
+        ['vs C++ (CI 49/79)', 1.59, '1.59×', 'info'],
+        ['vs AVX2 asm (CI 2/3)', 1.02, '1.02× (Xeon 1.05×)', 'purp'],
       ]
     },
     ternlog: {

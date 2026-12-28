@@ -340,6 +340,8 @@ class ConstDecl:
     name: str
     type_ref: TypeRef
     expr: Node
+    name_line: int = 0
+    name_col: int = 0
 
 
 @dataclass
@@ -353,6 +355,8 @@ class StructDecl:
     soa: bool = False
     soa_align: int = 0
     soa_rows: int = 0
+    name_line: int = 0
+    name_col: int = 0
 
 
 @dataclass
@@ -370,6 +374,8 @@ class Fn:
     body: Block
     extern: bool = False
     generics: list[str] = field(default_factory=list)
+    name_line: int = 0
+    name_col: int = 0
 
 
 @dataclass

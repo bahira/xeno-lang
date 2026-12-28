@@ -1,0 +1,109 @@
+// Reusable dynamic-shape neural-network primitives in XL (v2.1 stdlib).
+//
+// All entry points take runtime shapes via read-only usize parameters and
+// use f64 accumulation for reductions so results remain stable under both
+// strict IEEE-754 and -ffast-math builds.
+
+@export
+fn rmsnorm_f32(out: f32[n], x: f32[n], w: f32[n], n: usize, eps: f32) -> void {
+  if n == 0 { return }
+  let ss: f64 = 0.0
+  for i in 0..n {
+    let v: f64 = f64(x[i])
+    ss += v * v
+  }
+  let inv: f32 = f32(1.0 / sqrt(ss / f64(n) + f64(eps)))
+  for i in 0..n { out[i] = x[i] * inv * w[i] }
+}
+
+@export
+fn layernorm_f32(out: f32[n], x: f32[n], gamma: f32[n], beta: f32[n], n: usize, eps: f32) -> void {
+  if n == 0 { return }
+  let sum: f64 = 0.0
+  for i in 0..n { sum += f64(x[i]) }
+  let mean: f64 = sum / f64(n)
+  let vsum: f64 = 0.0
+  for i in 0..n {
+    let d: f64 = f64(x[i]) - mean
+    vsum += d * d
+  }
+  let inv: f64 = 1.0 / sqrt(vsum / f64(n) + f64(eps))
+  for i in 0..n {
+    out[i] = f32((f64(x[i]) - mean) * inv) * gamma[i] + beta[i]
+  }
+}
+
+@export
+fn softmax_stable_f32(out: f32[n], x: f32[n], n: usize) -> void {
+  if n == 0 { return }
+  let m: f32 = x[0]
+  for i in 1..n {
+    if x[i] > m { m = x[i] }
+  }
+  let s: f64 = 0.0
+  for i in 0..n {
+    let e: f32 = exp(x[i] - m)
+    out[i] = e
+    s += f64(e)
+  }
+  let inv: f32 = f32(1.0 / s)
+  for i in 0..n { out[i] *= inv }
+}
+
+@export
+fn gelu_f32(out: f32[n], x: f32[n], n: usize) -> void {
+  for i in 0..n {
+    let v: f32 = x[i]
+    out[i] = 0.5 * v * (1.0 + erf(v * 0.7071067811865475))
+  }
+}
+
+@export
+fn swiglu_f32(out: f32[n], gate: f32[n], up: f32[n], n: usize) -> void {
+  for i in 0..n {
+    let g: f32 = gate[i]
+    let s: f32 = 0.0
+    if g >= 0.0 {
+      s = 1.0 / (1.0 + exp(-g))
+    } else {
+      let e: f32 = exp(g)
+      s = e / (1.0 + e)
+    }
+    out[i] = (g * s) * up[i]
+  }
+}
+
+// Rotate-half RoPE per head: pairs channel i with channel i + head_dim / 2.
+// Writes to `out` (non-aliasing with `x`). No-op if d is not divisible by n_heads
+// or base <= 0.
+@export
+fn rope_half_f32(out: f32[d], x: f32[d], d: usize, n_heads: usize, pos: usize, base: f32) -> void {
+  if d == 0 || n_heads == 0 || (d % n_heads) != 0 || base <= 0.0 { return }
+  let hd: usize = d / n_heads
+  let half: usize = hd / 2
+  let log_base: f64 = log(f64(base))
+  for hh in 0..n_heads {
+    let off: usize = hh * hd
+    for i in 0..half {
+      let theta: f64 = f64(pos) * exp(-f64(2 * i) * log_base / f64(hd))
+      let c: f32 = f32(cos(theta))
+      let s: f32 = f32(sin(theta))
+      let a: f32 = x[off + i]
+      let b: f32 = x[off + i + half]
+      out[off + i] = a * c - b * s
+      out[off + i + half] = b * c + a * s
+    }
+    if (hd & 1) != 0 {
+      out[off + hd - 1] = x[off + hd - 1]
+    }
+  }
+}
+
+@export
+fn matvec_f32(out: f32[m], w: f32[m][n], x: f32[n], m: usize, n: usize) -> void {
+  for i in 0..m {
+    let acc: f64 = 0.0
+    for k in 0..n { acc += f64(w[i, k]) * f64(x[k]) }
+    out[i] = f32(acc)
+  }
+}

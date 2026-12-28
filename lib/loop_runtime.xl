@@ -1,0 +1,201 @@
+// lib/loop_runtime.xl — Native Xeno-lang XL Looped-LLM Runtime Kernels
+//
+// Cleanroom XL runtime primitives for depth-sorted looped LLM execution:
+//   1. loop_depth_prefix_active_i32 : count of active batch rows at loop_idx
+//   2. loop_state_ckpt_rows_i64     : O(1) analytical sparse checkpoint row count
+//   3. loop_depth_head_choose_i32   : early-exit depth head threshold selector
+//   4. loop_curriculum_prob_f64     : linear depth curriculum probability ramp
+//   5. loop_rank_override_i32       : deterministic ELR rotating rank override
+//   6. loop_pdl_exclusive_us_f64    : critical-path exclusive time under PDL overlap
+
+@export
+fn loop_depth_prefix_active_i32(depths: i32[64], n: i32, loop_idx: i32) -> i32 {
+  if n <= 0 || loop_idx < 0 {
+    return 0
+  }
+  let limit: i32 = n
+  if limit > 64 {
+    limit = 64
+  }
+  let count: i32 = 0
+  for i in 0..limit {
+    if depths[i] > loop_idx {
+      count = count + 1
+    }
+  }
+  return count
+}
+
+@export
+fn loop_state_ckpt_rows_i64(stride: i64, w: i64, a: i64, b: i64) -> i64 {
+  if b <= a || stride <= 0 || w <= 0 {
+    return 0
+  }
+  let eff_w: i64 = w
+  if eff_w > stride {
+    eff_w = stride
+  }
+  let aa: i64 = a
+  if aa < 0 {
+    aa = 0
+  }
+  if b <= aa {
+    return 0
+  }
+  let gap: i64 = stride - eff_w
+  let rem_b: i64 = (b % stride) - gap
+  if rem_b < 0 {
+    rem_b = 0
+  }
+  let upto_b: i64 = (b / stride) * eff_w + rem_b
+  let rem_a: i64 = (aa % stride) - gap
+  if rem_a < 0 {
+    rem_a = 0
+  }
+  let upto_a: i64 = (aa / stride) * eff_w + rem_a
+  return upto_b - upto_a
+}
+
+@export
+fn loop_depth_head_choose_i32(scores: f64[16], n_scores: i32, k_min: i32, tau: f64) -> i32 {
+  if n_scores <= 0 {
+    return k_min
+  }
+  let limit: i32 = n_scores
+  if limit > 16 {
+    limit = 16
+  }
+  for i in 0..limit {
+    if scores[i] < tau {
+      return k_min + i32(i)
+    }
+  }
+  return k_min + limit
+}
+
+@export
+fn loop_curriculum_prob_f64(step: i32, ramp_steps: i32) -> f64 {
+  let zero: f64 = f64(0)
+  let one: f64 = f64(1)
+  if ramp_steps <= 0 || step >= ramp_steps {
+    return one
+  }
+  if step <= 0 {
+    return zero
+  }
+  return f64(step) / f64(ramp_steps)
+}
+
+@export
+fn loop_rank_override_i32(
+  base_depth: i32,
+  k_override: i32,
+  step: i32,
+  rank: i32,
+  world: i32,
+  frac_num: i32,
+  frac_den: i32
+) -> i32 {
+  if world <= 0 || frac_num <= 0 || frac_den <= 0 {
+    return base_depth
+  }
+  let n_ov64: i64 = (i64(world) * i64(frac_num)) / i64(frac_den)
+  if n_ov64 < 1 {
+    n_ov64 = 1
+  }
+  if n_ov64 > i64(world) {
+    n_ov64 = i64(world)
+  }
+  let n_ov: i32 = i32(n_ov64)
+  let s_mod: i32 = step % world
+  if s_mod < 0 {
+    s_mod = s_mod + world
+  }
+  let r_mod: i32 = rank % world
+  if r_mod < 0 {
+    r_mod = r_mod + world
+  }
+  let shift: i32 = i32((i64(s_mod) * i64(n_ov)) % i64(world))
+  let d: i32 = i32((i64(r_mod) - i64(shift) + i64(world)) % i64(world))
+  if d < n_ov {
+    return k_override
+  }
+  return base_depth
+}
+
+@export
+fn loop_pdl_exclusive_us_f64(starts: f64[64], ends: f64[64], n: i32, idx: i32) -> f64 {
+  let zero: f64 = f64(0)
+  if n <= 0 || idx < 0 || idx >= n || idx >= 64 {
+    return zero
+  }
+  let eff_start: f64 = starts[idx]
+  for j in 0..idx {
+    if ends[j] > eff_start {
+      eff_start = ends[j]
+    }
+  }
+  let diff: f64 = ends[idx] - eff_start
+  if !(diff > zero) {
+    return zero
+  }
+  return diff
+}
+
+@export
+fn loop_depth_prefix_all_i32(depths: i32[64], n: i32, max_loops: i32, out_counts: i32[64]) -> void {
+  let lim_l: i32 = max_loops
+  if lim_l <= 0 {
+    return
+  }
+  if lim_l > 64 {
+    lim_l = 64
+  }
+  let lim_n: i32 = n
+  if lim_n < 0 {
+    lim_n = 0
+  }
+  if lim_n > 64 {
+    lim_n = 64
+  }
+  for li in 0..lim_l {
+    let count: i32 = 0
+    for i in 0..lim_n {
+      if depths[i] > i32(li) {
+        count = count + 1
+      }
+    }
+    out_counts[li] = count
+  }
+}
+
+@export
+fn loop_pdl_exclusive_all_f64(starts: f64[64], ends: f64[64], n: i32, out_excl: f64[64]) -> void {
+  let zero: f64 = f64(0)
+  if n <= 0 {
+    return
+  }
+  let lim_n: i32 = n
+  if lim_n > 64 {
+    lim_n = 64
+  }
+  let running_max_end: f64 = f64(0)
+  let has_end: i32 = 0
+  for i in 0..lim_n {
+    let eff_start: f64 = starts[i]
+    if has_end != 0 && running_max_end > eff_start {
+      eff_start = running_max_end
+    }
+    let diff: f64 = ends[i] - eff_start
+    if !(diff > zero) {
+      out_excl[i] = zero
+    } else {
+      out_excl[i] = diff
+    }
+    let ei: f64 = ends[i]
+    if ei == ei && (has_end == 0 || ei > running_max_end) {
+      running_max_end = ei
+      has_end = 1
+    }
+  }
+}

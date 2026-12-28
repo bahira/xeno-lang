@@ -20,20 +20,87 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install clang and lld for --target js wheel smoke
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
       - name: Build
         run: |
           python -m pip install build
           python -m build
       - name: Check the wheel installs and all console entry points work
+        env:
+          XL_REQUIRE_WASM: "1"
         run: |
           python -m venv /tmp/venv
           /tmp/venv/bin/pip install --no-deps dist/*.whl
           /tmp/venv/bin/xlc --version
           /tmp/venv/bin/xlc-gpu --help
-          /tmp/venv/bin/python -c "import xlc_core, json, tempfile, subprocess; d={'taskId':'smoke','tree':{'o':'sq','c':[{'o':'var','n':'x'}]}}; p=tempfile.NamedTemporaryFile('w',suffix='.json',delete=False); json.dump(d,p); p.close(); subprocess.run(['/tmp/venv/bin/xlc', p.name, '--from-superspear', '-o', p.name+'.c'], check=True); print('xlc_core + superspear smoke: PASS')"
+          /tmp/venv/bin/python -c "import pathlib, xlc_core, json, tempfile, subprocess; assert (pathlib.Path(xlc_core.__file__).parent / 'py.typed').is_file(); d={'taskId':'smoke','tree':{'o':'sq','c':[{'o':'var','n':'x'}]}}; p=tempfile.NamedTemporaryFile('w',suffix='.json',delete=False); json.dump(d,p); p.close(); subprocess.run(['/tmp/venv/bin/xlc', p.name, '--from-superspear', '-o', p.name+'.c'], check=True); print('xlc_core + py.typed + superspear smoke: PASS')"
           test -f /tmp/venv/share/xl/runtime/xl_runtime.h
           test -f /tmp/venv/share/xl/runtime/xl_v04.h
+          test -f /tmp/venv/share/xl/runtime/xl_v04_bucket_xpv4.h
           test -f /tmp/venv/share/xl/lib/xeno.xl
+          test -f /tmp/venv/share/xl/lib/ternlog.xl
+          test -f /tmp/venv/share/xl/lib/kan.xl
+          test -f /tmp/venv/share/xl/lib/nn.xl
+          test -f /tmp/venv/share/xl/lib/quant.xl
+          test -f /tmp/venv/share/xl/lib/persistent_engine.xl
+          test -f /tmp/venv/share/xl/lib/loop_runtime.xl
+          test -f /tmp/venv/share/xl/lib/specializer_gates.xl
+          test -f /tmp/venv/share/xl/lib/dflash_tree.xl
+          test -f /tmp/venv/share/xl/lib/xvm6_xolap_kernels.xl
+          test -f /tmp/venv/share/xl/lib/xenopy.py
+          test -f /tmp/venv/share/xl/lib/xpv4py.py
+          test -f /tmp/venv/share/xl/lib/build_libxl.py
+          test -f /tmp/venv/share/xl/lib/xl.h
+          test -f /tmp/venv/share/xl/lib/xl.c
+          /tmp/venv/bin/python - <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          import tempfile
+          import urllib.parse
+
+          src = """
+          @export
+          fn saxpy(out: f32[n], x: f32[n], y: f32[n], a: f32, n: usize) -> void {
+              for i in 0..n { out[i] = a * x[i] + y[i] }
+          }
+          """
+          with tempfile.TemporaryDirectory() as td:
+              p = pathlib.Path(td) / "demo.xl"
+              p.write_text(src, encoding="utf-8")
+              out_js = pathlib.Path(td) / "js"
+              subprocess.run(["/tmp/venv/bin/xlc", "build", str(p), "--target", "js", "-o", str(out_js)], check=True)
+              mjs_url = "file://" + urllib.parse.quote(str(out_js / "demo.mjs"))
+              code = (
+                  f"import {{ loadModule }} from {json.dumps(mjs_url)};"
+                  "const m = await loadModule();"
+                  "const out = new Float32Array(4);"
+                  "m.saxpy(out, new Float32Array([1,2,3,4]), new Float32Array([10,20,30,40]), 2.0);"
+                  "if (out[0] !== 12 || out[3] !== 48) throw new Error('bad output: ' + Array.from(out));"
+                  "console.log('wheel --target js loadModule smoke: PASS');"
+              )
+              subprocess.run(["node", "--input-type=module", "-e", code], check=True)
+              fmt_p = pathlib.Path(td) / "fmt_demo.xl"
+              fmt_p.write_text("@export\nfn f(x: f32) -> f32 {\nreturn x + 1.0\n}\n", encoding="utf-8")
+              assert subprocess.run(["/tmp/venv/bin/xlc", "fmt", "--check", str(fmt_p)]).returncode == 1
+              subprocess.run(["/tmp/venv/bin/xlc", "fmt", "--write", str(fmt_p)], check=True)
+              subprocess.run(["/tmp/venv/bin/xlc", "fmt", "--check", str(fmt_p)], check=True)
+              bench_p = pathlib.Path(td) / "bench.json"
+              subprocess.run(
+                  ["/tmp/venv/bin/xlc", "bench", str(p), "--fn", "saxpy", "--dim", "n=256", "--warmup", "2", "--iters", "10", "--json", str(bench_p)],
+                  check=True,
+              )
+              bench = json.loads(bench_p.read_text(encoding="utf-8"))
+              assert bench["schema"] == "xlc.bench.v1" and bench.get("receipt_sha256"), bench
+              assert 0 < bench["min_ns"] <= bench["median_ns"] <= bench["p95_ns"], bench
+              print("wheel fmt & bench smoke: PASS")
+          PY
           /tmp/venv/bin/python - <<'PY'
           import json
           import re

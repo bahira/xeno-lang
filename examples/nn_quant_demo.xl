@@ -1,0 +1,77 @@
+// nn_quant_demo.xl - dynamic NN primitives (lib/nn.xl) + quantization (lib/quant.xl).
+// Build and run:  python examples/build.py nn_quant_demo
+import nn
+import quant
+
+@export
+fn run() -> void {
+  let x: f32[8]
+  let w: f32[8]
+  let normed: f32[8]
+  let rot: f32[8]
+  let ff: f32[8]
+  let probs: f32[8]
+
+  for i in 0..8 {
+    x[i] = f32(i) * 0.45 - 1.5
+    w[i] = 1.0 + f32(i) * 0.05
+  }
+
+  rmsnorm_f32(normed, x, w, 8, 1.0e-5)
+  rope_half_f32(rot, normed, 8, 2, 3, 10000.0)
+  swiglu_f32(ff, rot, normed, 8)
+  softmax_stable_f32(probs, ff, 8)
+
+  let psum: f32 = 0.0
+  for i in 0..8 { psum += probs[i] }
+
+  // Pack and unpack through IEEE f16, bf16, symmetric int8, and packed int4.
+  let q16: u16[8]
+  let u16_out: f32[8]
+  f16_pack_f32(q16, ff, 8)
+  f16_unpack_f32(u16_out, q16, 8)
+
+  let qbf: u16[8]
+  let bf_out: f32[8]
+  bf16_pack_f32(qbf, ff, 8)
+  bf16_unpack_f32(bf_out, qbf, 8)
+
+  let q8: i8[8]
+  let u8_out: f32[8]
+  let scale: f32 = 0.02
+  int8_sym_quant_f32(q8, ff, 8, scale)
+  int8_sym_dequant_f32(u8_out, q8, 8, scale)
+
+  let q4_in: i8[8]
+  let q4_packed: u8[4]
+  let q4_out: i8[8]
+  for i in 0..8 { q4_in[i] = i8(i32(i) - 4) }
+  q4_pack_u8(q4_packed, q4_in, 4, 8)
+  q4_unpack_u8(q4_out, q4_packed, 4, 8)
+
+  let f16_err: f32 = 0.0
+  let bf16_err: f32 = 0.0
+  let i8_err: f32 = 0.0
+  let q4_ok: i32 = 1
+  for i in 0..8 {
+    let e16: f32 = fabs(ff[i] - u16_out[i])
+    let ebf: f32 = fabs(ff[i] - bf_out[i])
+    let e8: f32 = fabs(ff[i] - u8_out[i])
+    if e16 > f16_err { f16_err = e16 }
+    if ebf > bf16_err { bf16_err = ebf }
+    if e8 > i8_err { i8_err = e8 }
+    if q4_out[i] != q4_in[i] { q4_ok = 0 }
+  }
+
+  print("nn_quant_demo: softmax_sum=")
+  print(psum)
+  print(" f16_max_err=")
+  print(f16_err)
+  print(" bf16_max_err=")
+  print(bf16_err)
+  print(" int8_max_err=")
+  print(i8_err)
+  print(" q4_ok=")
+  print(q4_ok)
+  newline()
+}

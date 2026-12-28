@@ -4,18 +4,18 @@
  * you the whole API. The static archive (libxl.a) carries only the non-inline
  * entry points declared at the bottom; build it with lib/build_libxl.py.
  *
- * Keep XL_VERSION_* in step with the release (docs/RELEASE_v1.0.md).
+ * Keep XL_VERSION_* in step with xlc.__version__.
  */
 #ifndef XL_H
 #define XL_H
 
 #include "../runtime/xl_runtime.h"
 
-#define XL_VERSION_MAJOR 1
-#define XL_VERSION_MINOR 4
-#define XL_VERSION_PATCH 2
+#define XL_VERSION_MAJOR 2
+#define XL_VERSION_MINOR 1
+#define XL_VERSION_PATCH 0
 #define XL_VERSION ((XL_VERSION_MAJOR << 16) | (XL_VERSION_MINOR << 8) | XL_VERSION_PATCH)
-#define XL_VERSION_STRING "1.4.2"
+#define XL_VERSION_STRING "2.1.0"
 
 unsigned xl_version(void);            /* == XL_VERSION */
 const char *xl_version_string(void);  /* == XL_VERSION_STRING */

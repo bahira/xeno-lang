@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="XL v2.0.0 × Levier-IA — Noyaux IA & calcul numérique certifiés en C99 AVX-512, WASM32 SIMD128 0-import (2,2–8,6 KB), CUDA 2D et WGSL. Formes dynamiques, Ed25519, Algebraic Jewels.">
+  <meta name="description" content="XL v2.0.0 × Levier-IA — Noyaux IA & calcul numérique certifiés en C99 AVX-512, WASM32 SIMD128 0-import (2,2–16,8 KB), CUDA 2D et WGSL. Formes dynamiques, Ed25519, Algebraic Jewels.">
   <title>XL v2.0.0 × Levier-IA — Noyaux IA &amp; Calcul Certifié (B2B)</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
@@ -355,12 +355,12 @@ footer a { color: var(--text-muted); }
       <div class="eyebrow">Ingénierie B2B &middot; C99 AVX-512 &middot; WASM32 0-import &middot; CUDA &middot; Audit EU AI Act / RGPD</div>
       <h1>Noyaux IA &amp; Calcul <span class="grad">Certifiés, Sans Dépendance</span></h1>
       <p class="hero-sub">
-        Une source statique <code>.xl</code> compilée vers <strong>C99</strong> (AVX-512F/AVX2/NEON), <strong>WASM32 SIMD128</strong> autonome (<code>6,5 KB</code>, <code>0</code> import, <code>0</code> malloc), <strong>CUDA</strong> et <strong>WGSL</strong>.
+        Une source statique <code>.xl</code> compilée vers <strong>C99</strong> (AVX-512F/AVX2/NEON), <strong>WASM32 SIMD128</strong> autonome (<code>16,8 KB</code>, <code>0</code> import, <code>0</code> malloc), <strong>CUDA</strong> et <strong>WGSL</strong>.
         Pas de runtime PyTorch/ONNX de 2&nbsp;Go, zéro donnée envoyée vers un GPU cloud, preuves cryptographiques SHA-256 intégrées.
       </p>
       <div class="cta-row">
         <a class="btn btn-primary" href="mailto:romain@levier-ia.fr?subject=Audit%2048h%20XL%20%E2%80%94%20Hot-path%20%2F%20Certification">Demander un audit 48h</a>
-        <a class="btn" href="playground.html">Tester le WASM 6,5 KB live</a>
+        <a class="btn" href="playground.html">Tester le WASM 16,8 KB live</a>
         <a class="btn" href="receipts/certified_risk_bench.json">Voir le receipt JSON</a>
       </div>
 
@@ -377,7 +377,7 @@ footer a { color: var(--text-muted); }
         </div>
         <div class="kpi">
           <div class="kpi-label">WASM32 SIMD128 autonome</div>
-          <div class="kpi-val c3">6 555 B</div>
+          <div class="kpi-val c3">16 822 B</div>
           <div class="kpi-note"><code>imports=0</code> &middot; <code>hot_path_heap_allocs=0</code> &middot; 100&nbsp;% RGPD client-side</div>
         </div>
         <div class="kpi">
@@ -452,10 +452,10 @@ footer a { color: var(--text-muted); }
                 <tr><th>Indicateur</th><th style="text-align:right">Résultat</th></tr>
               </thead>
               <tbody>
-                <tr><td>Latence Pure Python (médiane)</td><td class="num">1 570,67 µs</td></tr>
-                <tr><td>Latence XL C99 (médiane)</td><td class="num"><strong>20,63 µs</strong></td></tr>
-                <tr><td>Accélération vs Python</td><td class="num"><strong>76,1×</strong></td></tr>
-                <tr><td>Débit mesuré</td><td class="num">49 645 115 rows/s</td></tr>
+                <tr><td>Latence Pure Python (médiane)</td><td class="num">1 573,49 µs</td></tr>
+                <tr><td>Latence XL C99 (médiane)</td><td class="num"><strong>21,58 µs</strong></td></tr>
+                <tr><td>Accélération vs Python</td><td class="num"><strong>72,9×</strong></td></tr>
+                <tr><td>Débit mesuré</td><td class="num">47 454 895 rows/s</td></tr>
                 <tr><td>Écart max vs Horner / <code>libm tanh</code></td><td class="num"><code>9.53e-8</code> / <code>3.15e-7</code></td></tr>
                 <tr><td>Parité des décisions</td><td class="num"><strong>1024/1024</strong></td></tr>
                 <tr><td>Rejet d'altération 1-bit SHA-256 / Ed25519</td><td class="num"><strong>PASS</strong></td></tr>

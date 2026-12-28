@@ -570,7 +570,9 @@ def run_benchmark(
             "multi_target": targets,
             "xl_manifest_sha256": hashlib.sha256(man_out.read_bytes()).hexdigest(),
         }
-        return receipt
+        from xlc_core.facts import sign_facts_receipt
+
+        return sign_facts_receipt(receipt)
 
 
 def main() -> int:

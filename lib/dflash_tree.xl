@@ -1,0 +1,133 @@
+// lib/dflash_tree.xl — DFlash speculative-decoding tree attention and
+// LFM3-style causal depthwise 1D convolution over a branching token tree.
+
+const DFLASH_CTX: usize = 16
+const DFLASH_TREE: usize = 16
+const DFLASH_D: usize = 16
+const DFLASH_L_CONV: usize = 4
+const DFLASH_RING: usize = DFLASH_L_CONV - 1
+
+// Two-pass numerically stable softmax attention for each tree node i:
+// attends to all DFLASH_CTX committed KV entries and only tree nodes j where
+// anc_mask[i, j] != 0. Unmasked/sibling/descendant tree nodes are never read.
+@export
+fn dflash_tree_attn_f32(
+  q: f32[DFLASH_TREE][DFLASH_D],
+  k_ctx: f32[DFLASH_CTX][DFLASH_D],
+  v_ctx: f32[DFLASH_CTX][DFLASH_D],
+  k_tree: f32[DFLASH_TREE][DFLASH_D],
+  v_tree: f32[DFLASH_TREE][DFLASH_D],
+  anc_mask: i32[DFLASH_TREE][DFLASH_TREE],
+  inv_sqrt_d: f32,
+  out: f32[DFLASH_TREE][DFLASH_D]
+) -> void {
+  let s_ctx: f32[DFLASH_CTX]
+  let s_tree: f32[DFLASH_TREE]
+  let acc: f32[DFLASH_D]
+
+  for i in 0..DFLASH_TREE {
+    let m: f32 = -3.4028235e38
+
+    // Pass 1a: scores against committed context KV cache.
+    for c in 0..DFLASH_CTX {
+      let dot: f32 = 0.0
+      for d in 0..DFLASH_D {
+        dot += q[i, d] * k_ctx[c, d]
+      }
+      let sc: f32 = dot * inv_sqrt_d
+      s_ctx[c] = sc
+      if c == 0 || sc > m {
+        m = sc
+      }
+    }
+
+    // Pass 1b: scores against ancestor tree nodes only.
+    for j in 0..DFLASH_TREE {
+      if anc_mask[i, j] != 0 {
+        let dot: f32 = 0.0
+        for d in 0..DFLASH_D {
+          dot += q[i, d] * k_tree[j, d]
+        }
+        let sc: f32 = dot * inv_sqrt_d
+        s_tree[j] = sc
+        if sc > m {
+          m = sc
+        }
+      }
+    }
+
+    // Pass 2: exp-sum and value accumulation using the exact row max.
+    let denom: f32 = 0.0
+    for d in 0..DFLASH_D {
+      acc[d] = 0.0
+    }
+
+    for c in 0..DFLASH_CTX {
+      let p: f32 = exp(s_ctx[c] - m)
+      denom += p
+      for d in 0..DFLASH_D {
+        acc[d] += p * v_ctx[c, d]
+      }
+    }
+
+    for j in 0..DFLASH_TREE {
+      if anc_mask[i, j] != 0 {
+        let p: f32 = exp(s_tree[j] - m)
+        denom += p
+        for d in 0..DFLASH_D {
+          acc[d] += p * v_tree[j, d]
+        }
+      }
+    }
+
+    for d in 0..DFLASH_D {
+      out[i, d] = acc[d] / denom
+    }
+  }
+}
+
+// LFM3-style causal depthwise 1D convolution over a DFLASH_TREE-node tree.
+// Tap t=0 samples tree_x[i]; subsequent taps walk up parent links while
+// cur >= 0, then step backward through comm_ring (DFLASH_RING-1 = most recent
+// committed token, DFLASH_RING-2 = previous, ...).
+@export
+fn dflash_tree_conv_step_f32(
+  comm_ring: f32[DFLASH_RING][DFLASH_D],
+  tree_x: f32[DFLASH_TREE][DFLASH_D],
+  parent: i32[DFLASH_TREE],
+  w: f32[DFLASH_L_CONV][DFLASH_D],
+  out: f32[DFLASH_TREE][DFLASH_D]
+) -> void {
+  let acc: f32[DFLASH_D]
+
+  for i in 0..DFLASH_TREE {
+    for d in 0..DFLASH_D {
+      acc[d] = 0.0
+    }
+
+    let cur: i32 = i32(i)
+    let ring_idx: i32 = i32(DFLASH_RING) - 1
+
+    for t in 0..DFLASH_L_CONV {
+      if cur >= 0 {
+        let idx: usize = usize(cur)
+        for d in 0..DFLASH_D {
+          acc[d] += w[t, d] * tree_x[idx, d]
+        }
+        cur = parent[idx]
+      } else {
+        if ring_idx >= 0 {
+          let ridx: usize = usize(ring_idx)
+          for d in 0..DFLASH_D {
+            acc[d] += w[t, d] * comm_ring[ridx, d]
+          }
+          ring_idx -= 1
+        }
+      }
+    }
+
+    for d in 0..DFLASH_D {
+      out[i, d] = acc[d]
+    }
+  }
+}

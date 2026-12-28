@@ -1,0 +1,213 @@
+// lib/persistent_engine.xl — Native Xeno-lang XL Persistent Mode Decision & Arena Kernels
+//
+// Deadline-driven optimization runtime primitives (no fixed effort cap):
+//   1. persistent_clock_phase_i32  : EXPLORE(0) / EXPLOIT(1) / VERIFY_HARDEN(2) / SAFE_LAND(3) / STOP(4)
+//   2. persistent_ucb1_select_i32  : deterministic UCB1 strategy arm selector
+//   3. persistent_pareto_accept_i32: strict monotone Pareto champion gate
+//   4. persistent_stagnation_slope_f64: mean per-step delta over history window
+//   5. persistent_xvm_arena_evict_i32 : aging-utility XVM slot eviction (never evicts pinned)
+//   6. persistent_budget_pace_f64     : estimated remaining safe iterations
+//   7. persistent_pareto_dominates_i32: strict Pareto dominance (a dominates b)
+//   8. persistent_restart_temp_f64    : plateau-triggered exploration temperature (cools to 0 at >=0.75)
+//   9. persistent_branch_score_f64    : risk-adjusted speculative branch score (-1e30 on fail)
+//  10. persistent_should_launch_step_i32: horizon guard preventing deadline overshoot
+//  11. persistent_tournament_best_i32 : risk-adjusted candidate tournament winner
+
+const PERSIST_N_STRAT: usize = 8
+const PERSIST_HIST_N: usize = 32
+const PERSIST_SLOTS: usize = 16
+
+@export
+@persistent(86400)
+fn persistent_clock_phase_i32(elapsed_s: f64, deadline_s: f64, plateau_steps: i32, max_plateau: i32) -> i32 {
+  if deadline_s <= 0.0 || elapsed_s >= deadline_s {
+    return 4
+  }
+  let frac: f64 = elapsed_s / deadline_s
+  if frac >= 0.92 {
+    return 3
+  }
+  if frac >= 0.75 {
+    return 2
+  }
+  if frac < 0.35 || (max_plateau > 0 && plateau_steps >= max_plateau) {
+    return 0
+  }
+  return 1
+}
+
+@export
+fn persistent_ucb1_select_i32(rewards: f64[PERSIST_N_STRAT], visits: i32[PERSIST_N_STRAT], n_active: i32, total_steps: i32, explore_c: f64) -> i32 {
+  let n: i32 = n_active
+  if n <= 0 {
+    return -1
+  }
+  if n > i32(PERSIST_N_STRAT) {
+    n = i32(PERSIST_N_STRAT)
+  }
+  for i in 0..n {
+    if visits[i] <= 0 {
+      return i
+    }
+  }
+  let t_safe: f64 = f64(total_steps)
+  if t_safe < 2.0 {
+    t_safe = 2.0
+  }
+  let log_t: f64 = log(t_safe)
+  let best_idx: i32 = 0
+  let best_val: f64 = -1.0e30
+  for i in 0..n {
+    let v: f64 = f64(visits[i])
+    let mean: f64 = rewards[i] / v
+    let bonus: f64 = explore_c * sqrt(log_t / v)
+    let ucb: f64 = mean + bonus
+    if ucb > best_val {
+      best_val = ucb
+      best_idx = i
+    }
+  }
+  return best_idx
+}
+
+@export
+fn persistent_pareto_accept_i32(cand_score: f64, cand_cost: f64, best_score: f64, best_cost: f64, min_delta: f64, strict_tests_ok: i32) -> i32 {
+  if strict_tests_ok == 0 {
+    return 0
+  }
+  if cand_score >= best_score + min_delta {
+    if cand_cost <= best_cost {
+      return 1
+    }
+    return 2
+  }
+  if cand_score >= best_score && cand_cost < best_cost * 0.98 {
+    return 3
+  }
+  return 0
+}
+
+@export
+fn persistent_stagnation_slope_f64(hist: f64[PERSIST_HIST_N], count: i32) -> f64 {
+  let c: i32 = count
+  if c < 2 {
+    return 0.0
+  }
+  if c > i32(PERSIST_HIST_N) {
+    c = i32(PERSIST_HIST_N)
+  }
+  return (hist[c - 1] - hist[0]) / f64(c - 1)
+}
+
+@export
+fn persistent_xvm_arena_evict_i32(age_s: f32[PERSIST_SLOTS], score_delta: f32[PERSIST_SLOTS], pinned: i32[PERSIST_SLOTS], n_used: i32, decay: f32) -> i32 {
+  let n: i32 = n_used
+  if n <= 0 {
+    return -1
+  }
+  if n > i32(PERSIST_SLOTS) {
+    n = i32(PERSIST_SLOTS)
+  }
+  let victim: i32 = -1
+  let worst_u: f32 = 1.0e30
+  for i in 0..n {
+    if pinned[i] == 0 {
+      let u: f32 = score_delta[i] * exp((-decay) * age_s[i])
+      if victim < 0 || u < worst_u {
+        worst_u = u
+        victim = i
+      }
+    }
+  }
+  return victim
+}
+
+@export
+fn persistent_budget_pace_f64(elapsed_s: f64, deadline_s: f64, step_cost_s: f64) -> f64 {
+  let rem: f64 = deadline_s - elapsed_s
+  if rem <= 0.0 {
+    return 0.0
+  }
+  let sc: f64 = step_cost_s
+  if sc < 1.0e-6 {
+    sc = 1.0e-6
+  }
+  return rem / sc
+}
+
+@export
+fn persistent_pareto_dominates_i32(a_score: f64, a_cost: f64, b_score: f64, b_cost: f64) -> i32 {
+  if a_score >= b_score && a_cost <= b_cost && (a_score > b_score || a_cost < b_cost) {
+    return 1
+  }
+  return 0
+}
+
+@export
+fn persistent_restart_temp_f64(plateau_steps: i32, max_plateau: i32, progress: f64) -> f64 {
+  if progress >= 0.75 || max_plateau <= 0 || plateau_steps < max_plateau {
+    return 0.0
+  }
+  let p: f64 = progress
+  if p < 0.0 {
+    p = 0.0
+  }
+  let excess: f64 = f64(plateau_steps - max_plateau + 1) / f64(max_plateau)
+  if excess > 2.0 {
+    excess = 2.0
+  }
+  if excess < 0.0 {
+    excess = 0.0
+  }
+  return excess * (1.0 - p)
+}
+
+@export
+fn persistent_branch_score_f64(score: f64, cost: f64, risk_penalty: f64, tests_ok: i32) -> f64 {
+  if tests_ok == 0 {
+    return -1.0e30
+  }
+  return score - risk_penalty * cost
+}
+
+@export
+fn persistent_should_launch_step_i32(elapsed_s: f64, deadline_s: f64, step_ewma_s: f64, safety_margin_s: f64) -> i32 {
+  if deadline_s <= 0.0 {
+    return 0
+  }
+  let ewma: f64 = step_ewma_s
+  if ewma < 0.0 {
+    ewma = 0.0
+  }
+  let margin: f64 = safety_margin_s
+  if margin < 0.0 {
+    margin = 0.0
+  }
+  if (elapsed_s + ewma + margin) < deadline_s {
+    return 1
+  }
+  return 0
+}
+
+@export
+fn persistent_tournament_best_i32(scores: f64[PERSIST_N_STRAT], costs: f64[PERSIST_N_STRAT], tests_ok: i32[PERSIST_N_STRAT], n_cand: i32, risk_penalty: f64) -> i32 {
+  let n: i32 = n_cand
+  if n <= 0 {
+    return -1
+  }
+  if n > i32(PERSIST_N_STRAT) {
+    n = i32(PERSIST_N_STRAT)
+  }
+  let best_idx: i32 = -1
+  let best_val: f64 = -1.0e30
+  for i in 0..n {
+    if tests_ok[i] != 0 {
+      let sc: f64 = scores[i] - risk_penalty * costs[i]
+      if best_idx < 0 || sc > best_val {
+        best_val = sc
+        best_idx = i
+      }
+    }
+  }
+  return best_idx
+}

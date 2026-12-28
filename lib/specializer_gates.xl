@@ -1,0 +1,73 @@
+// lib/specializer_gates.xl — Native Xeno-lang XL Model Specializer Governance Kernels
+//
+// Cleanroom governance primitives modeled on arXiv:2612.25603v2:
+//   1. spec_stage_gate_i32      : strict conjunction gate for disk-artifact stage transitions
+//   2. spec_select_metric_i32   : skew- and task-aware metric selector (macro_f1/mae/rubric/accuracy)
+//   3. spec_baseline_retain_f64 : non-negative gain gate (returns opt-base iff opt > base, else 0.0)
+//   4. spec_route_strategy_i32  : data-size and format-strictness strategy router (APO/SFT/LINEAR_BASELINE)
+
+@export
+fn spec_stage_gate_i32(prev_verified: i32, artifact_sha_ok: i32, row_count_ok: i32) -> i32 {
+  if prev_verified == 1 && artifact_sha_ok == 1 && row_count_ok == 1 {
+    return 1
+  }
+  return 0
+}
+
+// Return codes:
+//   0 = macro_f1 (classification with skew < 0.01 or imbalanced classification)
+//   1 = mae (regression)
+//   2 = rubric_and_overlap (generation)
+//   3 = accuracy (ONLY balanced classification: minority_frac in [0.40, 0.60])
+@export
+fn spec_select_metric_i32(minority_frac: f64, is_generation: i32, is_regression: i32) -> i32 {
+  if is_generation != 0 {
+    return 2
+  }
+  if is_regression != 0 {
+    return 1
+  }
+  let four: f64 = 4.0
+  let six: f64 = 6.0
+  let ten: f64 = 10.0
+  let lo: f64 = four / ten
+  let hi: f64 = six / ten
+  if minority_frac >= lo && minority_frac <= hi {
+    return 3
+  }
+  return 0
+}
+
+// Returns opt_score - base_score iff both inputs are within finite safe bounds
+// (-1.0e30, 1.0e30) and opt_score > base_score; otherwise returns 0.0.
+// IEEE-754 NaN comparisons evaluate false, so NaN/Inf fail closed to 0.0.
+@export
+fn spec_baseline_retain_f64(opt_score: f64, base_score: f64) -> f64 {
+  if opt_score > -1.0e30 && opt_score < 1.0e30 && base_score > -1.0e30 && base_score < 1.0e30 {
+    if opt_score > base_score {
+      return opt_score - base_score
+    }
+  }
+  return 0.0
+}
+
+// Return codes:
+//   0 = APO (small <500 or free-form generation without strict format)
+//   1 = SFT (>=500 or strict format)
+//   2 = LINEAR_BASELINE (<100 structured non-generation)
+@export
+fn spec_route_strategy_i32(n_train: i32, is_generation: i32, needs_format_strict: i32) -> i32 {
+  if needs_format_strict != 0 {
+    return 1
+  }
+  if is_generation != 0 {
+    return 0
+  }
+  if n_train >= 0 && n_train < 100 {
+    return 2
+  }
+  if n_train >= 500 {
+    return 1
+  }
+  return 0
+}

@@ -1,6 +1,6 @@
-# XL v1.0 - Xeno-AI Language reference
+# XL v2.1.0 - Xeno-AI Language reference
 
-XL is a statically shaped, fast-math array language that compiles to C99.
+XL is a statically and dynamically shaped, fast-math array language that compiles to C99 (with AVX-512F/AVX2/NEON SIMD), freestanding 0-import WASM32 SIMD128, CUDA, and WGSL.
 Everything is a scalar, a flat row-major array, a fixed-size record, or an
 immutable byte string. There is a small manual heap (`alloc`/`free`), but no
 garbage collector, closure or exception.
@@ -26,11 +26,12 @@ fn helper(a: f32[N], b: f32[N]) -> f32 { ... }   // internal, static inline
 - Declarations: `import name`, `const name: type = const_expr`, `struct`, `fn`
   (optionally with shape parameters: `fn f<S: usize>(...)`), and `extern fn`
   (a C function declared elsewhere: emitted verbatim and callable directly).
-- Attributes: `@export` (emits `xl_<name>` with external linkage and adds the
-  function to the manifest), `@inline` (accepted, ignored), `@stream` (uses
-  non-temporal stores for full-array writes on AVX2, with an `_mm_sfence()` at
-  function exit; the caller must pass 32-byte-aligned output buffers that are
-  not read back before the fence). Any other attribute is a compile error.
+- Attributes (`xlc.ATTRS`, 17 total): `@export`, `@inline`, `@align(n)`,
+  `@stream`, `@spear_fast`, `@parallel_det`, `@verify_freivalds`,
+  `@persistent(deadline_s)`, `@packed(fmt)`, `@warp_reduce(width)`, `@kulisch`,
+  `@certified(name)`, `@pure`, `@soa`, `@no_alloc`, `@no_io`, and `@prop`.
+  Any other attribute is a compile error; duplicate attributes on the same
+  declaration are rejected.
 
 ### Modules
 
@@ -58,7 +59,11 @@ Scalars: `f32 f64 i8 i16 i32 i64 u8 u16 u32 u64 usize bool void`, plus the
 byte-string type `str` (see "Heap and strings").
 
 Arrays: `base[d0][d1]...` where every dimension is a compile-time constant
-expression over `const` declarations. Arrays are row-major and flat in C.
+expression over `const` declarations — or, on **function parameters**, a
+dynamic dimension naming a read-only `usize` scalar parameter (e.g.
+`fn axpy(out: f32[n], x: f32[n], n: usize)` or `f32[m][n]`). Arrays are
+row-major and flat in C. Dynamic shapes are rejected inside `struct` fields
+and local `let` arrays (no VLAs).
 
 ```xl
 fn gemv(y: f32[256], A: f32[256][256], x: f32[256]) -> void {
@@ -457,15 +462,16 @@ token or statement.
 
 ## 8. XL v2.0 Additions
 
-- **Modular architecture**: `xlc.py` is a thin v2.0.0 façade over `xlc_core/{ast_nodes,lexer,parser,ir,checker,codegen_c,bindings,cli,certs,ed25519,wasm,superspear,paths}.py`.
+- **Modular architecture**: `xlc.py` is a thin v2.0.0 façade over `xlc_core/{ast_nodes,lexer,parser,ir,checker,codegen_c,bindings,cli,certs,ed25519,wasm,superspear,paths,facts,propcheck,jit}.py`.
 - **Dynamic array shapes**: function parameters may use `f32[n]` or `f32[m][n]` where `n`/`m` are read-only scalar `usize` parameters. Supported across C99 (with SIMD), freestanding 0-import WASM32, CUDA, and WGSL (`array<T>` storage buffers). Dynamic shapes are rejected inside `struct` fields and local `let` arrays (no VLAs). Pass `--bounds-check` to emit `xl_bounds_check` traps.
+- **Capabilities, `--facts` receipts, and `@prop` testing (PR #60)**: `@no_alloc` and `@no_io` enforce zero heap allocation / zero I/O statically; `--facts` (available on `check`, `build`, and legacy mode) emits signed `xlc.facts.v1` JSON reports (`receipt_sha256`); `@prop` kernels run deterministic boundary + random trials with counterexample shrinking via `xlc test` or `--check-props` (`--prop-runs`, `--prop-seed`, `--prop-json`).
 - **Exact Kulisch superaccumulators**: `@kulisch` supports `+=`, `-=`, `*=`, `/=`; `@kulisch("exact")` lowers dot-product loops to zero-malloc `xl_kulisch92_dot_f64` (92×48-bit limbs, 0 ULP `f64`) and `xl_kulisch32_dot_f32` (16×48-bit limbs, 0 ULP `f32`).
-- **Signed `@certified` Bernstein proofs**: pure-stdlib RFC 8032 Ed25519 signing/verification (`xlc cert keygen|sign|verify`, `--cert-pubkey`, `--require-cert-sig`) with strict `schema` validation and mandatory domain clamping + NaN propagation inside emitted C/CUDA/WGSL evaluators.
+- **Signed `@certified` Bernstein proofs**: pure-stdlib RFC 8032 Ed25519 signing/verification (`xlc cert keygen|sign|verify`, `--cert-pubkey`, `--require-cert-sig`) with strict `schema` allowlisting and mandatory domain clamping + NaN propagation inside emitted C/CUDA/WGSL evaluators.
 - **Algebraic Jewels builtins** (clean-room MIT from `bahira/xeno-algebraic-jewels`, Parts 1 & 2):
   - Mersenne-61 field $\mathbb{F}_{2^{61}-1}$: `add_m61`, `sub_m61`, `mul_m61`, `freivalds_matmul_m61`, `freivalds_matvec_m61`, `freivalds_bf16_matvec_m61`, `freivalds_conv1d_m61`, `freivalds_dist2_m61`, and `@verify_freivalds` on `i64`/`u64` 2D arrays (plus `>512` `malloc`/arena fallback and atomic nonces).
   - Exact reductions & statistics: `kulisch92_dot_f64`, `kulisch32_dot_f32`, `welford_mean_f32`, `welford_var_f32` (zero-malloc 16-limb mean + 92-limb centered variance; lazily emitted in freestanding 0-import WASM32 and CUDA).
   - Prefilters, sign-safe bounds & histogram softmax: `valuation_rbf_ucut`, `valuation_rbf_keep_f32` (0-mul IEEE-754 order-preserving cutoff, 0 false negatives; `xl_log_d` in C99/WASM, `+2u` pad in WGSL), `hist_logsumexp_u8`, `up_signsafe`, `down_signsafe`, `box_dot_ub`, `box_abs_lb`.
-- **Developer tooling (`xlc.py` / `xlc_core/jit.py` / `editors/vscode/`)**: browser-safe dynamic `node:fs/promises` ES module loader, `skipped_exports` JSON + `stderr` warnings in `xlc build`, clean `if (cond)` / `while (cond)` C99 output (zero Clang `-Wparentheses-equality`), opt-in `--line-directives`, inline SHA-256-cached `xlc.jit` / `xlc.compile_and_load`, and `editors/vscode/` TextMate + `xl-lsp` extension scaffold.
+- **Developer tooling (`xlc.py` / `xlc_core/jit.py` / `editors/vscode/`)**: browser-safe dynamic `node:fs/promises` ES module loader, `skipped_exports` JSON + `stderr` warnings in `xlc build`, clean `if (cond)` / `while (cond)` C99 output (zero Clang `-Wparentheses-equality`), opt-in `--line-directives`, inline SHA-256-cached `xlc.jit` / `xlc.compile_and_load`, and `editors/vscode/` TextMate + `xl-lsp` extension.
 - **GPU v2.0 (`xlc_gpu.py`)**: reuses `xlc_core.ir.LoopAnalyzer` (`52/63` void kernels parallelized in `bench/kernels.xl`), adds flattened 2D grid-stride (`elementwise_2d`), hoisted thread-private scratch arrays, sound non-zero reduction init, non-power-of-2 `blockDim.x` tree reduction, multi-warp `@warp_reduce(16)` folding, monomorphized generics, WGSL structs and scalar helpers, `--auto-2pass`, `--skip-non-void`, lazy CUDA Jewels device helpers, and strict `@certified` checks in CLI.
-- **LSP v3 (`xl_lsp.py`)**: `Checker.check_all()` multi-diagnostics, imported-error line mapping, stdlib `lib/` resolution, RFC 8089 URI parsing, and `.` completion for `struct`, generic `view1d`/`view2d`, and typed `view1d_*`/`view2d_*` fields.
+- **LSP (`xl_lsp.py`)**: `Checker.check_all()` multi-diagnostics, imported-error line mapping, stdlib `lib/` resolution, RFC 8089 URI parsing, UTF-16 positions, identifier-token `name_line`/`name_col` spans, scoped locals/params, unsaved import overlays, per-version cache, `references`/`rename`/`signatureHelp`/`formatting`/`codeAction`, 119/119 builtin hover docs, and `.` completion for `struct`, generic `view1d`/`view2d`, and typed `view1d_*`/`view2d_*` fields.
 

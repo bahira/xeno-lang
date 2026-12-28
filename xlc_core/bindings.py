@@ -1,6 +1,7 @@
 """Host bindings generators (.h, zero-dep Python ctypes, zero-dep JS/TS WASM) and `xlc build`."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -11,16 +12,37 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
-from .ast_nodes import CTYPE, Fn, Program, StructDecl, Type, XLError
+from .ast_nodes import (
+    CTYPE,
+    AddrOf,
+    ArrayLit,
+    Assign,
+    Bin,
+    Call,
+    Cast,
+    Field,
+    Fn,
+    Ident,
+    Index,
+    Let,
+    Program,
+    Slice,
+    StructDecl,
+    Ternary,
+    Type,
+    Un,
+    XLError,
+    walk_stmts,
+)
 from .checker import Checker
 from .codegen_c import (
     Codegen,
     WasmCodegen,
-    compile_wasm_program,
     manifest_entries,
     validate_program_certs,
 )
 from .paths import default_c_flags, find_runtime_dir
+from .wasm import verify_wasm_zero_imports
 
 _PY_CTYPE = {
     "f32": "ctypes.c_float",
@@ -48,7 +70,7 @@ _PY_ARR_CODE = {
     "u16": "H",
     "u32": "I",
     "u64": "Q",
-    "usize": "Q",
+    "usize": "Q" if ctypes.sizeof(ctypes.c_size_t) == 8 else "I",
 }
 
 _JS_TYPED_ARRAY = {
@@ -221,6 +243,76 @@ def _can_wrap_py(params: list[tuple[str, Type]], ret: Type) -> bool:
     return _wrap_skip_reason(params, ret, "python") is None
 
 
+def _written_array_params(fn: Fn, params: list[tuple[str, Type]]) -> set[str]:
+    """Conservatively identify array/pointer parameters that may be mutated or aliased."""
+    arr_names = {n for n, t in params if t.is_array or t.ptr}
+    if not arr_names:
+        return set()
+    written: set[str] = set()
+
+    def _scan_expr(expr: Any, *, mark_ident: bool) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, Ident):
+            if mark_ident and expr.name in arr_names:
+                written.add(expr.name)
+            return
+        if isinstance(expr, Call):
+            for a in expr.args:
+                _scan_expr(a, mark_ident=True)
+            return
+        if isinstance(expr, AddrOf):
+            _scan_expr(expr.expr, mark_ident=True)
+            return
+        if isinstance(expr, Index):
+            _scan_expr(expr.base, mark_ident=mark_ident)
+            for ix in expr.indices:
+                _scan_expr(ix, mark_ident=False)
+            return
+        if isinstance(expr, Slice):
+            _scan_expr(expr.base, mark_ident=mark_ident)
+            _scan_expr(expr.lo, mark_ident=False)
+            _scan_expr(expr.hi, mark_ident=False)
+            return
+        if isinstance(expr, Field):
+            _scan_expr(expr.base, mark_ident=mark_ident)
+            return
+        if isinstance(expr, Bin):
+            _scan_expr(expr.left, mark_ident=False)
+            _scan_expr(expr.right, mark_ident=False)
+            return
+        if isinstance(expr, Un):
+            _scan_expr(expr.expr, mark_ident=False)
+            return
+        if isinstance(expr, Cast):
+            _scan_expr(expr.expr, mark_ident=False)
+            return
+        if isinstance(expr, Ternary):
+            _scan_expr(expr.cond, mark_ident=False)
+            _scan_expr(expr.a, mark_ident=mark_ident)
+            _scan_expr(expr.b, mark_ident=mark_ident)
+            return
+        if isinstance(expr, ArrayLit):
+            for el in expr.elems:
+                _scan_expr(el, mark_ident=False)
+
+    for st in walk_stmts(fn.body):
+        if isinstance(st, Assign):
+            tgt = st.target
+            while isinstance(tgt, (Index, Field, Slice)):
+                tgt = tgt.base
+            if isinstance(tgt, Ident) and tgt.name in arr_names:
+                written.add(tgt.name)
+            _scan_expr(st.expr, mark_ident=False if isinstance(st.expr, (Bin, Un, Cast, Index)) else True)
+        elif isinstance(st, Let):
+            _scan_expr(st.expr, mark_ident=False if isinstance(st.expr, (Bin, Un, Cast, Index)) else True)
+        elif hasattr(st, "expr"):
+            _scan_expr(getattr(st, "expr"), mark_ident=False)
+        elif hasattr(st, "cond"):
+            _scan_expr(getattr(st, "cond"), mark_ident=False)
+    return written
+
+
 def emit_python_wrapper(
     prog: Program,
     ck: Checker,
@@ -237,11 +329,25 @@ def emit_python_wrapper(
         "",
         "import array",
         "import ctypes",
+        "import sys",
         "from pathlib import Path",
         "from typing import Any, Optional",
         "",
         f"_DEFAULT_LIB = Path(__file__).resolve().parent / {lib_name!r}",
         "_LIB: Optional[ctypes.CDLL] = None",
+        "_NP_TYPESTR = {",
+        "    ctypes.c_float: 'f4',",
+        "    ctypes.c_double: 'f8',",
+        "    ctypes.c_int8: 'i1',",
+        "    ctypes.c_int16: 'i2',",
+        "    ctypes.c_int32: 'i4',",
+        "    ctypes.c_int64: 'i8',",
+        "    ctypes.c_uint8: 'u1',",
+        "    ctypes.c_uint16: 'u2',",
+        "    ctypes.c_uint32: 'u4',",
+        "    ctypes.c_uint64: 'u8',",
+        "    ctypes.c_bool: 'b1',",
+        "}",
         "",
         "",
         "def load_lib(path: Optional[str | Path] = None) -> ctypes.CDLL:",
@@ -260,10 +366,25 @@ def emit_python_wrapper(
         "        return tuple(int(d) for d in obj.__array_interface__['shape'])",
         "    if isinstance(obj, memoryview):",
         "        return tuple(int(d) for d in obj.shape) if obj.shape else (len(obj),)",
-        "    if isinstance(obj, (array.array, list, tuple)):",
+        "    if isinstance(obj, (list, tuple)):",
+        "        shape: list[int] = [len(obj)]",
+        "        cur: Any = obj",
+        "        while cur and isinstance(cur[0], (list, tuple)):",
+        "            row_len = len(cur[0])",
+        "            if any(not isinstance(r, (list, tuple)) or len(r) != row_len for r in cur):",
+        "                raise ValueError('ragged nested sequence cannot infer rectangular shape')",
+        "            shape.append(row_len)",
+        "            cur = cur[0]",
+        "        return tuple(shape)",
+        "    if isinstance(obj, array.array):",
         "        return (len(obj),)",
         "    if isinstance(obj, ctypes.Array):",
-        "        return (len(obj),)",
+        "        shape_c: list[int] = []",
+        "        t: Any = type(obj)",
+        "        while isinstance(t, type) and issubclass(t, ctypes.Array):",
+        "            shape_c.append(t._length_)",
+        "            t = t._type_",
+        "        return tuple(shape_c)",
         "    return None",
         "",
         "",
@@ -288,33 +409,60 @@ def emit_python_wrapper(
         "    return offset",
         "",
         "",
-        "def _bind_array(obj: Any, ctype: Any, expected_len: int, arr_code: str):",
+        "def _bind_array(obj: Any, ctype: Any, expected_len: int, arr_code: str, writable: bool = True):",
+        "    need = max(expected_len, 0)",
+        "    elem_sz = ctypes.sizeof(ctype)",
         "    if obj is None:",
         "        if expected_len < 0:",
         "            raise ValueError('cannot allocate output array without known shape')",
         "        buf = (ctype * expected_len)()",
         "        return ctypes.cast(buf, ctypes.POINTER(ctype)), buf, None, True",
         "    if hasattr(obj, 'ctypes') and hasattr(obj, '__array_interface__'):",
-        "        if obj.flags['C_CONTIGUOUS'] and obj.size >= max(expected_len, 0):",
-        "            ptr = obj.ctypes.data_as(ctypes.POINTER(ctype))",
-        "            return ptr, obj, None, False",
-        "        raise TypeError('numpy array must be C-contiguous and large enough')",
+        "        typestr = obj.__array_interface__.get('typestr', '')",
+        "        exp_ts = _NP_TYPESTR.get(ctype)",
+        "        endian = '<' if sys.byteorder == 'little' else '>'",
+        "        if exp_ts and typestr and (typestr[0] not in (endian, '|', '=') or typestr[1:] != exp_ts):",
+        "            raise TypeError(f'expected numpy dtype {exp_ts!r} ({endian}), got {typestr!r}')",
+        "        if not obj.flags['C_CONTIGUOUS']:",
+        "            raise TypeError('numpy array must be C-contiguous')",
+        "        if writable and not obj.flags['WRITEABLE']:",
+        "            raise TypeError('numpy array must be writable')",
+        "        if obj.size < need:",
+        "            raise ValueError(f'numpy array too small: expected at least {need} elements, got {obj.size}')",
+        "        ptr = obj.ctypes.data_as(ctypes.POINTER(ctype))",
+        "        return ptr, obj, None, False",
         "    if isinstance(obj, ctypes.Array):",
+        "        total_elems = ctypes.sizeof(obj) // elem_sz",
+        "        if total_elems < need:",
+        "            raise ValueError(f'ctypes array too small: expected at least {need} elements, got {total_elems}')",
+        "        elem_t = obj._type_",
+        "        while isinstance(elem_t, type) and issubclass(elem_t, ctypes.Array):",
+        "            elem_t = elem_t._type_",
+        "        if elem_t not in (ctype, ctypes.c_ubyte, ctypes.c_byte, ctypes.c_char):",
+        "            raise TypeError(f'expected ctypes element {ctype.__name__}, got {elem_t.__name__}')",
         "        return ctypes.cast(obj, ctypes.POINTER(ctype)), obj, None, False",
         "    if isinstance(obj, ctypes._Pointer):",
         "        return ctypes.cast(obj, ctypes.POINTER(ctype)), obj, None, False",
         "    if isinstance(obj, array.array):",
         "        if obj.typecode != arr_code:",
         "            raise TypeError(f'expected array.array typecode {arr_code!r}, got {obj.typecode!r}')",
+        "        if len(obj) < need:",
+        "            raise ValueError(f'array.array too small: expected at least {need} elements, got {len(obj)}')",
         "        buf = (ctype * len(obj)).from_buffer(obj)",
         "        return ctypes.cast(buf, ctypes.POINTER(ctype)), buf, None, False",
         "    if isinstance(obj, memoryview):",
+        "        if obj.format not in ('B', arr_code):",
+        "            raise TypeError(f'expected memoryview format {arr_code!r} (or raw bytes \"B\"), got {obj.format!r}')",
         "        nbytes = obj.nbytes",
+        "        count = nbytes // elem_sz",
+        "        if count < need:",
+        "            raise ValueError(f'memoryview too small: expected at least {need} elements, got {count}')",
+        "        if writable and (obj.readonly or not obj.c_contiguous):",
+        "            raise TypeError('memoryview must be writable and C-contiguous')",
         "        if not obj.readonly and obj.c_contiguous:",
-        "            count = nbytes // ctypes.sizeof(ctype)",
         "            buf = (ctype * count).from_buffer(obj)",
         "            return ctypes.cast(buf, ctypes.POINTER(ctype)), buf, None, False",
-        "        raw = (ctype * (nbytes // ctypes.sizeof(ctype))).from_buffer_copy(obj)",
+        "        raw = (ctype * count).from_buffer_copy(obj if obj.c_contiguous else obj.tobytes())",
         "        return ctypes.cast(raw, ctypes.POINTER(ctype)), raw, None, False",
         "    if isinstance(obj, (list, tuple)):",
         "        flat = _flatten_seq(obj)",
@@ -331,10 +479,11 @@ def emit_python_wrapper(
         "",
     ]
     exported_names: list[str] = []
-    for name, params, ret, _fn in items:
+    for name, params, ret, fn in items:
         if not _can_wrap_py(params, ret):
             continue
         exported_names.append(name)
+        written_params = _written_array_params(fn, params)
         dim_map = _find_dim_params(params)
         dim_params = set(dim_map)
         py_args: list[str] = []
@@ -368,7 +517,6 @@ def emit_python_wrapper(
                 lines.append(f"        _sh = _infer_shape({arr_n})")
                 lines.append(f"        if _sh is not None and len(_sh) > {axis}:")
                 lines.append(f"            {dp} = int(_sh[{axis}])")
-                # Also infer from flat 1D length for square/2D when only axis 0 is given
             lines.append(f"    if {dp} is None:")
             lines.append(f'        raise ValueError("could not infer dimension {dp}")')
         # Bind arrays & keep owners alive
@@ -382,8 +530,9 @@ def emit_python_wrapper(
                 exp_len = " * ".join(dim_exprs)
                 ctype = _PY_CTYPE[pt.base]
                 acode = _PY_ARR_CODE.get(pt.base, "B")
+                is_w = pn in written_params
                 lines.append(
-                    f"    _p_{pn}, _o_{pn}, _wb_{pn}, _al_{pn} = _bind_array({pn}, {ctype}, {exp_len}, {acode!r})"
+                    f"    _p_{pn}, _o_{pn}, _wb_{pn}, _al_{pn} = _bind_array({pn}, {ctype}, {exp_len}, {acode!r}, writable={is_w!r})"
                 )
                 lines.append(f"    _owners.append(_o_{pn})")
                 lines.append(f"    if _wb_{pn} is not None: _wbs.append(_wb_{pn})")
@@ -424,9 +573,11 @@ def emit_js_wrapper(
     *,
     wasm_file: str,
     module_name: str = "xl_module",
+    cg: Optional[WasmCodegen] = None,
 ) -> tuple[str, str]:
     """Emit zero-dependency ES module (.mjs) and TypeScript definitions (.d.ts)."""
-    cg = WasmCodegen(prog, ck)
+    if cg is None:
+        cg = WasmCodegen(prog, ck)
     items = _exported_items(prog, ck, cg)
     mjs = [
         f"// Zero-dependency ES module bindings for {module_name} (generated by xlc v2.0).",
@@ -437,13 +588,77 @@ def emit_js_wrapper(
         "  if (!instance.exports.memory) throw new Error('WASM module does not export memory');",
         "}",
         "",
+        "function _inferShape(v) {",
+        "  if (v == null) return null;",
+        "  if (ArrayBuffer.isView(v)) return [v.length];",
+        "  if (Array.isArray(v)) {",
+        "    const shape = [v.length];",
+        "    let level = v;",
+        "    while (level.length > 0 && Array.isArray(level[0])) {",
+        "      const rowLen = level[0].length;",
+        "      const next = [];",
+        "      for (let i = 0; i < level.length; i++) {",
+        "        const row = level[i];",
+        "        if (!Array.isArray(row) || row.length !== rowLen) {",
+        "          throw new RangeError('ragged nested array cannot infer rectangular shape');",
+        "        }",
+        "        for (let j = 0; j < row.length; j++) next.push(row[j]);",
+        "      }",
+        "      shape.push(rowLen);",
+        "      level = next;",
+        "    }",
+        "    return shape;",
+        "  }",
+        "  return null;",
+        "}",
+        "",
+        "function _flatten(v) {",
+        "  if (ArrayBuffer.isView(v) || !Array.isArray(v)) return v;",
+        "  if (v.length === 0 || !Array.isArray(v[0])) return v;",
+        "  const out = [];",
+        "  (function _rec(a) {",
+        "    for (let i = 0; i < a.length; i++) {",
+        "      if (Array.isArray(a[i])) _rec(a[i]);",
+        "      else out.push(a[i]);",
+        "    }",
+        "  })(v);",
+        "  return out;",
+        "}",
+        "",
+        "function _writebackNested(target, view, offset = 0) {",
+        "  for (let i = 0; i < target.length; i++) {",
+        "    if (Array.isArray(target[i])) {",
+        "      offset = _writebackNested(target[i], view, offset);",
+        "    } else {",
+        "      target[i] = view[offset++];",
+        "    }",
+        "  }",
+        "  return offset;",
+        "}",
+        "",
+        "function _solveFlatDim(len, vals) {",
+        "  let unk = -1, unkCount = 0, prod = 1;",
+        "  for (let i = 0; i < vals.length; i++) {",
+        "    if (vals[i] == null) { unk = i; unkCount++; }",
+        "    else prod *= vals[i];",
+        "  }",
+        "  if (unkCount !== 1 || prod <= 0) return null;",
+        "  if (len % prod !== 0) {",
+        "    throw new RangeError(`flat array length ${len} is not divisible by ${prod}`);",
+        "  }",
+        "  return { index: unk, value: len / prod };",
+        "}",
+        "",
         "export async function loadModule(source = DEFAULT_WASM) {",
         "  let bytes;",
         "  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {",
         "    bytes = source;",
-        "  } else if (typeof process !== 'undefined' && process.versions?.node && (source instanceof URL && source.protocol === 'file:' || typeof source === 'string' && !source.startsWith('http'))) {",
+        "  } else if (typeof process !== 'undefined' && process.versions?.node && ((source instanceof URL && source.protocol === 'file:') || (typeof source === 'string' && !/^https?:\\/\\//i.test(source)))) {",
         "    const { readFile } = await import('node:fs/promises');",
-        "    bytes = await readFile(source);",
+        "    const pathOrUrl = (typeof source === 'string' && source.startsWith('file://'))",
+        "      ? (await import('node:url')).fileURLToPath(source)",
+        "      : source;",
+        "    bytes = await readFile(pathOrUrl);",
         "  } else {",
         "    const resp = await fetch(source);",
         "    if (!resp.ok) throw new Error(`Failed to fetch WASM: ${resp.status}`);",
@@ -454,23 +669,62 @@ def emit_js_wrapper(
         "  const exp = instance.exports;",
         "  const hasArena = typeof exp.xl_wasm_reset === 'function' && typeof exp.xl_wasm_alloc === 'function';",
         "",
-        "  function _stage(TA, input, expectedLen) {",
-        "    const n = expectedLen >= 0 ? expectedLen : input.length;",
+        "  function _snap(v) {",
+        "    if (v != null && ArrayBuffer.isView(v) && !(v instanceof DataView) && v.buffer === exp.memory.buffer) {",
+        "      return new v.constructor(v);",
+        "    }",
+        "    return v;",
+        "  }",
+        "",
+        "  function alloc(TA, n) {",
+        "    if (!hasArena) throw new Error('WASM module does not export xl_wasm_alloc');",
+        "    if (n < 0) throw new RangeError(`negative allocation length ${n}`);",
         "    const ptr = exp.xl_wasm_alloc(n * TA.BYTES_PER_ELEMENT);",
         "    if (!ptr) throw new Error('xl_wasm_alloc out of memory');",
-        "    const view = new TA(exp.memory.buffer, ptr, n);",
-        "    if (input != null) {",
-        "      if (input.length !== n) throw new RangeError(`expected ${n} elements, got ${input.length}`);",
-        "      view.set(input);",
+        "    return ptr;",
+        "  }",
+        "",
+        "  function reset() {",
+        "    if (hasArena) exp.xl_wasm_reset();",
+        "  }",
+        "",
+        "  function view(TA, ptr, n) {",
+        "    return new TA(exp.memory.buffer, ptr, n);",
+        "  }",
+        "",
+        "  function _stage(TA, input, expectedLen) {",
+        "    const flat = input != null ? _flatten(input) : null;",
+        "    const n = expectedLen >= 0 ? expectedLen : flat.length;",
+        "    const ptr = alloc(TA, n);",
+        "    const dst = new TA(exp.memory.buffer, ptr, n);",
+        "    if (flat != null) {",
+        "      if (flat.length !== n) throw new RangeError(`expected ${n} elements, got ${flat.length}`);",
+        "      if ((TA === BigInt64Array || TA === BigUint64Array) && !(flat instanceof TA)) {",
+        "        for (let i = 0; i < n; i++) dst[i] = typeof flat[i] === 'bigint' ? flat[i] : BigInt(flat[i]);",
+        "      } else {",
+        "        dst.set(flat);",
+        "      }",
         "    }",
         "    return { ptr, n, alloc: input == null };",
         "  }",
         "",
         "  function _readback(TA, ptr, n, target) {",
-        "    const view = new TA(exp.memory.buffer, ptr, n);",
-        "    if (target == null) return new TA(view);",
-        "    if (ArrayBuffer.isView(target)) { target.set(view); return target; }",
-        "    if (Array.isArray(target)) { for (let i = 0; i < n; i++) target[i] = view[i]; return target; }",
+        "    const src = new TA(exp.memory.buffer, ptr, n);",
+        "    if (target == null) return new TA(src);",
+        "    if (ArrayBuffer.isView(target)) {",
+        "      if (target.buffer.byteLength > 0) {",
+        "        if ((target instanceof BigInt64Array || target instanceof BigUint64Array) && !(src instanceof target.constructor)) {",
+        "          for (let i = 0; i < n; i++) target[i] = BigInt(src[i]);",
+        "        } else {",
+        "          target.set(src);",
+        "        }",
+        "      }",
+        "      return target;",
+        "    }",
+        "    if (Array.isArray(target)) {",
+        "      _writebackNested(target, src, 0);",
+        "      return target;",
+        "    }",
         "    return target;",
         "  }",
         "",
@@ -478,6 +732,9 @@ def emit_js_wrapper(
         "    instance,",
         "    exports: exp,",
         "    memory: exp.memory,",
+        "    alloc,",
+        "    reset,",
+        "    view,",
     ]
     dts = [
         f"// TypeScript declarations for {module_name} (generated by xlc v2.0).",
@@ -485,11 +742,16 @@ def emit_js_wrapper(
         "  readonly instance: WebAssembly.Instance;",
         "  readonly exports: WebAssembly.Exports;",
         "  readonly memory: WebAssembly.Memory;",
+        "  alloc<T extends ArrayBufferView>(TA: { new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): T; readonly BYTES_PER_ELEMENT: number }, n: number): number;",
+        "  reset(): void;",
+        "  view<T extends ArrayBufferView>(TA: { new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): T }, ptr: number, n: number): T;",
     ]
-    for name, params, ret, _fn in items:
+    for name, params, ret, fn in items:
         if not _can_wrap_js(params, ret):
             continue
         dim_map = _find_dim_params(params)
+        written_params = _written_array_params(fn, params)
+        arr_params = [(pn, pt) for pn, pt in params if pt.is_array]
         js_sig: list[str] = []
         ts_sig: list[str] = []
         for pn, pt in params:
@@ -499,18 +761,55 @@ def emit_js_wrapper(
             elif pt.is_array:
                 ta, _ = _JS_TYPED_ARRAY[pt.base]
                 js_sig.append(f"{pn} = null")
-                ts_sig.append(f"{pn}?: {ta} | number[] | null")
+                if pt.base in ("i64", "u64"):
+                    elem_arr = "(bigint | number)[]" if len(pt.dims) == 1 else "(bigint | number)[] | (bigint | number)[][]"
+                else:
+                    elem_arr = "number[]" if len(pt.dims) == 1 else "number[] | number[][]"
+                ts_sig.append(f"{pn}?: {ta} | {elem_arr} | null")
             else:
                 js_sig.append(pn)
                 ts_sig.append(f"{pn}: {_TS_SCALAR[pt.base]}")
         mjs.append(f"    {name}({', '.join(js_sig)}) {{")
+        for pn, _pt in arr_params:
+            mjs.append(f"      const _in_{pn} = _snap({pn});")
+        if dim_map:
+            for pn, _pt in arr_params:
+                mjs.append(f"      const _sh_{pn} = _inferShape(_in_{pn});")
+            for dp in dim_map:
+                mjs.append(f"      let _d_{dp} = {dp};")
+            # Pass 1: exact-rank shape inference (supports 1D, 2D, ND nested JS arrays)
+            for dp, refs in dim_map.items():
+                for arr_n, axis in refs:
+                    arr_t = next(pt for pn, pt in arr_params if pn == arr_n)
+                    rank = len(arr_t.dims)
+                    mjs.append(
+                        f"      if (_d_{dp} == null && _sh_{arr_n} !== null && _sh_{arr_n}.length === {rank}) _d_{dp} = _sh_{arr_n}[{axis}];"
+                    )
+            # Pass 2: flat 1D TypedArray / flat JS array missing-dim division for rank >= 2 arrays
+            nd_arrs = [(pn, pt) for pn, pt in arr_params if len(pt.dims) >= 2]
+            if nd_arrs:
+                passes = max(1, len(dim_map))
+                if passes > 1:
+                    mjs.append(f"      for (let _p = 0; _p < {passes}; _p++) {{")
+                indent = "        " if passes > 1 else "      "
+                for pn, pt in nd_arrs:
+                    vals_js = ", ".join(str(d) if isinstance(d, int) else f"_d_{d}" for d in pt.dims)
+                    mjs.append(f"{indent}if (_sh_{pn} !== null && _sh_{pn}.length === 1) {{")
+                    mjs.append(f"{indent}  const _r = _solveFlatDim(_sh_{pn}[0], [{vals_js}]);")
+                    mjs.append(f"{indent}  if (_r !== null) {{")
+                    first_br = True
+                    for idx_d, d in enumerate(pt.dims):
+                        if isinstance(d, str) and d in dim_map:
+                            kw = "if" if first_br else "else if"
+                            first_br = False
+                            mjs.append(f"{indent}    {kw} (_r.index === {idx_d}) _d_{d} = _r.value;")
+                    mjs.append(f"{indent}  }}")
+                    mjs.append(f"{indent}}}")
+                if passes > 1:
+                    mjs.append("      }")
+            for dp in dim_map:
+                mjs.append(f"      if (_d_{dp} == null) throw new Error('could not infer dimension {dp}');")
         mjs.append("      if (hasArena) exp.xl_wasm_reset();")
-        for dp, refs in dim_map.items():
-            mjs.append(f"      let _d_{dp} = {dp};")
-            for arr_n, axis in refs:
-                if axis == 0:
-                    mjs.append(f"      if (_d_{dp} == null && {arr_n} != null) _d_{dp} = {arr_n}.length;")
-            mjs.append(f"      if (_d_{dp} == null) throw new Error('could not infer dimension {dp}');")
         call_args: list[str] = []
         staged: list[tuple[str, str]] = []
         for pn, pt in params:
@@ -518,7 +817,7 @@ def emit_js_wrapper(
                 ta, _ = _JS_TYPED_ARRAY[pt.base]
                 dim_exprs = [str(d) if isinstance(d, int) else f"_d_{d}" for d in pt.dims]
                 exp_len = " * ".join(dim_exprs)
-                mjs.append(f"      const _s_{pn} = _stage({ta}, {pn}, {exp_len});")
+                mjs.append(f"      const _s_{pn} = _stage({ta}, _in_{pn}, {exp_len});")
                 call_args.append(f"_s_{pn}.ptr")
                 staged.append((pn, ta))
             elif pn in dim_map:
@@ -535,17 +834,28 @@ def emit_js_wrapper(
             mjs.append(f"      const _ret = exp.xl_{name}({', '.join(call_args)});")
         mjs.append("      const _allocs = [];")
         for pn, ta in staged:
-            mjs.append(f"      const _o_{pn} = _readback({ta}, _s_{pn}.ptr, _s_{pn}.n, {pn});")
-            mjs.append(f"      if (_s_{pn}.alloc) _allocs.push(_o_{pn});")
+            if pn in written_params:
+                mjs.append(f"      const _o_{pn} = _readback({ta}, _s_{pn}.ptr, _s_{pn}.n, {pn});")
+                mjs.append(f"      if (_s_{pn}.alloc) _allocs.push(_o_{pn});")
+            else:
+                mjs.append(f"      if (_s_{pn}.alloc) _allocs.push(_readback({ta}, _s_{pn}.ptr, _s_{pn}.n, null));")
+        ta_types = list(dict.fromkeys(ta for _, ta in staged))
+        ta_union = " | ".join(ta_types)
         if ret.base == "void":
             mjs.append("      if (_allocs.length === 1) return _allocs[0];")
             mjs.append("      if (_allocs.length > 1) return _allocs;")
             mjs.append("      return undefined;")
-            dts_ret = "any"
+            if not staged:
+                dts_ret = "void"
+            elif len(staged) == 1:
+                dts_ret = f"{staged[0][1]} | undefined"
+            else:
+                dts_ret = f"{ta_union} | ({ta_union})[] | undefined"
         else:
-            mjs.append("      if (_allocs.length > 0) return [_ret, ..._allocs];")
+            mjs.append(f"      if (_allocs.length > 0) return [{_ret_expr(ret)}, ..._allocs];")
             mjs.append(f"      return {_ret_expr(ret)};")
-            dts_ret = _TS_SCALAR[ret.base]
+            sr = _TS_SCALAR[ret.base]
+            dts_ret = sr if not staged else f"{sr} | [{sr}, ...({ta_union})[]]"
         mjs.append("    },")
         dts.append(f"  {name}({', '.join(ts_sig)}): {dts_ret};")
     mjs.extend([
@@ -662,6 +972,7 @@ def build_artifacts(
         cg_w = WasmCodegen(prog, ck, bounds_check=bounds_check)
         cg_w.certs = verified
         w_code = cg_w.generate()
+        man = manifest_entries(prog, ck, cg_w, target="wasm", certs=verified)
         wasm_name = f"{safe_stem}.wasm"
         wc_path = out / f"{safe_stem}.wasm.c"
         wasm_path = out / wasm_name
@@ -669,21 +980,27 @@ def build_artifacts(
         dts_path = out / f"{safe_stem}.d.ts"
         m_path = out / f"{safe_stem}_manifest.json"
         wc_path.write_text(w_code, encoding="utf-8")
-        info = compile_wasm_program(
-            prog,
-            str(wasm_path),
-            clang=cc or "clang",
-            certs=verified,
-            require_certs=require_certs,
-            expected_pubkey=expected_pubkey,
-            require_signature=require_signature,
-            bounds_check=bounds_check,
+        extra_flags = tuple(cflags) if cflags else ()
+        cmd = [
+            cc or "clang", "--target=wasm32", "-O3", "-msimd128", "-mbulk-memory",
+            "-fno-math-errno", "-ffreestanding", "-nostdlib",
+            "-Wl,--no-entry", "-Wl,--export-memory",
+            *extra_flags, str(wc_path), "-o", str(wasm_path),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise XLError(f"wasm32 clang failed:\n{r.stderr}")
+        info = verify_wasm_zero_imports(wasm_path.read_bytes(), error_cls=XLError)
+        if info["imports"] != 0:
+            raise XLError(f"wasm32 binary has {info['imports']} imports (expected 0)")
+        info["manifest"] = man
+        mjs_code, dts_code = emit_js_wrapper(
+            prog, ck, wasm_file=f"./{wasm_name}", module_name=safe_stem, cg=cg_w
         )
-        mjs_code, dts_code = emit_js_wrapper(prog, ck, wasm_file=f"./{wasm_name}", module_name=safe_stem)
         skipped = _skipped_exports(prog, ck, cg_w, "js")
         mjs_path.write_text(mjs_code, encoding="utf-8")
         dts_path.write_text(dts_code, encoding="utf-8")
-        m_path.write_text(json.dumps(info["manifest"], indent=2), encoding="utf-8")
+        m_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
         return {
             "target": "js",
             "files": [str(wc_path), str(wasm_path), str(mjs_path), str(dts_path), str(m_path)],
@@ -693,7 +1010,7 @@ def build_artifacts(
             "imports": info["imports"],
             "has_simd128": info.get("has_simd128"),
             "skipped_exports": skipped,
-            "manifest": info["manifest"],
+            "manifest": man,
         }
 
     raise XLError(f"unsupported build target: {target!r} (expected c, python, or js)")
@@ -750,11 +1067,17 @@ def run_xl_program(
     if ret.base == "void":
         driver.append(f"    {call};")
         driver.append("    return 0;")
-    elif ret.base in ("f32", "f64"):
+    elif ret.base == "f32":
         driver.append(f'    printf("%.9g\\n", (double)({call}));')
+        driver.append("    return 0;")
+    elif ret.base == "f64":
+        driver.append(f'    printf("%.17g\\n", (double)({call}));')
         driver.append("    return 0;")
     elif ret.base == "bool":
         driver.append(f'    printf("%s\\n", ({call}) ? "true" : "false");')
+        driver.append("    return 0;")
+    elif ret.base in ("u8", "u16", "u32", "u64", "usize"):
+        driver.append(f'    printf("%llu\\n", (unsigned long long)({call}));')
         driver.append("    return 0;")
     else:
         driver.append(f'    printf("%lld\\n", (long long)({call}));')

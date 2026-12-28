@@ -56,6 +56,8 @@ def lex(src: str) -> list[Tok]:
                 j = i + 2
                 while j < n and (src[j].isdigit() or src[j].lower() in "abcdef"):
                     j += 1
+                if j == i + 2:
+                    raise XLError("invalid hex literal", line, col)
             else:
                 while j < n and src[j].isdigit():
                     j += 1

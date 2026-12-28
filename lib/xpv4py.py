@@ -76,17 +76,25 @@ def _check_safe_lib(path, uid):
         raise RuntimeError(f"shared library owned by uid {st.st_uid}, expected {uid}: {path}")
 
 
+def _cache_digest(xl_path, c_flags):
+    h = hashlib.sha256()
+    with open(xl_path, "rb") as fh:
+        h.update(fh.read())
+    h.update(b"\0xl_version\0" + xlc.__version__.encode("utf-8"))
+    rt_path = os.path.join(ROOT, "runtime", "xl_runtime.h")
+    with open(rt_path, "rb") as fh:
+        h.update(b"\0xl_runtime\0" + hashlib.sha256(fh.read()).digest())
+    h.update(b"\0cflags\0" + " ".join(c_flags).encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
 def _build(rows, pages, dim, k):
     """Compile lib/xpv4.xl for this shape and return the loaded CDLL."""
     for label, v in (("rows", rows), ("pages", pages), ("dim", dim), ("k", k)):
         if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
             raise ValueError(f"{label} must be a positive int, got {v!r}")
     c_flags = xlc.default_c_flags(fast_math=False)
-    h = hashlib.sha256()
-    with open(os.path.join(HERE, "xpv4.xl"), "rb") as fh:
-        h.update(fh.read())
-    h.update(" ".join(c_flags).encode("utf-8"))
-    key = f"{rows}_{pages}_{dim}_{k}_{h.hexdigest()[:12]}"
+    key = f"{rows}_{pages}_{dim}_{k}_{_cache_digest(os.path.join(HERE, 'xpv4.xl'), c_flags)}"
     if key in _LIBS:
         return _LIBS[key]
 
@@ -193,16 +201,35 @@ class Index:
 
     def __init__(self, keys, k=8, pages=None, seed=0, order=None):
         self.keys = np.ascontiguousarray(keys, dtype=np.float32)
+        if self.keys.ndim != 2:
+            raise ValueError(f"keys must be 2D (N, D), got shape {self.keys.shape}")
         rows, dim = self.keys.shape
+        if rows <= 0 or dim <= 0:
+            raise ValueError(f"keys dimensions must be positive, got {self.keys.shape}")
+        if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
+            raise ValueError(f"k must be a positive int, got {k!r}")
+        if pages is not None and (isinstance(pages, bool) or not isinstance(pages, int) or pages <= 0):
+            raise ValueError(f"pages must be a positive int, got {pages!r}")
         self.k = min(k, rows)
-        self.pages = pages or _pages_for(rows)
+        self.pages = pages if pages is not None else _pages_for(rows)
         if rows % self.pages:
             raise ValueError(f"pages={self.pages} must divide rows={rows}")
+        if order is not None:
+            order_arr = np.asarray(order)
+            if order_arr.ndim != 1 or order_arr.shape[0] != rows:
+                raise ValueError(f"order must be 1D of length {rows}, got shape {order_arr.shape}")
+            if not np.issubdtype(order_arr.dtype, np.integer) or order_arr.dtype == np.bool_:
+                raise ValueError(f"order must have integer dtype, got {order_arr.dtype}")
+            if int(order_arr.min()) < 0 or int(order_arr.max()) >= rows:
+                raise ValueError(f"order entries must lie in [0, {rows})")
+            self.order = np.asarray(order_arr, dtype=np.int32)
+        else:
+            self.order = np.asarray(
+                np.argsort(_kmeans(self.keys, self.pages, seed=seed), kind="stable"),
+                dtype=np.int32,
+            )
         self.lib = _build(rows, self.pages, dim, self.k)
         self.dim = dim
-        if order is None:
-            order = np.argsort(_kmeans(self.keys, self.pages, seed=seed), kind="stable")
-        self.order = np.asarray(order, np.int32)
         self.db = np.ascontiguousarray(self.keys[self.order])
         self.lo = np.empty((self.pages, dim), np.float32)
         self.hi = np.empty((self.pages, dim), np.float32)

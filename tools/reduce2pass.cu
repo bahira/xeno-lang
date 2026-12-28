@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
 #include <cmath>
 #include <ctime>
 #include <cuda_runtime.h>
@@ -14,7 +15,7 @@ __device__ float block_sum(float v, float* s) {
     v = warp_sum(v);
     if (!lane) s[wid] = v;
     __syncthreads();
-    v = (threadIdx.x < (blockDim.x >> 5)) ? s[threadIdx.x] : 0.f;
+    v = (threadIdx.x < ((blockDim.x + 31) >> 5)) ? s[threadIdx.x] : 0.f;
     if (!wid) v = warp_sum(v);
     return v;
 }
@@ -28,7 +29,7 @@ __global__ void reduce_1block(const float* x, long n, float* out) {
 __global__ void reduce_pass1(const float* x, long n, float* partial) {
     __shared__ float s[32];
     float acc = 0;
-    for (long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) acc += x[i];
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; n > 0 && i < (size_t)n; i += (size_t)gridDim.x * blockDim.x) acc += x[i];
     acc = block_sum(acc, s);
     if (!threadIdx.x) partial[blockIdx.x] = acc;
 }

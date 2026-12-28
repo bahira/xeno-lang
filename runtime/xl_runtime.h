@@ -184,9 +184,9 @@ static inline void xl_ternlog_batch_u32(
 }
 
 /* ---- clamp ----
- * Typed inline functions behind a _Generic macro: each argument is evaluated
- * exactly once (a plain macro would evaluate it up to three times). Integer
- * arguments are promoted to int64_t, the widest type the macro can carry. */
+ * Typed inline functions behind a C11 _Generic macro (or C++ overloads): each
+ * argument is evaluated exactly once in C11/C++. Integer arguments widen to
+ * int64_t (signed) or uint64_t (unsigned) so UINT64_MAX never wraps to 0. */
 static inline float xl_clamp_f(float x, float lo, float hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
@@ -196,9 +196,34 @@ static inline double xl_clamp_d(double x, double lo, double hi) {
 static inline int64_t xl_clamp_i(int64_t x, int64_t lo, int64_t hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
+static inline uint64_t xl_clamp_u64(uint64_t x, uint64_t lo, uint64_t hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+#ifdef __cplusplus
+static inline float xl_clamp(float x, float lo, float hi) { return xl_clamp_f(x, lo, hi); }
+static inline double xl_clamp(double x, double lo, double hi) { return xl_clamp_d(x, lo, hi); }
+static inline int64_t xl_clamp(signed char x, int64_t lo, int64_t hi) { return xl_clamp_i(x, lo, hi); }
+static inline int64_t xl_clamp(short x, int64_t lo, int64_t hi) { return xl_clamp_i(x, lo, hi); }
+static inline int64_t xl_clamp(int x, int64_t lo, int64_t hi) { return xl_clamp_i(x, lo, hi); }
+static inline int64_t xl_clamp(long x, int64_t lo, int64_t hi) { return xl_clamp_i(x, lo, hi); }
+static inline int64_t xl_clamp(long long x, int64_t lo, int64_t hi) { return xl_clamp_i(x, lo, hi); }
+static inline uint64_t xl_clamp(unsigned char x, uint64_t lo, uint64_t hi) { return xl_clamp_u64(x, lo, hi); }
+static inline uint64_t xl_clamp(unsigned short x, uint64_t lo, uint64_t hi) { return xl_clamp_u64(x, lo, hi); }
+static inline uint64_t xl_clamp(unsigned int x, uint64_t lo, uint64_t hi) { return xl_clamp_u64(x, lo, hi); }
+static inline uint64_t xl_clamp(unsigned long x, uint64_t lo, uint64_t hi) { return xl_clamp_u64(x, lo, hi); }
+static inline uint64_t xl_clamp(unsigned long long x, uint64_t lo, uint64_t hi) { return xl_clamp_u64(x, lo, hi); }
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define xl_clamp(x, lo, hi) _Generic((x), \
     float: xl_clamp_f, double: xl_clamp_d, \
+    unsigned char: xl_clamp_u64, \
+    unsigned short: xl_clamp_u64, \
+    unsigned int: xl_clamp_u64, \
+    unsigned long: xl_clamp_u64, \
+    unsigned long long: xl_clamp_u64, \
     default: xl_clamp_i)(x, lo, hi)
+#else
+#define xl_clamp(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
+#endif
 
 /* ---- heap strings ----
  * A str is an immutable byte slice: a pointer and a length, passed by value.
@@ -251,14 +276,12 @@ static inline float xl_exp_fast(float x) {
     /* branchless clamp (not early returns): keeps the kernel vectorizable */
     x = x < -87.0f ? -87.0f : (x > 88.0f ? 88.0f : x);
     float n = floorf(x * 1.4426950408889634f + 0.5f);
-    float r = x - n * 0.6931471805599453f;
+    float r = (x - n * 0.693145751953125f) - n * 1.428606765330187e-6f;
     float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666667f +
               r * (0.008333333f + r * (0.0013888889f + r * 0.0001984127f))))));
-    union { uint32_t u; float f; } v;
     int k = (int)n;
     k = k < -126 ? -126 : (k > 127 ? 127 : k);
-    v.u = (uint32_t)(k + 127) << 23;
-    return p * v.f;
+    return p * xl_from_bits_f32((uint32_t)(k + 127) << 23);
 }
 
 static inline float xl_log_fast(float x) {
@@ -819,6 +842,24 @@ static inline uint64_t xl_fv_splitmix64(uint64_t *st) {
     return z ^ (z >> 31);
 }
 
+#if defined(__AVX2__)
+static inline float xl_rt_hadd_ps_256(__m256 vec) {
+    __m128 vlo = _mm256_castps256_ps128(vec);
+    __m128 vhi = _mm256_extractf128_ps(vec, 1);
+    __m128 vsum = _mm_add_ps(vlo, vhi);
+    vsum = _mm_add_ps(vsum, _mm_movehl_ps(vsum, vsum));
+    vsum = _mm_add_ss(vsum, _mm_shuffle_ps(vsum, vsum, 1));
+    return _mm_cvtss_f32(vsum);
+}
+static inline double xl_rt_hadd_pd_256(__m256d vec) {
+    __m128d vlo = _mm256_castpd256_pd128(vec);
+    __m128d vhi = _mm256_extractf128_pd(vec, 1);
+    __m128d vsum = _mm_add_pd(vlo, vhi);
+    vsum = _mm_add_sd(vsum, _mm_unpackhi_pd(vsum, vsum));
+    return _mm_cvtsd_f64(vsum);
+}
+#endif
+
 /* Verify mat_c[rows_m,cols_n] == mat_a[rows_m,inner_k] * mat_b[inner_k,cols_n] in O(MK + KN + MN).
  * Uses stack storage for cols_n, inner_k <= 512 and malloc fallback beyond 512. */
 static inline int xl_freivalds_verify_f32(
@@ -844,10 +885,10 @@ static inline int xl_freivalds_verify_f32(
         uv = uv_heap;
     }
     uint64_t nonce = xl_fv_next_nonce();
-    uint64_t rng = 0x517cc1b727220a95ULL
-                 ^ ((uint64_t)rows_m * 1315423911ULL)
-                 ^ ((uint64_t)inner_k * 2654435761ULL)
-                 ^ (nonce * 0x9e3779b97f4a7c15ULL);
+    uint64_t rng = UINT64_C(0x517cc1b727220a95)
+                 ^ ((uint64_t)rows_m * UINT64_C(1315423911))
+                 ^ ((uint64_t)inner_k * UINT64_C(2654435761))
+                 ^ (nonce * UINT64_C(0x9e3779b97f4a7c15));
     int ok = 1;
     for (int pi = 0; pi < n_probes; pi++) {
         for (int ni = 0; ni < cols_n; ni++) rv[ni] = (xl_fv_splitmix64(&rng) & 1ULL) ? 1.0f : -1.0f;
@@ -856,10 +897,25 @@ static inline int xl_freivalds_verify_f32(
             float s = 0.0f;
             int ni = 0;
 #if defined(__AVX512F__)
-            __m512 acc = _mm512_setzero_ps();
-            for (; ni + 16 <= cols_n; ni += 16)
-                acc = _mm512_fmadd_ps(_mm512_loadu_ps(bk + ni), _mm512_loadu_ps(rv + ni), acc);
-            s = _mm512_reduce_add_ps(acc);
+            __m512 acc0 = _mm512_setzero_ps();
+            __m512 acc1 = _mm512_setzero_ps();
+            for (; ni <= cols_n - 32; ni += 32) {
+                acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(bk + ni), _mm512_loadu_ps(rv + ni), acc0);
+                acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(bk + ni + 16), _mm512_loadu_ps(rv + ni + 16), acc1);
+            }
+            for (; ni <= cols_n - 16; ni += 16)
+                acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(bk + ni), _mm512_loadu_ps(rv + ni), acc0);
+            s = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+#elif defined(__AVX2__) && defined(__FMA__)
+            __m256 acc0 = _mm256_setzero_ps();
+            __m256 acc1 = _mm256_setzero_ps();
+            for (; ni <= cols_n - 16; ni += 16) {
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(bk + ni), _mm256_loadu_ps(rv + ni), acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(bk + ni + 8), _mm256_loadu_ps(rv + ni + 8), acc1);
+            }
+            for (; ni <= cols_n - 8; ni += 8)
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(bk + ni), _mm256_loadu_ps(rv + ni), acc0);
+            s = xl_rt_hadd_ps_256(_mm256_add_ps(acc0, acc1));
 #endif
             for (; ni < cols_n; ni++) s += bk[ni] * rv[ni];
             uv[ki] = s;
@@ -871,18 +927,43 @@ static inline int xl_freivalds_verify_f32(
             float sv = 0.0f, sw = 0.0f;
             int ki = 0, ni = 0;
 #if defined(__AVX512F__)
-            __m512 av = _mm512_setzero_ps();
-            for (; ki + 16 <= inner_k; ki += 16)
-                av = _mm512_fmadd_ps(_mm512_loadu_ps(am + ki), _mm512_loadu_ps(uv + ki), av);
-            sv = _mm512_reduce_add_ps(av);
-            __m512 aw = _mm512_setzero_ps();
-            for (; ni + 16 <= cols_n; ni += 16)
-                aw = _mm512_fmadd_ps(_mm512_loadu_ps(cm + ni), _mm512_loadu_ps(rv + ni), aw);
-            sw = _mm512_reduce_add_ps(aw);
+            __m512 av0 = _mm512_setzero_ps(), av1 = _mm512_setzero_ps();
+            for (; ki <= inner_k - 32; ki += 32) {
+                av0 = _mm512_fmadd_ps(_mm512_loadu_ps(am + ki), _mm512_loadu_ps(uv + ki), av0);
+                av1 = _mm512_fmadd_ps(_mm512_loadu_ps(am + ki + 16), _mm512_loadu_ps(uv + ki + 16), av1);
+            }
+            for (; ki <= inner_k - 16; ki += 16)
+                av0 = _mm512_fmadd_ps(_mm512_loadu_ps(am + ki), _mm512_loadu_ps(uv + ki), av0);
+            sv = _mm512_reduce_add_ps(_mm512_add_ps(av0, av1));
+            __m512 aw0 = _mm512_setzero_ps(), aw1 = _mm512_setzero_ps();
+            for (; ni <= cols_n - 32; ni += 32) {
+                aw0 = _mm512_fmadd_ps(_mm512_loadu_ps(cm + ni), _mm512_loadu_ps(rv + ni), aw0);
+                aw1 = _mm512_fmadd_ps(_mm512_loadu_ps(cm + ni + 16), _mm512_loadu_ps(rv + ni + 16), aw1);
+            }
+            for (; ni <= cols_n - 16; ni += 16)
+                aw0 = _mm512_fmadd_ps(_mm512_loadu_ps(cm + ni), _mm512_loadu_ps(rv + ni), aw0);
+            sw = _mm512_reduce_add_ps(_mm512_add_ps(aw0, aw1));
+#elif defined(__AVX2__) && defined(__FMA__)
+            __m256 av0 = _mm256_setzero_ps(), av1 = _mm256_setzero_ps();
+            for (; ki <= inner_k - 16; ki += 16) {
+                av0 = _mm256_fmadd_ps(_mm256_loadu_ps(am + ki), _mm256_loadu_ps(uv + ki), av0);
+                av1 = _mm256_fmadd_ps(_mm256_loadu_ps(am + ki + 8), _mm256_loadu_ps(uv + ki + 8), av1);
+            }
+            for (; ki <= inner_k - 8; ki += 8)
+                av0 = _mm256_fmadd_ps(_mm256_loadu_ps(am + ki), _mm256_loadu_ps(uv + ki), av0);
+            sv = xl_rt_hadd_ps_256(_mm256_add_ps(av0, av1));
+            __m256 aw0 = _mm256_setzero_ps(), aw1 = _mm256_setzero_ps();
+            for (; ni <= cols_n - 16; ni += 16) {
+                aw0 = _mm256_fmadd_ps(_mm256_loadu_ps(cm + ni), _mm256_loadu_ps(rv + ni), aw0);
+                aw1 = _mm256_fmadd_ps(_mm256_loadu_ps(cm + ni + 8), _mm256_loadu_ps(rv + ni + 8), aw1);
+            }
+            for (; ni <= cols_n - 8; ni += 8)
+                aw0 = _mm256_fmadd_ps(_mm256_loadu_ps(cm + ni), _mm256_loadu_ps(rv + ni), aw0);
+            sw = xl_rt_hadd_ps_256(_mm256_add_ps(aw0, aw1));
 #endif
             for (; ki < inner_k; ki++) sv += am[ki] * uv[ki];
             for (; ni < cols_n; ni++) sw += cm[ni] * rv[ni];
-            if (!__builtin_isfinite(sv) || !__builtin_isfinite(sw)) { ok = 0; goto fv_done; }
+            if (!isfinite(sv) || !isfinite(sw)) { ok = 0; goto fv_done; }
             float diff = sv - sw; if (diff < 0.0f) diff = -diff;
             float rf = sw < 0.0f ? -sw : sw;
             if (diff > max_d) max_d = diff;
@@ -1571,7 +1652,47 @@ static inline double xl_down_signsafe(double x, double eta_rel, double delta_abs
 static inline double xl_box_dot_ub(const float *q, const float *lo_box, const float *hi_box, size_t dim) {
     if (!q || !lo_box || !hi_box || dim == 0) return 0.0;
     double hi = 0.0, abs_sum = 0.0;
-    for (size_t i = 0; i < dim; ++i) {
+    size_t i = 0;
+#if defined(__AVX512F__)
+    {
+        const size_t n8 = dim & ~(size_t)7;
+        __m512d vhi = _mm512_setzero_pd(), vabs = _mm512_setzero_pd();
+        const __m512d vzero = _mm512_setzero_pd();
+        const __m512i vsign = _mm512_castpd_si512(_mm512_set1_pd(-0.0));
+        for (; i < n8; i += 8) {
+            __m512d vq = _mm512_cvtps_pd(_mm256_loadu_ps(q + i));
+            __m512d vlo = _mm512_cvtps_pd(_mm256_loadu_ps(lo_box + i));
+            __m512d vhb = _mm512_cvtps_pd(_mm256_loadu_ps(hi_box + i));
+            __mmask8 mge = _mm512_cmp_pd_mask(vq, vzero, _CMP_GE_OQ);
+            __m512d vb = _mm512_mask_mov_pd(vlo, mge, vhb);
+            __m512d vt = _mm512_mul_pd(vq, vb);
+            vhi = _mm512_add_pd(vhi, vt);
+            vabs = _mm512_add_pd(vabs, _mm512_castsi512_pd(_mm512_andnot_si512(vsign, _mm512_castpd_si512(vt))));
+        }
+        hi = _mm512_reduce_add_pd(vhi);
+        abs_sum = _mm512_reduce_add_pd(vabs);
+    }
+#elif defined(__AVX2__)
+    {
+        const size_t n4 = dim & ~(size_t)3;
+        __m256d vhi = _mm256_setzero_pd(), vabs = _mm256_setzero_pd();
+        const __m256d vzero = _mm256_setzero_pd();
+        const __m256d vsign = _mm256_set1_pd(-0.0);
+        for (; i < n4; i += 4) {
+            __m256d vq = _mm256_cvtps_pd(_mm_loadu_ps(q + i));
+            __m256d vlo = _mm256_cvtps_pd(_mm_loadu_ps(lo_box + i));
+            __m256d vhb = _mm256_cvtps_pd(_mm_loadu_ps(hi_box + i));
+            __m256d mge = _mm256_cmp_pd(vq, vzero, _CMP_GE_OQ);
+            __m256d vb = _mm256_blendv_pd(vlo, vhb, mge);
+            __m256d vt = _mm256_mul_pd(vq, vb);
+            vhi = _mm256_add_pd(vhi, vt);
+            vabs = _mm256_add_pd(vabs, _mm256_andnot_pd(vsign, vt));
+        }
+        hi = xl_rt_hadd_pd_256(vhi);
+        abs_sum = xl_rt_hadd_pd_256(vabs);
+    }
+#endif
+    for (; i < dim; ++i) {
         double qi = (double)q[i];
         double t = qi >= 0.0 ? qi * (double)hi_box[i] : qi * (double)lo_box[i];
         hi += t;
@@ -1584,7 +1705,57 @@ static inline double xl_box_dot_ub(const float *q, const float *lo_box, const fl
 static inline double xl_box_abs_lb(const float *q, const float *lo_box, const float *hi_box, size_t dim) {
     if (!q || !lo_box || !hi_box || dim == 0) return 0.0;
     double lo = 0.0, hi = 0.0, abs_lo = 0.0, abs_hi = 0.0;
-    for (size_t i = 0; i < dim; ++i) {
+    size_t i = 0;
+#if defined(__AVX512F__)
+    {
+        const size_t n8 = dim & ~(size_t)7;
+        __m512d vlo_acc = _mm512_setzero_pd(), vhi_acc = _mm512_setzero_pd();
+        __m512d vabs_lo = _mm512_setzero_pd(), vabs_hi = _mm512_setzero_pd();
+        const __m512d vzero = _mm512_setzero_pd();
+        const __m512i vsign = _mm512_castpd_si512(_mm512_set1_pd(-0.0));
+        for (; i < n8; i += 8) {
+            __m512d vq = _mm512_cvtps_pd(_mm256_loadu_ps(q + i));
+            __m512d vlo = _mm512_cvtps_pd(_mm256_loadu_ps(lo_box + i));
+            __m512d vhb = _mm512_cvtps_pd(_mm256_loadu_ps(hi_box + i));
+            __mmask8 mge = _mm512_cmp_pd_mask(vq, vzero, _CMP_GE_OQ);
+            __m512d vt_lo = _mm512_mul_pd(vq, _mm512_mask_mov_pd(vhb, mge, vlo));
+            __m512d vt_hi = _mm512_mul_pd(vq, _mm512_mask_mov_pd(vlo, mge, vhb));
+            vlo_acc = _mm512_add_pd(vlo_acc, vt_lo);
+            vhi_acc = _mm512_add_pd(vhi_acc, vt_hi);
+            vabs_lo = _mm512_add_pd(vabs_lo, _mm512_castsi512_pd(_mm512_andnot_si512(vsign, _mm512_castpd_si512(vt_lo))));
+            vabs_hi = _mm512_add_pd(vabs_hi, _mm512_castsi512_pd(_mm512_andnot_si512(vsign, _mm512_castpd_si512(vt_hi))));
+        }
+        lo = _mm512_reduce_add_pd(vlo_acc);
+        hi = _mm512_reduce_add_pd(vhi_acc);
+        abs_lo = _mm512_reduce_add_pd(vabs_lo);
+        abs_hi = _mm512_reduce_add_pd(vabs_hi);
+    }
+#elif defined(__AVX2__)
+    {
+        const size_t n4 = dim & ~(size_t)3;
+        __m256d vlo_acc = _mm256_setzero_pd(), vhi_acc = _mm256_setzero_pd();
+        __m256d vabs_lo = _mm256_setzero_pd(), vabs_hi = _mm256_setzero_pd();
+        const __m256d vzero = _mm256_setzero_pd();
+        const __m256d vsign = _mm256_set1_pd(-0.0);
+        for (; i < n4; i += 4) {
+            __m256d vq = _mm256_cvtps_pd(_mm_loadu_ps(q + i));
+            __m256d vlo = _mm256_cvtps_pd(_mm_loadu_ps(lo_box + i));
+            __m256d vhb = _mm256_cvtps_pd(_mm_loadu_ps(hi_box + i));
+            __m256d mge = _mm256_cmp_pd(vq, vzero, _CMP_GE_OQ);
+            __m256d vt_lo = _mm256_mul_pd(vq, _mm256_blendv_pd(vhb, vlo, mge));
+            __m256d vt_hi = _mm256_mul_pd(vq, _mm256_blendv_pd(vlo, vhb, mge));
+            vlo_acc = _mm256_add_pd(vlo_acc, vt_lo);
+            vhi_acc = _mm256_add_pd(vhi_acc, vt_hi);
+            vabs_lo = _mm256_add_pd(vabs_lo, _mm256_andnot_pd(vsign, vt_lo));
+            vabs_hi = _mm256_add_pd(vabs_hi, _mm256_andnot_pd(vsign, vt_hi));
+        }
+        lo = xl_rt_hadd_pd_256(vlo_acc);
+        hi = xl_rt_hadd_pd_256(vhi_acc);
+        abs_lo = xl_rt_hadd_pd_256(vabs_lo);
+        abs_hi = xl_rt_hadd_pd_256(vabs_hi);
+    }
+#endif
+    for (; i < dim; ++i) {
         double qi = (double)q[i];
         double t_lo = qi >= 0.0 ? qi * (double)lo_box[i] : qi * (double)hi_box[i];
         double t_hi = qi >= 0.0 ? qi * (double)hi_box[i] : qi * (double)lo_box[i];

@@ -116,8 +116,13 @@ int main(void) {
 class TestXenoCodec(unittest.TestCase):
     def test_codec_matches_reference(self):
         code, manifest, _ = xlc.compile_path(os.path.join(ROOT, "lib", "xeno.xl"))
-        self.assertEqual({m["name"] for m in manifest},
-                         {"bf16_pack", "bf16_unpack", "xeno_pack", "xeno_unpack"})
+        self.assertEqual(
+            {m["name"] for m in manifest},
+            {
+                "bf16_pack", "bf16_unpack", "xeno_pack", "xeno_unpack",
+                "bf16_pack_dyn", "bf16_unpack_dyn", "xeno_pack_dyn", "xeno_unpack_dyn",
+            },
+        )
         with tempfile.TemporaryDirectory() as d:
             c = os.path.join(d, "xeno.c")
             drv = os.path.join(d, "main.c")

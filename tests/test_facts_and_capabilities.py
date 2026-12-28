@@ -119,7 +119,7 @@ fn strict_kernel(x: i32) -> i32 {
             "@prop\nstruct S { x: i32 }\n",
             "@prop(1)\nfn p(x: i32) -> bool { return x == x }\n",
             "@prop\nfn p(x: f32) -> f32 { return x }\n",
-            "@prop\nfn p(a: f32[4]) -> bool { return a[0] == a[0] }\n",
+            "@prop\nfn p(a: &f32) -> bool { return true }\n",
             "@prop\nfn p<N: usize>(x: i32) -> bool { return x == x }\n",
         ]
         for bad in bad_props:
@@ -334,7 +334,7 @@ fn prop_float_cap(x: f64) -> bool {
             self.assertTrue(verify_facts_receipt(facts)["valid"])
 
     def test_persistent_engine_kernel_invariants_via_propcheck(self) -> None:
-        src_path = REPO / "tests" / "persistent_engine.xl"
+        src_path = xlc.find_lib_dir() / "persistent_engine.xl"
         code, _manifest, _sources = xlc.compile_path(str(src_path))
         with tempfile.TemporaryDirectory(prefix="xl_prop_persist_") as td:
             c_path = Path(td) / "pe.c"

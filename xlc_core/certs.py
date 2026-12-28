@@ -5,23 +5,25 @@ Security guarantees:
   to prevent C/CUDA/WGSL comment or code injection.
 - Verifies canonical SHA-256 matching `bahira/kernel-forge` (`kernelforge/bernstein.py`).
 - Optionally verifies RFC 8032 Ed25519 signature (`ed25519_pubkey` + `ed25519_sig`)
-  over `b"xl-cert-v1:" + bytes.fromhex(sha256)`.
+  over `b"xl-cert-v1:" + bytes.fromhex(ed25519_pubkey) + bytes.fromhex(sha256)`.
 - Does NOT mutate payload keys when `degree` is omitted, fixing the double-verify bug.
 - Emits mandatory domain-clamping guards inside every C/CUDA/WGSL Horner evaluator.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import math
 import re
+import struct
 from pathlib import Path
 from typing import Any, Optional, Union
 
 from . import ed25519
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
-_SCHEMA_RE = re.compile(r"^[A-Za-z0-9_./:-]+$")
+ALLOWED_SCHEMAS = frozenset({"kernelforge.bernstein_cert/1.0"})
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 _SIG_DOMAIN = b"xl-cert-v1:"
@@ -50,9 +52,54 @@ def _fmt_f64_lit(val: float) -> str:
     return s
 
 
+def _f32_nextup(val: float) -> float:
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0 if val <= 0.0 else val
+    f = ctypes.c_float(val).value
+    if f >= val and math.isfinite(f):
+        return f
+    bits = struct.unpack("<I", struct.pack("<f", f))[0]
+    if bits >= 0x7F7FFFFF:
+        return f
+    nxt = struct.unpack("<f", struct.pack("<I", bits + 1))[0]
+    return nxt if nxt >= val else struct.unpack("<f", struct.pack("<I", bits + 2))[0]
+
+
+def _wgsl_f32_sup_bound(cert: dict[str, Any]) -> float:
+    """Widen f64 certificate sup_bound upward to soundly cover f32 Horner rounding."""
+    lo, hi = float(cert["domain"][0]), float(cert["domain"][1])
+    poly = [float(c) for c in cert["poly_f64"]]
+    base_sup = float(cert["sup_bound"])
+    if base_sup == 0.0 and all(c == 0.0 for c in poly):
+        return 0.0
+    deg = len(poly) - 1
+    u32 = 2.0 ** -24
+    eta32 = 2.0 ** -149
+    lo_f32 = float(ctypes.c_float(lo).value)
+    hi_f32 = float(ctypes.c_float(hi).value)
+    xmax = math.nextafter(max(abs(lo), abs(hi), abs(lo_f32), abs(hi_f32)), math.inf)
+    coeff_err = 0.0
+    abs_poly_hat = 0.0
+    abs_deriv = 0.0
+    xk = 1.0
+    for k, ck in enumerate(poly):
+        ck_hat = float(ctypes.c_float(ck).value)
+        coeff_err += abs(ck_hat - ck) * xk
+        abs_poly_hat += abs(ck_hat) * xk
+        if k >= 1:
+            abs_deriv += k * abs(ck) * (xk / xmax if xmax > 0.0 else 0.0)
+        xk = math.nextafter(xk * xmax, math.inf) if xmax > 0.0 else 0.0
+    steps = 2 * max(deg, 1)
+    gamma = (steps * u32) / max(1.0 - steps * u32, 0.5)
+    clamp_shift = max(abs(lo_f32 - lo), abs(hi_f32 - hi))
+    horner_err = coeff_err + gamma * abs_poly_hat + (steps + 2) * eta32 + abs_deriv * clamp_shift
+    total = math.nextafter(math.nextafter(base_sup + horner_err, math.inf), math.inf)
+    return _f32_nextup(total)
+
+
 def _canonical_sha256(cert: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 excluding `sha256` and detached `ed25519_sig`."""
-    unsigned = {k: v for k, v in cert.items() if k not in ("sha256", "ed25519_sig")}
+    """Compute canonical SHA-256 excluding `sha256`, `ed25519_pubkey`, and `ed25519_sig`."""
+    unsigned = {k: v for k, v in cert.items() if k not in ("sha256", "ed25519_pubkey", "ed25519_sig")}
     canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
@@ -86,7 +133,7 @@ def verify_cert_payload(
     """Validate schema, numeric bounds, SHA-256, and optional Ed25519 signature.
 
     Matches bahira/kernel-forge (kernelforge/bernstein.py:249-262):
-        unsigned = {k: v for k, v in cert.items() if k not in ("sha256", "ed25519_sig")}
+        unsigned = {k: v for k, v in cert.items() if k not in ("sha256", "ed25519_pubkey", "ed25519_sig")}
         sha256(json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     """
     if not isinstance(cert, dict):
@@ -99,10 +146,10 @@ def verify_cert_payload(
         raise error_cls(f"certificate invalid name: {name!r}")
     if "schema" in cert:
         schema = cert["schema"]
-        if not isinstance(schema, str) or not _SCHEMA_RE.match(schema):
+        if not isinstance(schema, str) or schema not in ALLOWED_SCHEMAS:
             raise error_cls(
-                f"certificate {name!r}: invalid schema string {schema!r} "
-                f"(allowed chars: [A-Za-z0-9_./:-])"
+                f"certificate {name!r}: unsupported schema {schema!r} "
+                f"(allowed: {sorted(ALLOWED_SCHEMAS)})"
             )
     domain = cert.get("domain")
     if (
@@ -162,7 +209,7 @@ def verify_cert_payload(
                 f"certificate {name!r}: Ed25519 pubkey mismatch: "
                 f"expected {exp_pk}, got {pk_hex.lower()}"
             )
-        msg = _SIG_DOMAIN + bytes.fromhex(expected)
+        msg = _SIG_DOMAIN + bytes.fromhex(pk_hex) + bytes.fromhex(expected)
         if not ed25519.verify(bytes.fromhex(pk_hex), msg, bytes.fromhex(sig_hex)):
             raise error_cls(f"certificate {name!r}: invalid Ed25519 signature")
 
@@ -184,17 +231,19 @@ def sign_cert_payload(
     private_seed_hex: str,
     error_cls: type[Exception] = ValueError,
 ) -> dict[str, Any]:
-    """Attach `ed25519_pubkey`, recompute canonical SHA-256, and sign with Ed25519."""
+    """Attach `ed25519_pubkey` and `ed25519_sig` while preserving content-addressed `sha256`."""
     seed_s = private_seed_hex.strip()
     if not _HEX64_RE.match(seed_s):
         raise error_cls("Ed25519 private seed must be 64 hex characters (32 bytes)")
     seed = bytes.fromhex(seed_s)
-    pub_hex = ed25519.public_key_from_seed(seed).hex()
+    pub_bytes = ed25519.public_key_from_seed(seed)
+    pub_hex = pub_bytes.hex()
     base = {k: v for k, v in cert.items() if k not in ("sha256", "ed25519_sig", "ed25519_pubkey")}
-    base["ed25519_pubkey"] = pub_hex
     sha = _canonical_sha256(base)
     base["sha256"] = sha
-    base["ed25519_sig"] = ed25519.sign(seed, _SIG_DOMAIN + bytes.fromhex(sha)).hex()
+    base["ed25519_pubkey"] = pub_hex
+    msg = _SIG_DOMAIN + pub_bytes + bytes.fromhex(sha)
+    base["ed25519_sig"] = ed25519.sign(seed, msg).hex()
     return verify_cert_payload(base, error_cls=error_cls, expected_pubkey=pub_hex, require_signature=True)
 
 
@@ -285,10 +334,12 @@ def emit_cert_wgsl(certs: list[dict[str, Any]]) -> str:
         deg = c.get("degree", len(poly) - 1)
         schema = c.get("schema", "kernelforge.bernstein_cert/1.0")
         signed = 1 if (c.get("ed25519_sig") and c.get("ed25519_pubkey")) else 0
+        wgsl_sup = _wgsl_f32_sup_bound(c)
         lines.append(f"// @certified ({schema}, {cert_verification_mode(c)})")
         lines.append(f"// XL_CERT_{up}_SHA256 = {c['sha256']}")
+        lines.append(f"// f64 sup_bound={c['sup_bound']!r}, widened for f32 Horner rounding")
         lines.append(f"const XL_CERT_{up}_SIGNED: u32 = {signed}u;")
-        lines.append(f"const XL_CERT_{up}_SUP_BOUND: f32 = {_fmt_f32_wgsl(c['sup_bound'])};")
+        lines.append(f"const XL_CERT_{up}_SUP_BOUND: f32 = {_fmt_f32_wgsl(wgsl_sup)};")
         lines.append(f"const XL_CERT_{up}_DOMAIN_LO: f32 = {_fmt_f32_wgsl(lo)};")
         lines.append(f"const XL_CERT_{up}_DOMAIN_HI: f32 = {_fmt_f32_wgsl(hi)};")
         lines.append(f"const XL_CERT_{up}_DEGREE: u32 = {deg}u;")

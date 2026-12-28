@@ -47,6 +47,7 @@ fn tensor_init(t: &Tensor, rows: usize, cols: usize) -> bool {
 @export
 fn tensor_add(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
   if !tensor_same(a, b) { return false }
+  if a.rows > 0 && a.cols > TCAP / a.rows { return false }
   out.rows = a.rows
   out.cols = a.cols
   for i in 0..(a.rows * a.cols) { out.data[i] = a.data[i] + b.data[i] }
@@ -56,6 +57,7 @@ fn tensor_add(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
 @export
 fn tensor_mul(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
   if !tensor_same(a, b) { return false }
+  if a.rows > 0 && a.cols > TCAP / a.rows { return false }
   out.rows = a.rows
   out.cols = a.cols
   for i in 0..(a.rows * a.cols) { out.data[i] = a.data[i] * b.data[i] }
@@ -64,6 +66,7 @@ fn tensor_mul(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
 
 @export
 fn tensor_scale(out: &Tensor, a: &Tensor, s: f32) -> bool {
+  if a.rows > 0 && a.cols > TCAP / a.rows { return false }
   out.rows = a.rows
   out.cols = a.cols
   for i in 0..(a.rows * a.cols) { out.data[i] = a.data[i] * s }
@@ -72,6 +75,7 @@ fn tensor_scale(out: &Tensor, a: &Tensor, s: f32) -> bool {
 
 @export
 fn tensor_relu(out: &Tensor, a: &Tensor) -> bool {
+  if a.rows > 0 && a.cols > TCAP / a.rows { return false }
   out.rows = a.rows
   out.cols = a.cols
   for i in 0..(a.rows * a.cols) {
@@ -108,7 +112,9 @@ fn tensor_mean(t: &Tensor) -> f32 {
 @export
 fn tensor_matmul(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
   if a.cols != b.rows { return false }
-  if a.rows * b.cols > TCAP { return false }
+  if a.rows > 0 && a.cols > TCAP / a.rows { return false }
+  if b.rows > 0 && b.cols > TCAP / b.rows { return false }
+  if a.rows > 0 && b.cols > TCAP / a.rows { return false }
   out.rows = a.rows
   out.cols = b.cols
   for i in 0..a.rows {
@@ -126,6 +132,8 @@ fn tensor_matmul(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
 // Softmax per row (a rank-2 tensor; a single row is a 1 x cols tensor).
 @export
 fn tensor_softmax(out: &Tensor, a: &Tensor) -> bool {
+  if a.rows == 0 || a.cols == 0 { return false }
+  if a.cols > TCAP / a.rows { return false }
   out.rows = a.rows
   out.cols = a.cols
   for r in 0..a.rows {

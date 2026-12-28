@@ -33,8 +33,12 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if (REPO_ROOT / "xlc.py").is_file() and str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+import xlc  # noqa: E402
+
 RUNTIME_DIR = REPO_ROOT / "runtime"
-XL_SOURCE = REPO_ROOT / "tests" / "specializer_gates.xl"
+XL_SOURCE = xlc.find_lib_dir() / "specializer_gates.xl"
 XLC_PATH = REPO_ROOT / "xlc.py"
 
 STAGES: Tuple[str, ...] = (

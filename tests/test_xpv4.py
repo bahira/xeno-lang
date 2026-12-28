@@ -178,9 +178,13 @@ int main(void) {
 }
 """
 
-EXPORTS = {"xpv4_topk_bb", "xpv4_reorder", "xpv4_topk_bb_mapped",
-           "xpv4_page_bounds", "xpv4_topk_prepared",
-           "hamming64_sketch", "hamming_dist64", "m61_reduce", "m61_mul", "m61_hash"}
+EXPORTS = {
+    "xpv4_topk_bb", "xpv4_reorder", "xpv4_topk_bb_mapped",
+    "xpv4_page_bounds", "xpv4_topk_prepared",
+    "hamming64_sketch", "hamming_dist64", "m61_reduce", "m61_mul", "m61_hash",
+    "hamming64_sketch_dyn", "hamming_dist64_dyn",
+    "xpv4_page_bounds_dyn", "xpv4_reorder_dyn", "xpv4_topk_prepared_dyn",
+}
 
 
 class TestXpv4(unittest.TestCase):

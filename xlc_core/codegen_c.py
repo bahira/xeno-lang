@@ -63,16 +63,161 @@ from .checker import Checker
 from .ir import LoopAnalyzer
 from .wasm import verify_wasm_zero_imports
 
+_WASM128_SIMD_HELPERS = [
+    "XL_SIMD_FN v128_t xl_vround_wasm128(v128_t v) {",
+    "    v128_t h = wasm_v128_or(wasm_v128_and(v, wasm_i32x4_splat((int)0x80000000u)),",
+    "                            wasm_f32x4_splat(0.5f));",
+    "    return wasm_f32x4_trunc(wasm_f32x4_add(v, h));",
+    "}",
+    "XL_SIMD_FN v128_t xl_vexp_fast_wasm128(v128_t x) {",
+    "    v128_t vlo = wasm_f32x4_splat(-87.0f);",
+    "    v128_t vhi = wasm_f32x4_splat(88.0f);",
+    "    x = wasm_f32x4_pmax(wasm_f32x4_pmin(x, vhi), vlo);",
+    "    v128_t n = wasm_f32x4_floor(wasm_f32x4_add(wasm_f32x4_mul(x, wasm_f32x4_splat(1.4426950408889634f)), wasm_f32x4_splat(0.5f)));",
+    "    v128_t r = wasm_f32x4_sub(wasm_f32x4_sub(x, wasm_f32x4_mul(n, wasm_f32x4_splat(0.693145751953125f))), wasm_f32x4_mul(n, wasm_f32x4_splat(1.428606765330187e-6f)));",
+    "    v128_t p = wasm_f32x4_add(wasm_f32x4_mul(wasm_f32x4_splat(0.0001984127f), r), wasm_f32x4_splat(0.0013888889f));",
+    "    p = wasm_f32x4_add(wasm_f32x4_mul(p, r), wasm_f32x4_splat(0.008333333f));",
+    "    p = wasm_f32x4_add(wasm_f32x4_mul(p, r), wasm_f32x4_splat(0.041666667f));",
+    "    p = wasm_f32x4_add(wasm_f32x4_mul(p, r), wasm_f32x4_splat(0.16666667f));",
+    "    p = wasm_f32x4_add(wasm_f32x4_mul(p, r), wasm_f32x4_splat(0.5f));",
+    "    p = wasm_f32x4_add(wasm_f32x4_mul(p, r), wasm_f32x4_splat(1.0f));",
+    "    p = wasm_f32x4_add(wasm_f32x4_mul(p, r), wasm_f32x4_splat(1.0f));",
+    "    v128_t ki = wasm_i32x4_trunc_sat_f32x4(n);",
+    "    ki = wasm_i32x4_max(wasm_i32x4_splat(-126), wasm_i32x4_min(wasm_i32x4_splat(127), ki));",
+    "    v128_t pow2 = wasm_i32x4_shl(wasm_i32x4_add(ki, wasm_i32x4_splat(127)), 23);",
+    "    return wasm_f32x4_mul(p, pow2);",
+    "}",
+    "XL_SIMD_FN v128_t xl_vtanh_fast_wasm128(v128_t x) {",
+    "    x = wasm_f32x4_pmax(wasm_f32x4_pmin(x, wasm_f32x4_splat(15.0f)), wasm_f32x4_splat(-15.0f));",
+    "    v128_t e = xl_vexp_fast_wasm128(wasm_f32x4_add(x, x));",
+    "    v128_t v1 = wasm_f32x4_splat(1.0f);",
+    "    return wasm_f32x4_div(wasm_f32x4_sub(e, v1), wasm_f32x4_add(e, v1));",
+    "}",
+    "XL_SIMD_FN v128_t xl_vsigmoid_fast_wasm128(v128_t x) {",
+    "    v128_t v1 = wasm_f32x4_splat(1.0f);",
+    "    return wasm_f32x4_div(v1, wasm_f32x4_add(v1, xl_vexp_fast_wasm128(wasm_f32x4_neg(x))));",
+    "}",
+    "XL_SIMD_FN v128_t xl_vsilu_fast_wasm128(v128_t x) {",
+    "    return wasm_f32x4_mul(x, xl_vsigmoid_fast_wasm128(x));",
+    "}",
+    "XL_SIMD_FN v128_t xl_vgelu_fast_wasm128(v128_t x) {",
+    "    v128_t x2 = wasm_f32x4_mul(x, x);",
+    "    v128_t u = wasm_f32x4_mul(wasm_f32x4_splat(0.7978845608f), wasm_f32x4_add(x, wasm_f32x4_mul(wasm_f32x4_mul(wasm_f32x4_splat(0.044715f), x), x2)));",
+    "    return wasm_f32x4_mul(wasm_f32x4_mul(wasm_f32x4_splat(0.5f), x), wasm_f32x4_add(wasm_f32x4_splat(1.0f), xl_vtanh_fast_wasm128(u)));",
+    "}",
+    "XL_SIMD_FN v128_t xl_vf32_to_bf16_wasm128(v128_t x) {",
+    "    v128_t abs_u = wasm_v128_and(x, wasm_i32x4_splat(0x7FFFFFFF));",
+    "    v128_t is_nan = wasm_i32x4_gt(abs_u, wasm_i32x4_splat(0x7F800000));",
+    "    v128_t lsb = wasm_v128_and(wasm_u32x4_shr(x, 16), wasm_i32x4_splat(1));",
+    "    v128_t bias = wasm_i32x4_add(wasm_i32x4_splat(0x7FFF), lsb);",
+    "    v128_t rne = wasm_u32x4_shr(wasm_i32x4_add(x, bias), 16);",
+    "    v128_t nan_v = wasm_v128_or(wasm_u32x4_shr(x, 16), wasm_i32x4_splat(0x0040));",
+    "    return wasm_v128_bitselect(nan_v, rne, is_nan);",
+    "}",
+    "XL_SIMD_FN float xl_vhadd_f32_wasm128(v128_t v) {",
+    "    v128_t s = wasm_f32x4_add(v, wasm_i32x4_shuffle(v, v, 2, 3, 0, 1));",
+    "    s = wasm_f32x4_add(s, wasm_i32x4_shuffle(s, s, 1, 0, 3, 2));",
+    "    return wasm_f32x4_extract_lane(s, 0);",
+    "}",
+    "XL_SIMD_FN float xl_vhmax_f32_wasm128(v128_t v) {",
+    "    v128_t m = wasm_f32x4_pmax(v, wasm_i32x4_shuffle(v, v, 2, 3, 0, 1));",
+    "    m = wasm_f32x4_pmax(m, wasm_i32x4_shuffle(m, m, 1, 0, 3, 2));",
+    "    return wasm_f32x4_extract_lane(m, 0);",
+    "}",
+    "XL_SIMD_FN float xl_vhmin_f32_wasm128(v128_t v) {",
+    "    v128_t m = wasm_f32x4_pmin(v, wasm_i32x4_shuffle(v, v, 2, 3, 0, 1));",
+    "    m = wasm_f32x4_pmin(m, wasm_i32x4_shuffle(m, m, 1, 0, 3, 2));",
+    "    return wasm_f32x4_extract_lane(m, 0);",
+    "}",
+    "XL_SIMD_FN double xl_vhadd_f64_wasm128(v128_t v) {",
+    "    return wasm_f64x2_extract_lane(v, 0) + wasm_f64x2_extract_lane(v, 1);",
+    "}",
+    "XL_SIMD_FN double xl_vhmax_f64_wasm128(v128_t v) {",
+    "    double a = wasm_f64x2_extract_lane(v, 0), b = wasm_f64x2_extract_lane(v, 1);",
+    "    return b > a ? b : a;",
+    "}",
+    "XL_SIMD_FN double xl_vhmin_f64_wasm128(v128_t v) {",
+    "    double a = wasm_f64x2_extract_lane(v, 0), b = wasm_f64x2_extract_lane(v, 1);",
+    "    return b < a ? b : a;",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhadd_i32_wasm128(v128_t v) {",
+    "    v128_t s = wasm_i32x4_add(v, wasm_i32x4_shuffle(v, v, 2, 3, 0, 1));",
+    "    s = wasm_i32x4_add(s, wasm_i32x4_shuffle(s, s, 1, 0, 3, 2));",
+    "    return wasm_i32x4_extract_lane(s, 0);",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhmax_i32_wasm128(v128_t v) {",
+    "    v128_t m = wasm_i32x4_max(v, wasm_i32x4_shuffle(v, v, 2, 3, 0, 1));",
+    "    m = wasm_i32x4_max(m, wasm_i32x4_shuffle(m, m, 1, 0, 3, 2));",
+    "    return wasm_i32x4_extract_lane(m, 0);",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhmin_i32_wasm128(v128_t v) {",
+    "    v128_t m = wasm_i32x4_min(v, wasm_i32x4_shuffle(v, v, 2, 3, 0, 1));",
+    "    m = wasm_i32x4_min(m, wasm_i32x4_shuffle(m, m, 1, 0, 3, 2));",
+    "    return wasm_i32x4_extract_lane(m, 0);",
+    "}",
+]
+
 SIMD_PREAMBLE = [
+    "#ifndef XL_SIMD_FN",
+    "#if defined(__GNUC__) || defined(__clang__)",
+    "#define XL_SIMD_FN static inline __attribute__((unused))",
+    "#else",
+    "#define XL_SIMD_FN static inline",
+    "#endif",
+    "#endif",
     "#if defined(__AVX512F__)",
     "#include <immintrin.h>",
-    "static inline __m512 xl_vround_ps_512(__m512 v) {",
+    "XL_SIMD_FN __m512 xl_vround_ps_512(__m512 v) {",
     "    const __m512 h = _mm512_castsi512_ps(_mm512_or_si512(",
     "        _mm512_and_si512(_mm512_castps_si512(v), _mm512_set1_epi32((int)0x80000000u)),",
     "        _mm512_castps_si512(_mm512_set1_ps(0.5f))));",
     "    return _mm512_roundscale_ps(_mm512_add_ps(v, h), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);",
     "}",
-    "static inline __m512 xl_vspear_gelu_quintic_512(__m512 x) {",
+    "XL_SIMD_FN __m512 xl_vexp_fast_512(__m512 x) {",
+    "    x = _mm512_max_ps(_mm512_set1_ps(-87.0f), _mm512_min_ps(_mm512_set1_ps(88.0f), x));",
+    "    __m512 n = _mm512_roundscale_ps(_mm512_fmadd_ps(x, _mm512_set1_ps(1.4426950408889634f), _mm512_set1_ps(0.5f)), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);",
+    "    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187e-6f), _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x));",
+    "    __m512 p = _mm512_fmadd_ps(_mm512_set1_ps(0.0001984127f), r, _mm512_set1_ps(0.0013888889f));",
+    "    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.008333333f));",
+    "    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.041666667f));",
+    "    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.16666667f));",
+    "    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));",
+    "    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));",
+    "    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));",
+    "    __m512i ki = _mm512_max_epi32(_mm512_set1_epi32(-126), _mm512_min_epi32(_mm512_set1_epi32(127), _mm512_cvttps_epi32(n)));",
+    "    __m512 pow2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23));",
+    "    return _mm512_mul_ps(p, pow2);",
+    "}",
+    "XL_SIMD_FN __m512 xl_vtanh_fast_512(__m512 x) {",
+    "    x = _mm512_max_ps(_mm512_set1_ps(-15.0f), _mm512_min_ps(_mm512_set1_ps(15.0f), x));",
+    "    __m512 e = xl_vexp_fast_512(_mm512_add_ps(x, x));",
+    "    __m512 v1 = _mm512_set1_ps(1.0f);",
+    "    return _mm512_div_ps(_mm512_sub_ps(e, v1), _mm512_add_ps(e, v1));",
+    "}",
+    "XL_SIMD_FN __m512 xl_vsigmoid_fast_512(__m512 x) {",
+    "    __m512 v1 = _mm512_set1_ps(1.0f);",
+    "    __m512 nx = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(x), _mm512_set1_epi32((int)0x80000000u)));",
+    "    return _mm512_div_ps(v1, _mm512_add_ps(v1, xl_vexp_fast_512(nx)));",
+    "}",
+    "XL_SIMD_FN __m512 xl_vsilu_fast_512(__m512 x) {",
+    "    return _mm512_mul_ps(x, xl_vsigmoid_fast_512(x));",
+    "}",
+    "XL_SIMD_FN __m512 xl_vgelu_fast_512(__m512 x) {",
+    "    __m512 x2 = _mm512_mul_ps(x, x);",
+    "    __m512 u = _mm512_mul_ps(_mm512_set1_ps(0.7978845608f), _mm512_fmadd_ps(_mm512_mul_ps(_mm512_set1_ps(0.044715f), x), x2, x));",
+    "    return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x), _mm512_add_ps(_mm512_set1_ps(1.0f), xl_vtanh_fast_512(u)));",
+    "}",
+    "XL_SIMD_FN __m512i xl_vf32_to_bf16_512(__m512 x) {",
+    "    __m512i u = _mm512_castps_si512(x);",
+    "    __m512i abs_u = _mm512_and_si512(u, _mm512_set1_epi32(0x7FFFFFFF));",
+    "    __mmask16 is_nan = _mm512_cmpgt_epi32_mask(abs_u, _mm512_set1_epi32(0x7F800000));",
+    "    __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));",
+    "    __m512i bias = _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb);",
+    "    __m512i rne = _mm512_srli_epi32(_mm512_add_epi32(u, bias), 16);",
+    "    __m512i nan_v = _mm512_or_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x0040));",
+    "    return _mm512_mask_mov_epi32(rne, is_nan, nan_v);",
+    "}",
+    "XL_SIMD_FN __m512 xl_vspear_gelu_quintic_512(__m512 x) {",
     "    const __m512 va = _mm512_set1_ps(0.200055340257f);",
     "    const __m512 vhalf = _mm512_set1_ps(0.5f);",
     "    const __m512 voff = _mm512_set1_ps(0.01104961f);",
@@ -90,61 +235,230 @@ SIMD_PREAMBLE = [
     "#endif",
     "#if defined(__AVX2__)",
     "#include <immintrin.h>",
-    "static inline __m256 xl_vround_ps(__m256 v) {",
+    "XL_SIMD_FN __m256 xl_vround_ps(__m256 v) {",
     "    const __m256 h = _mm256_or_ps(_mm256_and_ps(v, _mm256_set1_ps(-0.0f)),",
     "                                 _mm256_set1_ps(0.5f));",
     "    return _mm256_round_ps(_mm256_add_ps(v, h), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);",
     "}",
-    "static inline __m256 xl_vfmadd_ps_256(__m256 a, __m256 b, __m256 c) {",
+    "XL_SIMD_FN __m256 xl_vfmadd_ps_256(__m256 a, __m256 b, __m256 c) {",
     "#ifdef __FMA__",
     "    return _mm256_fmadd_ps(a, b, c);",
     "#else",
     "    return _mm256_add_ps(_mm256_mul_ps(a, b), c);",
     "#endif",
     "}",
-    "static inline __m256 xl_vfmsub_ps_256(__m256 a, __m256 b, __m256 c) {",
+    "XL_SIMD_FN __m256 xl_vfmsub_ps_256(__m256 a, __m256 b, __m256 c) {",
     "#ifdef __FMA__",
     "    return _mm256_fmsub_ps(a, b, c);",
     "#else",
     "    return _mm256_sub_ps(_mm256_mul_ps(a, b), c);",
     "#endif",
     "}",
-    "static inline __m256 xl_vfnmadd_ps_256(__m256 a, __m256 b, __m256 c) {",
+    "XL_SIMD_FN __m256 xl_vfnmadd_ps_256(__m256 a, __m256 b, __m256 c) {",
     "#ifdef __FMA__",
     "    return _mm256_fnmadd_ps(a, b, c);",
     "#else",
     "    return _mm256_sub_ps(c, _mm256_mul_ps(a, b));",
     "#endif",
     "}",
+    "XL_SIMD_FN __m256d xl_vfmadd_pd_256(__m256d a, __m256d b, __m256d c) {",
+    "#ifdef __FMA__",
+    "    return _mm256_fmadd_pd(a, b, c);",
+    "#else",
+    "    return _mm256_add_pd(_mm256_mul_pd(a, b), c);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN __m256d xl_vfmsub_pd_256(__m256d a, __m256d b, __m256d c) {",
+    "#ifdef __FMA__",
+    "    return _mm256_fmsub_pd(a, b, c);",
+    "#else",
+    "    return _mm256_sub_pd(_mm256_mul_pd(a, b), c);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN __m256d xl_vfnmadd_pd_256(__m256d a, __m256d b, __m256d c) {",
+    "#ifdef __FMA__",
+    "    return _mm256_fnmadd_pd(a, b, c);",
+    "#else",
+    "    return _mm256_sub_pd(c, _mm256_mul_pd(a, b));",
+    "#endif",
+    "}",
+    "XL_SIMD_FN __m128 xl_vfmadd_ps_128(__m128 a, __m128 b, __m128 c) {",
+    "#ifdef __FMA__",
+    "    return _mm_fmadd_ps(a, b, c);",
+    "#else",
+    "    return _mm_add_ps(_mm_mul_ps(a, b), c);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN __m128 xl_vfmsub_ps_128(__m128 a, __m128 b, __m128 c) {",
+    "#ifdef __FMA__",
+    "    return _mm_fmsub_ps(a, b, c);",
+    "#else",
+    "    return _mm_sub_ps(_mm_mul_ps(a, b), c);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN __m128 xl_vfnmadd_ps_128(__m128 a, __m128 b, __m128 c) {",
+    "#ifdef __FMA__",
+    "    return _mm_fnmadd_ps(a, b, c);",
+    "#else",
+    "    return _mm_sub_ps(c, _mm_mul_ps(a, b));",
+    "#endif",
+    "}",
+    "XL_SIMD_FN float xl_vhadd_ps_256(__m256 v) {",
+    "    __m128 lo = _mm256_castps256_ps128(v);",
+    "    __m128 hi = _mm256_extractf128_ps(v, 1);",
+    "    __m128 s = _mm_add_ps(lo, hi);",
+    "    s = _mm_add_ps(s, _mm_movehl_ps(s, s));",
+    "    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));",
+    "    return _mm_cvtss_f32(s);",
+    "}",
+    "XL_SIMD_FN float xl_vhmax_ps_256(__m256 v) {",
+    "    __m128 lo = _mm256_castps256_ps128(v);",
+    "    __m128 hi = _mm256_extractf128_ps(v, 1);",
+    "    __m128 m = _mm_max_ps(lo, hi);",
+    "    m = _mm_max_ps(m, _mm_movehl_ps(m, m));",
+    "    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));",
+    "    return _mm_cvtss_f32(m);",
+    "}",
+    "XL_SIMD_FN float xl_vhmin_ps_256(__m256 v) {",
+    "    __m128 lo = _mm256_castps256_ps128(v);",
+    "    __m128 hi = _mm256_extractf128_ps(v, 1);",
+    "    __m128 m = _mm_min_ps(lo, hi);",
+    "    m = _mm_min_ps(m, _mm_movehl_ps(m, m));",
+    "    m = _mm_min_ss(m, _mm_shuffle_ps(m, m, 1));",
+    "    return _mm_cvtss_f32(m);",
+    "}",
+    "XL_SIMD_FN double xl_vhadd_pd_256(__m256d v) {",
+    "    __m128d lo = _mm256_castpd256_pd128(v);",
+    "    __m128d hi = _mm256_extractf128_pd(v, 1);",
+    "    __m128d s = _mm_add_pd(lo, hi);",
+    "    s = _mm_add_sd(s, _mm_unpackhi_pd(s, s));",
+    "    return _mm_cvtsd_f64(s);",
+    "}",
+    "XL_SIMD_FN double xl_vhmax_pd_256(__m256d v) {",
+    "    __m128d lo = _mm256_castpd256_pd128(v);",
+    "    __m128d hi = _mm256_extractf128_pd(v, 1);",
+    "    __m128d m = _mm_max_pd(lo, hi);",
+    "    m = _mm_max_sd(m, _mm_unpackhi_pd(m, m));",
+    "    return _mm_cvtsd_f64(m);",
+    "}",
+    "XL_SIMD_FN double xl_vhmin_pd_256(__m256d v) {",
+    "    __m128d lo = _mm256_castpd256_pd128(v);",
+    "    __m128d hi = _mm256_extractf128_pd(v, 1);",
+    "    __m128d m = _mm_min_pd(lo, hi);",
+    "    m = _mm_min_sd(m, _mm_unpackhi_pd(m, m));",
+    "    return _mm_cvtsd_f64(m);",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhadd_epi32_256(__m256i v) {",
+    "    __m128i lo = _mm256_castsi256_si128(v);",
+    "    __m128i hi = _mm256_extracti128_si256(v, 1);",
+    "    __m128i s = _mm_add_epi32(lo, hi);",
+    "    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));",
+    "    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));",
+    "    return _mm_cvtsi128_si32(s);",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhmax_epi32_256(__m256i v) {",
+    "    __m128i lo = _mm256_castsi256_si128(v);",
+    "    __m128i hi = _mm256_extracti128_si256(v, 1);",
+    "    __m128i m = _mm_max_epi32(lo, hi);",
+    "    m = _mm_max_epi32(m, _mm_shuffle_epi32(m, 0x4E));",
+    "    m = _mm_max_epi32(m, _mm_shuffle_epi32(m, 0xB1));",
+    "    return _mm_cvtsi128_si32(m);",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhmin_epi32_256(__m256i v) {",
+    "    __m128i lo = _mm256_castsi256_si128(v);",
+    "    __m128i hi = _mm256_extracti128_si256(v, 1);",
+    "    __m128i m = _mm_min_epi32(lo, hi);",
+    "    m = _mm_min_epi32(m, _mm_shuffle_epi32(m, 0x4E));",
+    "    m = _mm_min_epi32(m, _mm_shuffle_epi32(m, 0xB1));",
+    "    return _mm_cvtsi128_si32(m);",
+    "}",
+    "XL_SIMD_FN __m256 xl_vcvtepu32_ps_256(__m256i v) {",
+    "    __m256i lo = _mm256_and_si256(v, _mm256_set1_epi32(0xFFFF));",
+    "    __m256i hi = _mm256_srli_epi32(v, 16);",
+    "    return xl_vfmadd_ps_256(_mm256_cvtepi32_ps(hi), _mm256_set1_ps(65536.0f), _mm256_cvtepi32_ps(lo));",
+    "}",
+    "XL_SIMD_FN __m256 xl_vexp_fast_256(__m256 x) {",
+    "    x = _mm256_max_ps(_mm256_set1_ps(-87.0f), _mm256_min_ps(_mm256_set1_ps(88.0f), x));",
+    "    __m256 n = _mm256_floor_ps(xl_vfmadd_ps_256(x, _mm256_set1_ps(1.4426950408889634f), _mm256_set1_ps(0.5f)));",
+    "    __m256 r = xl_vfnmadd_ps_256(n, _mm256_set1_ps(1.428606765330187e-6f), xl_vfnmadd_ps_256(n, _mm256_set1_ps(0.693145751953125f), x));",
+    "    __m256 p = xl_vfmadd_ps_256(_mm256_set1_ps(0.0001984127f), r, _mm256_set1_ps(0.0013888889f));",
+    "    p = xl_vfmadd_ps_256(p, r, _mm256_set1_ps(0.008333333f));",
+    "    p = xl_vfmadd_ps_256(p, r, _mm256_set1_ps(0.041666667f));",
+    "    p = xl_vfmadd_ps_256(p, r, _mm256_set1_ps(0.16666667f));",
+    "    p = xl_vfmadd_ps_256(p, r, _mm256_set1_ps(0.5f));",
+    "    p = xl_vfmadd_ps_256(p, r, _mm256_set1_ps(1.0f));",
+    "    p = xl_vfmadd_ps_256(p, r, _mm256_set1_ps(1.0f));",
+    "    __m256i ki = _mm256_max_epi32(_mm256_set1_epi32(-126), _mm256_min_epi32(_mm256_set1_epi32(127), _mm256_cvttps_epi32(n)));",
+    "    __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));",
+    "    return _mm256_mul_ps(p, pow2);",
+    "}",
+    "XL_SIMD_FN __m256 xl_vtanh_fast_256(__m256 x) {",
+    "    x = _mm256_max_ps(_mm256_set1_ps(-15.0f), _mm256_min_ps(_mm256_set1_ps(15.0f), x));",
+    "    __m256 e = xl_vexp_fast_256(_mm256_add_ps(x, x));",
+    "    __m256 v1 = _mm256_set1_ps(1.0f);",
+    "    return _mm256_div_ps(_mm256_sub_ps(e, v1), _mm256_add_ps(e, v1));",
+    "}",
+    "XL_SIMD_FN __m256 xl_vsigmoid_fast_256(__m256 x) {",
+    "    __m256 v1 = _mm256_set1_ps(1.0f);",
+    "    __m256 nx = _mm256_xor_ps(x, _mm256_set1_ps(-0.0f));",
+    "    return _mm256_div_ps(v1, _mm256_add_ps(v1, xl_vexp_fast_256(nx)));",
+    "}",
+    "XL_SIMD_FN __m256 xl_vsilu_fast_256(__m256 x) {",
+    "    return _mm256_mul_ps(x, xl_vsigmoid_fast_256(x));",
+    "}",
+    "XL_SIMD_FN __m256 xl_vgelu_fast_256(__m256 x) {",
+    "    __m256 x2 = _mm256_mul_ps(x, x);",
+    "    __m256 u = _mm256_mul_ps(_mm256_set1_ps(0.7978845608f), xl_vfmadd_ps_256(_mm256_mul_ps(_mm256_set1_ps(0.044715f), x), x2, x));",
+    "    return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), _mm256_add_ps(_mm256_set1_ps(1.0f), xl_vtanh_fast_256(u)));",
+    "}",
+    "XL_SIMD_FN __m256i xl_vf32_to_bf16_256(__m256 x) {",
+    "    __m256i u = _mm256_castps_si256(x);",
+    "    __m256i abs_u = _mm256_and_si256(u, _mm256_set1_epi32(0x7FFFFFFF));",
+    "    __m256i is_nan = _mm256_cmpgt_epi32(abs_u, _mm256_set1_epi32(0x7F800000));",
+    "    __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1));",
+    "    __m256i bias = _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), lsb);",
+    "    __m256i rne = _mm256_srli_epi32(_mm256_add_epi32(u, bias), 16);",
+    "    __m256i nan_v = _mm256_or_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(0x0040));",
+    "    return _mm256_blendv_epi8(rne, nan_v, is_nan);",
+    "}",
     "#elif defined(__ARM_NEON)",
     "#include <arm_neon.h>",
-    "static inline float32x4_t xl_vround_f32(float32x4_t v) {",
+    "XL_SIMD_FN float32x4_t xl_vround_f32(float32x4_t v) {",
     "    uint32x4_t h = vorrq_u32(vandq_u32(vreinterpretq_u32_f32(v), vdupq_n_u32(0x80000000u)),",
     "                             vdupq_n_u32(0x3f000000u));",
     "    return vcvtq_f32_s32(vcvtq_s32_f32(vaddq_f32(v, vreinterpretq_f32_u32(h))));",
     "}",
-    "static inline float32x4_t xl_vfmadd_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
+    "XL_SIMD_FN float32x4_t xl_vfloor_f32(float32x4_t v) {",
+    "#if defined(__aarch64__)",
+    "    return vrndmq_f32(v);",
+    "#else",
+    "    float32x4_t t = vcvtq_f32_s32(vcvtq_s32_f32(v));",
+    "    uint32x4_t m = vcgtq_f32(t, v);",
+    "    return vsubq_f32(t, vreinterpretq_f32_u32(vandq_u32(m, vreinterpretq_u32_f32(vdupq_n_f32(1.0f)))));",
+    "#endif",
+    "}",
+    "XL_SIMD_FN float32x4_t xl_vfmadd_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
     "#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA)",
     "    return vfmaq_f32(c, a, b);",
     "#else",
     "    return vaddq_f32(vmulq_f32(a, b), c);",
     "#endif",
     "}",
-    "static inline float32x4_t xl_vfmsub_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
+    "XL_SIMD_FN float32x4_t xl_vfmsub_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
     "#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA)",
     "    return vfmaq_f32(vnegq_f32(c), a, b);",
     "#else",
     "    return vsubq_f32(vmulq_f32(a, b), c);",
     "#endif",
     "}",
-    "static inline float32x4_t xl_vfnmadd_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
+    "XL_SIMD_FN float32x4_t xl_vfnmadd_f32(float32x4_t a, float32x4_t b, float32x4_t c) {",
     "#if defined(__aarch64__) || defined(__ARM_FEATURE_FMA)",
     "    return vfmsq_f32(c, a, b);",
     "#else",
     "    return vsubq_f32(c, vmulq_f32(a, b));",
     "#endif",
     "}",
-    "static inline float32x4_t xl_vsqrt_f32(float32x4_t v) {",
+    "XL_SIMD_FN float32x4_t xl_vsqrt_f32(float32x4_t v) {",
     "#if defined(__aarch64__)",
     "    return vsqrtq_f32(v);",
     "#else",
@@ -153,17 +467,119 @@ SIMD_PREAMBLE = [
     "    return vld1q_f32(t);",
     "#endif",
     "}",
+    "XL_SIMD_FN float32x4_t xl_vexp_fast_neon(float32x4_t x) {",
+    "    x = vmaxq_f32(vdupq_n_f32(-87.0f), vminq_f32(vdupq_n_f32(88.0f), x));",
+    "    float32x4_t n = xl_vfloor_f32(xl_vfmadd_f32(x, vdupq_n_f32(1.4426950408889634f), vdupq_n_f32(0.5f)));",
+    "    float32x4_t r = xl_vfnmadd_f32(n, vdupq_n_f32(1.428606765330187e-6f), xl_vfnmadd_f32(n, vdupq_n_f32(0.693145751953125f), x));",
+    "    float32x4_t p = xl_vfmadd_f32(vdupq_n_f32(0.0001984127f), r, vdupq_n_f32(0.0013888889f));",
+    "    p = xl_vfmadd_f32(p, r, vdupq_n_f32(0.008333333f));",
+    "    p = xl_vfmadd_f32(p, r, vdupq_n_f32(0.041666667f));",
+    "    p = xl_vfmadd_f32(p, r, vdupq_n_f32(0.16666667f));",
+    "    p = xl_vfmadd_f32(p, r, vdupq_n_f32(0.5f));",
+    "    p = xl_vfmadd_f32(p, r, vdupq_n_f32(1.0f));",
+    "    p = xl_vfmadd_f32(p, r, vdupq_n_f32(1.0f));",
+    "    int32x4_t ki = vmaxq_s32(vdupq_n_s32(-126), vminq_s32(vdupq_n_s32(127), vcvtq_s32_f32(n)));",
+    "    float32x4_t pow2 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(ki, vdupq_n_s32(127)), 23));",
+    "    return vmulq_f32(p, pow2);",
+    "}",
+    "XL_SIMD_FN float32x4_t xl_vtanh_fast_neon(float32x4_t x) {",
+    "    x = vmaxq_f32(vdupq_n_f32(-15.0f), vminq_f32(vdupq_n_f32(15.0f), x));",
+    "    float32x4_t e = xl_vexp_fast_neon(vaddq_f32(x, x));",
+    "    float32x4_t v1 = vdupq_n_f32(1.0f);",
+    "    return vdivq_f32(vsubq_f32(e, v1), vaddq_f32(e, v1));",
+    "}",
+    "XL_SIMD_FN float32x4_t xl_vsigmoid_fast_neon(float32x4_t x) {",
+    "    float32x4_t v1 = vdupq_n_f32(1.0f);",
+    "    return vdivq_f32(v1, vaddq_f32(v1, xl_vexp_fast_neon(vnegq_f32(x))));",
+    "}",
+    "XL_SIMD_FN float32x4_t xl_vsilu_fast_neon(float32x4_t x) {",
+    "    return vmulq_f32(x, xl_vsigmoid_fast_neon(x));",
+    "}",
+    "XL_SIMD_FN float32x4_t xl_vgelu_fast_neon(float32x4_t x) {",
+    "    float32x4_t x2 = vmulq_f32(x, x);",
+    "    float32x4_t u = vmulq_f32(vdupq_n_f32(0.7978845608f), xl_vfmadd_f32(vmulq_f32(vdupq_n_f32(0.044715f), x), x2, x));",
+    "    return vmulq_f32(vmulq_f32(vdupq_n_f32(0.5f), x), vaddq_f32(vdupq_n_f32(1.0f), xl_vtanh_fast_neon(u)));",
+    "}",
+    "XL_SIMD_FN int32x4_t xl_vload_i8x4_s32(const int8_t *p) {",
+    "    uint32_t w; memcpy(&w, p, 4);",
+    "    int8x8_t v8 = vreinterpret_s8_u32(vdup_n_u32(w));",
+    "    return vmovl_s16(vget_low_s16(vmovl_s8(v8)));",
+    "}",
+    "XL_SIMD_FN uint32x4_t xl_vf32_to_bf16_neon(float32x4_t x) {",
+    "    uint32x4_t u = vreinterpretq_u32_f32(x);",
+    "    uint32x4_t abs_u = vandq_u32(u, vdupq_n_u32(0x7FFFFFFFu));",
+    "    uint32x4_t is_nan = vcgtq_u32(abs_u, vdupq_n_u32(0x7F800000u));",
+    "    uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(1u));",
+    "    uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x7FFFu), lsb);",
+    "    uint32x4_t rne = vshrq_n_u32(vaddq_u32(u, bias), 16);",
+    "    uint32x4_t nan_v = vorrq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(0x0040u));",
+    "    return vbslq_u32(is_nan, nan_v, rne);",
+    "}",
+    "XL_SIMD_FN float xl_vhadd_f32(float32x4_t v) {",
+    "#if defined(__aarch64__)",
+    "    return vaddvq_f32(v);",
+    "#else",
+    "    float32x2_t s = vadd_f32(vget_low_f32(v), vget_high_f32(v));",
+    "    return vget_lane_f32(vpadd_f32(s, s), 0);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN float xl_vhmax_f32(float32x4_t v) {",
+    "#if defined(__aarch64__)",
+    "    return vmaxvq_f32(v);",
+    "#else",
+    "    float32x2_t m = vmax_f32(vget_low_f32(v), vget_high_f32(v));",
+    "    return vget_lane_f32(vpmax_f32(m, m), 0);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN float xl_vhmin_f32(float32x4_t v) {",
+    "#if defined(__aarch64__)",
+    "    return vminvq_f32(v);",
+    "#else",
+    "    float32x2_t m = vmin_f32(vget_low_f32(v), vget_high_f32(v));",
+    "    return vget_lane_f32(vpmin_f32(m, m), 0);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhadd_s32(int32x4_t v) {",
+    "#if defined(__aarch64__)",
+    "    return vaddvq_s32(v);",
+    "#else",
+    "    int32x2_t s = vadd_s32(vget_low_s32(v), vget_high_s32(v));",
+    "    return vget_lane_s32(vpadd_s32(s, s), 0);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhmax_s32(int32x4_t v) {",
+    "#if defined(__aarch64__)",
+    "    return vmaxvq_s32(v);",
+    "#else",
+    "    int32x2_t m = vmax_s32(vget_low_s32(v), vget_high_s32(v));",
+    "    return vget_lane_s32(vpmax_s32(m, m), 0);",
+    "#endif",
+    "}",
+    "XL_SIMD_FN int32_t xl_vhmin_s32(int32x4_t v) {",
+    "#if defined(__aarch64__)",
+    "    return vminvq_s32(v);",
+    "#else",
+    "    int32x2_t m = vmin_s32(vget_low_s32(v), vget_high_s32(v));",
+    "    return vget_lane_s32(vpmin_s32(m, m), 0);",
+    "#endif",
+    "}",
+    "#if defined(__aarch64__)",
+    "XL_SIMD_FN float64x2_t xl_vfmadd_f64(float64x2_t a, float64x2_t b, float64x2_t c) { return vfmaq_f64(c, a, b); }",
+    "XL_SIMD_FN float64x2_t xl_vfmsub_f64(float64x2_t a, float64x2_t b, float64x2_t c) { return vfmaq_f64(vnegq_f64(c), a, b); }",
+    "XL_SIMD_FN float64x2_t xl_vfnmadd_f64(float64x2_t a, float64x2_t b, float64x2_t c) { return vfmsq_f64(c, a, b); }",
+    "XL_SIMD_FN double xl_vhadd_f64(float64x2_t v) { return vaddvq_f64(v); }",
+    "XL_SIMD_FN double xl_vhmax_f64(float64x2_t v) { return vmaxvq_f64(v); }",
+    "XL_SIMD_FN double xl_vhmin_f64(float64x2_t v) { return vminvq_f64(v); }",
+    "#endif",
     "#elif defined(__wasm_simd128__)",
     "#include <wasm_simd128.h>",
-    "static inline v128_t xl_vround_wasm128(v128_t v) {",
-    "    v128_t h = wasm_v128_or(wasm_v128_and(v, wasm_i32x4_splat((int)0x80000000u)),",
-    "                            wasm_f32x4_splat(0.5f));",
-    "    return wasm_f32x4_trunc(wasm_f32x4_add(v, h));",
-    "}",
+    *_WASM128_SIMD_HELPERS,
     "#endif",
 ]
 
 VLANES = {"avx512": 16, "avx2": 8, "neon": 4, "wasm128": 4}
+VLANES_F64 = {"avx512": 8, "avx2": 4, "neon": 2, "wasm128": 2}
+VLANES_I8DOT = {"avx512bw": 32, "avx2": 16, "neon": 8, "wasm128": 8}
 
 
 def _dim_c(d: int | str) -> str:
@@ -219,6 +635,12 @@ class Codegen:
         }
         self.pure_u8_f32: set[str] = {
             name for name, fn in self.fn_asts.items() if self._is_pure_u8_f32(fn)
+        }
+        self.bf16_rne_fns: set[str] = {
+            name for name, fn in self.fn_asts.items() if self._is_bf16_rne_fn(fn)
+        }
+        self.struct_align: dict[str, int] = {
+            d.name: d.align for d in prog.decls if isinstance(d, StructDecl) and d.align
         }
         self.fn_facts: dict[str, dict[str, Any]] = {}
         self._cur_loops: list[dict[str, Any]] = []
@@ -326,6 +748,240 @@ class Codegen:
         if ret.base != "f32" or ret.is_array or ret.ptr:
             return False
         return self._is_pure_block(fn.body, {params[0][0]})
+
+    def _is_bf16_rne_fn(self, fn: Fn) -> bool:
+        sig = self.ck.fns.get(fn.name)
+        if sig is None:
+            return False
+        params, ret = sig
+        if len(params) != 1:
+            return False
+        pname, pt = params[0]
+        if pt.base != "f32" or pt.is_array or pt.ptr:
+            return False
+        if ret.base not in ("u16", "u32") or ret.is_array or ret.ptr:
+            return False
+        stmts = fn.body.stmts
+        if len(stmts) != 4:
+            return False
+
+        def is_int_lit(node: Node, val: int) -> bool:
+            return isinstance(node, Num) and not num_is_float(node.raw) and int(node.raw, 0) == val
+
+        def unwrap_u16(node: Node) -> Node:
+            if isinstance(node, Cast) and node.type.base == "u16":
+                return node.expr
+            return node
+
+        def is_rne(node: Node, uname: str) -> bool:
+            # (u + 0x7FFF + ((u >> 16) & 1)) >> 16
+            if not (isinstance(node, Bin) and node.op == ">>" and is_int_lit(node.right, 16)):
+                return False
+            add2 = node.left
+            if not (isinstance(add2, Bin) and add2.op == "+"):
+                return False
+            add1, lsb = add2.left, add2.right
+            if not (isinstance(add1, Bin) and add1.op == "+" and isinstance(add1.left, Ident) and add1.left.name == uname and is_int_lit(add1.right, 0x7FFF)):
+                return False
+            if not (isinstance(lsb, Bin) and lsb.op == "&" and is_int_lit(lsb.right, 1)):
+                return False
+            sh = lsb.left
+            return isinstance(sh, Bin) and sh.op == ">>" and isinstance(sh.left, Ident) and sh.left.name == uname and is_int_lit(sh.right, 16)
+
+        def is_nan_cond(node: Node, uname: str) -> bool:
+            # ((u & 0x7F800000) == 0x7F800000) && ((u & 0x007FFFFF) != 0)
+            if not (isinstance(node, Bin) and node.op == "&&"):
+                return False
+            c1, c2 = node.left, node.right
+            if not (isinstance(c1, Bin) and c1.op == "==" and is_int_lit(c1.right, 0x7F800000)):
+                return False
+            if not (isinstance(c1.left, Bin) and c1.left.op == "&" and isinstance(c1.left.left, Ident) and c1.left.left.name == uname and is_int_lit(c1.left.right, 0x7F800000)):
+                return False
+            if not (isinstance(c2, Bin) and c2.op == "!=" and is_int_lit(c2.right, 0)):
+                return False
+            return isinstance(c2.left, Bin) and c2.left.op == "&" and isinstance(c2.left.left, Ident) and c2.left.left.name == uname and is_int_lit(c2.left.right, 0x007FFFFF)
+
+        def is_nan_val(node: Node, uname: str, rname: Optional[str]) -> bool:
+            # ((u >> 16) | 0x0040) or (r | 0x0040)
+            if not (isinstance(node, Bin) and node.op == "|" and is_int_lit(node.right, 0x0040)):
+                return False
+            if rname is not None and isinstance(node.left, Ident) and node.left.name == rname:
+                return True
+            sh = node.left
+            return isinstance(sh, Bin) and sh.op == ">>" and isinstance(sh.left, Ident) and sh.left.name == uname and is_int_lit(sh.right, 16)
+
+        st0 = stmts[0]
+        if not (isinstance(st0, Let) and isinstance(st0.expr, Call) and st0.expr.name == "bits_f32" and len(st0.expr.args) == 1 and isinstance(st0.expr.args[0], Ident) and st0.expr.args[0].name == pname):
+            return False
+        uname = st0.name
+
+        # Form A: let r = rne; let nan = ...; return nan ? nan_val : r
+        st1, st2, st3 = stmts[1], stmts[2], stmts[3]
+        if isinstance(st1, Let) and st1.expr is not None and is_rne(st1.expr, uname):
+            if isinstance(st2, Let) and st2.expr is not None and is_nan_cond(st2.expr, uname):
+                if isinstance(st3, Return) and st3.expr is not None:
+                    ret_e = unwrap_u16(st3.expr)
+                    if (
+                        isinstance(ret_e, Ternary)
+                        and isinstance(ret_e.cond, Ident) and ret_e.cond.name == st2.name
+                        and is_nan_val(ret_e.a, uname, st1.name)
+                        and isinstance(ret_e.b, Ident) and ret_e.b.name == st1.name
+                    ):
+                        return True
+        # Form B: let nan = ...; if nan { return u16((u >> 16) | 0x0040) }; return u16(rne)
+        if isinstance(st1, Let) and st1.expr is not None and is_nan_cond(st1.expr, uname):
+            if (
+                isinstance(st2, If) and st2.otherwise is None
+                and isinstance(st2.cond, Ident) and st2.cond.name == st1.name
+                and len(st2.then.stmts) == 1 and isinstance(st2.then.stmts[0], Return)
+                and st2.then.stmts[0].expr is not None
+                and is_nan_val(unwrap_u16(st2.then.stmts[0].expr), uname, None)
+                and isinstance(st3, Return) and st3.expr is not None
+                and is_rne(unwrap_u16(st3.expr), uname)
+            ):
+                return True
+        return False
+
+    def _const_num_or_none(self, e: Node) -> Optional[float]:
+        if isinstance(e, Un) and e.op == "-":
+            inner = self._const_num_or_none(e.expr)
+            return -inner if inner is not None else None
+        if isinstance(e, Un) and e.op == "+":
+            return self._const_num_or_none(e.expr)
+        if isinstance(e, Num):
+            try:
+                return float(e.raw) if num_is_float(e.raw) else float(int(e.raw, 0))
+            except ValueError:
+                return None
+        try:
+            v = self.ck.eval_const(e)
+        except XLError:
+            return None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+        return None
+
+    def _is_i8_clamped(self, e: Node, safe_vars: set[str]) -> bool:
+        if isinstance(e, Ident):
+            return e.name in safe_vars
+        if isinstance(e, Num):
+            v = self._const_num_or_none(e)
+            return v is not None and -128.0 <= v <= 127.0
+        if isinstance(e, Cast):
+            t = self.ck.resolve(e.type, allow_dynamic=False)
+            if t.base in ("i8", "i32", "f32", "f64"):
+                return self._is_i8_clamped(e.expr, safe_vars)
+            return False
+        if isinstance(e, Call) and e.name == "clamp" and len(e.args) == 3:
+            lo = self._const_num_or_none(e.args[1])
+            hi = self._const_num_or_none(e.args[2])
+            return lo is not None and hi is not None and lo >= -128.0 and hi <= 127.0
+        if isinstance(e, Call) and e.name == "round" and len(e.args) == 1:
+            return self._is_i8_clamped(e.args[0], safe_vars)
+        return False
+
+    def _index_base_name(self, e: Index) -> Optional[str]:
+        cur: Node = e.base
+        while isinstance(cur, (Index, Field)):
+            cur = cur.base
+        return cur.name if isinstance(cur, Ident) else None
+
+    def _index_key(self, e: Index) -> str:
+        return self.expr(e)
+
+    def _body_uses_f64(self, body: Block) -> bool:
+        def walk_node(node: Any) -> bool:
+            if isinstance(node, Node):
+                ty = getattr(node, "ty", None)
+                if ty is not None and ty.base == "f64":
+                    return True
+                if isinstance(node, Let) and node.type_ref is not None and node.type_ref.base == "f64":
+                    return True
+                if isinstance(node, Cast) and node.type.base == "f64":
+                    return True
+                for k, v in vars(node).items():
+                    if not k.startswith("_") and k != "ty" and walk_node(v):
+                        return True
+            elif isinstance(node, (list, tuple)):
+                return any(walk_node(v) for v in node)
+            return False
+        return walk_node(body)
+
+    def _match_i8_dot(self, body: Block, var: str) -> Optional[tuple[str, Index, Index]]:
+        """Match single-stmt `acc += i32(a[.., var]) * i32(b[.., var])` with i8 inputs and i32 acc."""
+        if len(body.stmts) != 1:
+            return None
+        st = body.stmts[0]
+        if not (isinstance(st, Assign) and isinstance(st.target, Ident)):
+            return None
+        if st.target.ty is None or st.target.ty.base != "i32" or st.target.ty.is_array or st.target.ty.ptr:
+            return None
+        acc_name = st.target.name
+        rhs: Optional[Node] = None
+        if st.op == "+=":
+            rhs = st.expr
+        elif st.op == "=" and isinstance(st.expr, Bin) and st.expr.op == "+":
+            if isinstance(st.expr.left, Ident) and st.expr.left.name == acc_name:
+                rhs = st.expr.right
+            elif isinstance(st.expr.right, Ident) and st.expr.right.name == acc_name:
+                rhs = st.expr.left
+        if rhs is None or not (isinstance(rhs, Bin) and rhs.op == "*"):
+            return None
+
+        def unwrap_i8_index(node: Node) -> Optional[Index]:
+            if isinstance(node, Cast) and node.type.base == "i32":
+                node = node.expr
+            if isinstance(node, Index) and node.ty is not None and node.ty.base == "i8" and not node.ty.is_array and not node.ty.ptr:
+                return node
+            return None
+
+        ix_a = unwrap_i8_index(rhs.left)
+        ix_b = unwrap_i8_index(rhs.right)
+        if ix_a is None or ix_b is None:
+            return None
+        if acc_name == var or acc_name in collect_names(rhs):
+            return None
+        return (acc_name, ix_a, ix_b)
+
+    def _is_aligned_index(
+        self, e: Index, isa: str, var: str, elem_bytes: int, loop_start_const: Optional[int]
+    ) -> bool:
+        req = 64 if isa == "avx512" else (32 if isa == "avx2" else 0)
+        if req == 0 or loop_start_const is None or (loop_start_const * elem_bytes) % req != 0:
+            return False
+        if not isinstance(e.base, Field):
+            return False
+        sty = e.base.base.ty
+        if sty is None or sty.base not in self.struct_align:
+            return False
+        if self.struct_align[sty.base] < req:
+            return False
+        base_ty = e.base.ty
+        if base_ty is None or not e.indices:
+            return False
+        # Check leading dimension strides are constant multiples of req bytes
+        for k in range(len(e.indices) - 1):
+            stride_dims = base_ty.dims[k + 1:]
+            if not all(isinstance(d, int) for d in stride_dims):
+                return False
+            stride_elems = 1
+            for d in stride_dims:
+                stride_elems *= int(d)
+            if (stride_elems * elem_bytes) % req != 0:
+                return False
+        # Check last index offset is 0 or constant multiple of req bytes
+        last = e.indices[-1]
+        if isinstance(last, Ident) and last.name == var:
+            return True
+        if isinstance(last, Bin) and last.op == "+":
+            other = last.left if (isinstance(last.right, Ident) and last.right.name == var) else (
+                last.right if (isinstance(last.left, Ident) and last.left.name == var) else None
+            )
+            if other is None:
+                return False
+            cv = self._const_int_or_none(other)
+            return cv is not None and (cv * elem_bytes) % req == 0
+        return False
 
     def fresh(self, base: str) -> str:
         name, k = base, 0
@@ -1053,12 +1709,13 @@ class Codegen:
                 return
             if kulisch_blocked:
                 scalar_reason = "kulisch_accumulator"
-            elif not (isinstance(s.start, Num) and not num_is_float(s.start.raw)
-                      and int(s.start.raw, 0) == 0):
-                scalar_reason = "nonzero_start"
             else:
+                cs = self._const_int_or_none(s.start)
                 ce = self._const_int_or_none(s.end)
-                scalar_reason = "non_positive_bound" if (ce is not None and ce <= 0) else "not_vectorizable_body"
+                if ce is not None and (ce <= 0 or (cs is not None and ce <= max(0, cs))):
+                    scalar_reason = "non_positive_bound"
+                else:
+                    scalar_reason = "not_vectorizable_body"
             self._record_loop({
                 "line": getattr(s, "line", 0),
                 "var": s.var,
@@ -1145,22 +1802,70 @@ class Codegen:
     # ---- SIMD codegen ----
 
     def vtype(self, isa: str, kind: str) -> str:
-        if isa == "avx512":
-            return {"f32": "__m512", "i32": "__m512i"}[kind]
+        if isa in ("avx512", "avx512bw"):
+            return {
+                "f32": "__m512", "f64": "__m512d",
+                "i32": "__m512i", "u32": "__m512i", "u32_pos": "__m512i", "u16_in_i32": "__m512i",
+                "f32_n": "__m256", "i32_n": "__m256i",
+            }[kind]
         if isa == "avx2":
-            return {"f32": "__m256", "i32": "__m256i"}[kind]
+            return {
+                "f32": "__m256", "f64": "__m256d",
+                "i32": "__m256i", "u32": "__m256i", "u32_pos": "__m256i", "u16_in_i32": "__m256i",
+                "f32_n": "__m128", "i32_n": "__m128i",
+            }[kind]
         if isa == "wasm128":
             return "v128_t"
-        return {"f32": "float32x4_t", "i32": "int32x4_t"}[kind]
+        return {
+            "f32": "float32x4_t", "f64": "float64x2_t",
+            "i32": "int32x4_t", "u32": "uint32x4_t", "u32_pos": "uint32x4_t", "u16_in_i32": "uint32x4_t",
+            "f32_n": "float32x2_t", "i32_n": "int32x2_t",
+        }[kind]
 
     def vset1(self, isa: str, kind: str, s: str) -> str:
-        if isa == "avx512":
-            return f"_mm512_set1_ps({s})" if kind == "f32" else f"_mm512_set1_epi32({s})"
+        if isa in ("avx512", "avx512bw"):
+            if kind == "f32":
+                return f"_mm512_set1_ps({s})"
+            if kind == "f64":
+                return f"_mm512_set1_pd({s})"
+            if kind == "f32_n":
+                return f"_mm256_set1_ps({s})"
+            if kind == "i32_n":
+                return f"_mm256_set1_epi32({s})"
+            if kind in ("u32", "u32_pos"):
+                return f"_mm512_set1_epi32((int)(uint32_t)({s}))"
+            return f"_mm512_set1_epi32({s})"
         if isa == "avx2":
-            return f"_mm256_set1_ps({s})" if kind == "f32" else f"_mm256_set1_epi32({s})"
+            if kind == "f32":
+                return f"_mm256_set1_ps({s})"
+            if kind == "f64":
+                return f"_mm256_set1_pd({s})"
+            if kind == "f32_n":
+                return f"_mm_set1_ps({s})"
+            if kind == "i32_n":
+                return f"_mm_set1_epi32({s})"
+            if kind in ("u32", "u32_pos"):
+                return f"_mm256_set1_epi32((int)(uint32_t)({s}))"
+            return f"_mm256_set1_epi32({s})"
         if isa == "wasm128":
-            return f"wasm_f32x4_splat({s})" if kind == "f32" else f"wasm_i32x4_splat({s})"
-        return f"vdupq_n_f32({s})" if kind == "f32" else f"vdupq_n_s32({s})"
+            if kind in ("f32", "f32_n"):
+                return f"wasm_f32x4_splat({s})"
+            if kind == "f64":
+                return f"wasm_f64x2_splat({s})"
+            if kind in ("u32", "u32_pos"):
+                return f"wasm_u32x4_splat((uint32_t)({s}))"
+            return f"wasm_i32x4_splat({s})"
+        if kind == "f32":
+            return f"vdupq_n_f32({s})"
+        if kind == "f64":
+            return f"vdupq_n_f64({s})"
+        if kind == "f32_n":
+            return f"vdup_n_f32({s})"
+        if kind == "i32_n":
+            return f"vdup_n_s32({s})"
+        if kind in ("u32", "u32_pos"):
+            return f"vdupq_n_u32((uint32_t)({s}))"
+        return f"vdupq_n_s32({s})"
 
     def vbin(self, isa: str, op: str, kind: str, a: str, b: str) -> Optional[str]:
         if kind == "f32":
@@ -1174,19 +1879,57 @@ class Codegen:
                 ops = {"+": "vaddq_f32", "-": "vsubq_f32", "*": "vmulq_f32", "/": "vdivq_f32"}
             fn = ops.get(op)
             return f"{fn}({a}, {b})" if fn else None
-        if op in ("+", "-"):
+        if kind == "f64":
             if isa == "avx512":
-                fn = "_mm512_add_epi32" if op == "+" else "_mm512_sub_epi32"
+                ops = {"+": "_mm512_add_pd", "-": "_mm512_sub_pd", "*": "_mm512_mul_pd", "/": "_mm512_div_pd"}
             elif isa == "avx2":
-                fn = "_mm256_add_epi32" if op == "+" else "_mm256_sub_epi32"
+                ops = {"+": "_mm256_add_pd", "-": "_mm256_sub_pd", "*": "_mm256_mul_pd", "/": "_mm256_div_pd"}
             elif isa == "wasm128":
-                fn = "wasm_i32x4_add" if op == "+" else "wasm_i32x4_sub"
+                ops = {"+": "wasm_f64x2_add", "-": "wasm_f64x2_sub", "*": "wasm_f64x2_mul", "/": "wasm_f64x2_div"}
             else:
-                fn = "vaddq_s32" if op == "+" else "vsubq_s32"
+                ops = {"+": "vaddq_f64", "-": "vsubq_f64", "*": "vmulq_f64", "/": "vdivq_f64"}
+            fn = ops.get(op)
+            return f"{fn}({a}, {b})" if fn else None
+        if kind == "f32_n":
+            if isa == "avx512":
+                ops = {"+": "_mm256_add_ps", "-": "_mm256_sub_ps", "*": "_mm256_mul_ps", "/": "_mm256_div_ps"}
+            elif isa == "avx2":
+                ops = {"+": "_mm_add_ps", "-": "_mm_sub_ps", "*": "_mm_mul_ps", "/": "_mm_div_ps"}
+            elif isa == "wasm128":
+                ops = {"+": "wasm_f32x4_add", "-": "wasm_f32x4_sub", "*": "wasm_f32x4_mul", "/": "wasm_f32x4_div"}
+            else:
+                ops = {"+": "vadd_f32", "-": "vsub_f32", "*": "vmul_f32", "/": "vdiv_f32"}
+            fn = ops.get(op)
+            return f"{fn}({a}, {b})" if fn else None
+        if kind == "i32" and op in ("+", "-", "*"):
+            if isa in ("avx512", "avx512bw"):
+                fn = {"+": "_mm512_add_epi32", "-": "_mm512_sub_epi32", "*": "_mm512_mullo_epi32"}[op]
+            elif isa == "avx2":
+                fn = {"+": "_mm256_add_epi32", "-": "_mm256_sub_epi32", "*": "_mm256_mullo_epi32"}[op]
+            elif isa == "wasm128":
+                fn = {"+": "wasm_i32x4_add", "-": "wasm_i32x4_sub", "*": "wasm_i32x4_mul"}[op]
+            else:
+                fn = {"+": "vaddq_s32", "-": "vsubq_s32", "*": "vmulq_s32"}[op]
             return f"{fn}({a}, {b})"
         return None
 
-    def vfma(self, isa: str, a: str, b: str, c: str) -> str:
+    def vfma(self, isa: str, a: str, b: str, c: str, kind: str = "f32") -> str:
+        if kind == "f64":
+            if isa == "avx512":
+                return f"_mm512_fmadd_pd({a}, {b}, {c})"
+            if isa == "avx2":
+                return f"xl_vfmadd_pd_256({a}, {b}, {c})"
+            if isa == "neon":
+                return f"xl_vfmadd_f64({a}, {b}, {c})"
+            return f"wasm_f64x2_add(wasm_f64x2_mul({a}, {b}), {c})"
+        if kind == "f32_n":
+            if isa == "avx512":
+                return f"xl_vfmadd_ps_256({a}, {b}, {c})"
+            if isa == "avx2":
+                return f"xl_vfmadd_ps_128({a}, {b}, {c})"
+            if isa == "neon":
+                return f"vfma_f32({c}, {a}, {b})"
+            return f"wasm_f32x4_add(wasm_f32x4_mul({a}, {b}), {c})"
         if isa == "avx512":
             return f"_mm512_fmadd_ps({a}, {b}, {c})"
         if isa == "avx2":
@@ -1195,7 +1938,23 @@ class Codegen:
             return f"xl_vfmadd_f32({a}, {b}, {c})"
         return f"wasm_f32x4_add(wasm_f32x4_mul({a}, {b}), {c})"
 
-    def vfmsub(self, isa: str, a: str, b: str, c: str) -> str:
+    def vfmsub(self, isa: str, a: str, b: str, c: str, kind: str = "f32") -> str:
+        if kind == "f64":
+            if isa == "avx512":
+                return f"_mm512_fmsub_pd({a}, {b}, {c})"
+            if isa == "avx2":
+                return f"xl_vfmsub_pd_256({a}, {b}, {c})"
+            if isa == "neon":
+                return f"xl_vfmsub_f64({a}, {b}, {c})"
+            return f"wasm_f64x2_sub(wasm_f64x2_mul({a}, {b}), {c})"
+        if kind == "f32_n":
+            if isa == "avx512":
+                return f"xl_vfmsub_ps_256({a}, {b}, {c})"
+            if isa == "avx2":
+                return f"xl_vfmsub_ps_128({a}, {b}, {c})"
+            if isa == "neon":
+                return f"vfma_f32(vneg_f32({c}), {a}, {b})"
+            return f"wasm_f32x4_sub(wasm_f32x4_mul({a}, {b}), {c})"
         if isa == "avx512":
             return f"_mm512_fmsub_ps({a}, {b}, {c})"
         if isa == "avx2":
@@ -1204,7 +1963,23 @@ class Codegen:
             return f"xl_vfmsub_f32({a}, {b}, {c})"
         return f"wasm_f32x4_sub(wasm_f32x4_mul({a}, {b}), {c})"
 
-    def vfnmadd(self, isa: str, a: str, b: str, c: str) -> str:
+    def vfnmadd(self, isa: str, a: str, b: str, c: str, kind: str = "f32") -> str:
+        if kind == "f64":
+            if isa == "avx512":
+                return f"_mm512_fnmadd_pd({a}, {b}, {c})"
+            if isa == "avx2":
+                return f"xl_vfnmadd_pd_256({a}, {b}, {c})"
+            if isa == "neon":
+                return f"xl_vfnmadd_f64({a}, {b}, {c})"
+            return f"wasm_f64x2_sub({c}, wasm_f64x2_mul({a}, {b}))"
+        if kind == "f32_n":
+            if isa == "avx512":
+                return f"xl_vfnmadd_ps_256({a}, {b}, {c})"
+            if isa == "avx2":
+                return f"xl_vfnmadd_ps_128({a}, {b}, {c})"
+            if isa == "neon":
+                return f"vfms_f32({c}, {a}, {b})"
+            return f"wasm_f32x4_sub({c}, wasm_f32x4_mul({a}, {b}))"
         if isa == "avx512":
             return f"_mm512_fnmadd_ps({a}, {b}, {c})"
         if isa == "avx2":
@@ -1213,24 +1988,72 @@ class Codegen:
             return f"xl_vfnmadd_f32({a}, {b}, {c})"
         return f"wasm_f32x4_sub({c}, wasm_f32x4_mul({a}, {b}))"
 
-    def vload(self, isa: str, kind: str, addr: str) -> str:
+    def vload(self, isa: str, kind: str, addr: str, aligned: bool = False) -> str:
+        if kind == "i8":
+            if isa == "avx512":
+                return f"_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)({addr})))"
+            if isa == "avx2":
+                return f"_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)({addr})))"
+            if isa == "wasm128":
+                return f"wasm_i32x4_extend_low_i16x8(wasm_i16x8_extend_low_i8x16(wasm_v128_load32_zero({addr})))"
+            return f"xl_vload_i8x4_s32({addr})"
+        if kind == "f32_n":
+            if isa == "avx512":
+                return f"_mm256_loadu_ps({addr})"
+            if isa == "avx2":
+                return f"_mm_loadu_ps({addr})"
+            if isa == "wasm128":
+                return f"wasm_v128_load64_zero({addr})"
+            return f"vld1_f32({addr})"
+        if kind == "i32_n":
+            if isa == "avx512":
+                return f"_mm256_loadu_si256((const __m256i *)({addr}))"
+            if isa == "avx2":
+                return f"_mm_loadu_si128((const __m128i *)({addr}))"
+            if isa == "wasm128":
+                return f"wasm_v128_load64_zero({addr})"
+            return f"vld1_s32({addr})"
         if isa == "avx512":
+            if kind == "f32":
+                return f"_mm512_load_ps({addr})" if aligned else f"_mm512_loadu_ps({addr})"
+            if kind == "f64":
+                return f"_mm512_load_pd({addr})" if aligned else f"_mm512_loadu_pd({addr})"
             return (
-                f"_mm512_loadu_ps({addr})" if kind == "f32"
+                f"_mm512_load_si512((const __m512i *)({addr}))" if aligned
                 else f"_mm512_loadu_si512((const __m512i *)({addr}))"
             )
         if isa == "avx2":
+            if kind == "f32":
+                return f"_mm256_load_ps({addr})" if aligned else f"_mm256_loadu_ps({addr})"
+            if kind == "f64":
+                return f"_mm256_load_pd({addr})" if aligned else f"_mm256_loadu_pd({addr})"
             return (
-                f"_mm256_loadu_ps({addr})" if kind == "f32"
+                f"_mm256_load_si256((const __m256i *)({addr}))" if aligned
                 else f"_mm256_loadu_si256((const __m256i *)({addr}))"
             )
         if isa == "wasm128":
             return f"wasm_v128_load({addr})"
-        return f"vld1q_f32({addr})" if kind == "f32" else f"vld1q_s32({addr})"
+        if kind == "f32":
+            return f"vld1q_f32({addr})"
+        if kind == "f64":
+            return f"vld1q_f64({addr})"
+        if kind == "u32":
+            return f"vld1q_u32({addr})"
+        return f"vld1q_s32({addr})"
 
-    def vstore(self, isa: str, elem: str, addr: str, v: tuple[str, str]) -> Optional[str]:
+    def vstore(
+        self,
+        isa: str,
+        elem: str,
+        addr: str,
+        v: tuple[str, str],
+        *,
+        clamped: bool = False,
+        aligned: bool = False,
+        allow_stream: bool = True,
+    ) -> Optional[str]:
         kind, c = v
-        stream = isa in ("avx512", "avx2") and "stream" in self.fn_attrs
+        stream = allow_stream and isa in ("avx512", "avx2") and "stream" in self.fn_attrs
         if elem == "f32" and kind == "f32":
             if stream:
                 self.used_stream = True
@@ -1238,10 +2061,33 @@ class Codegen:
                     return f"if ((((uintptr_t)({addr})) & 63u) == 0u) _mm512_stream_ps({addr}, {c}); else _mm512_storeu_ps({addr}, {c});"
                 return f"if ((((uintptr_t)({addr})) & 31u) == 0u) _mm256_stream_ps({addr}, {c}); else _mm256_storeu_ps({addr}, {c});"
             if isa == "avx512":
-                return f"_mm512_storeu_ps({addr}, {c});"
+                return f"_mm512_store_ps({addr}, {c});" if aligned else f"_mm512_storeu_ps({addr}, {c});"
             if isa == "wasm128":
                 return f"wasm_v128_store({addr}, {c});"
-            return f"_mm256_storeu_ps({addr}, {c});" if isa == "avx2" else f"vst1q_f32({addr}, {c});"
+            if isa == "avx2":
+                return f"_mm256_store_ps({addr}, {c});" if aligned else f"_mm256_storeu_ps({addr}, {c});"
+            return f"vst1q_f32({addr}, {c});"
+        if elem == "f32" and kind == "f32_n":
+            if isa == "avx512":
+                return f"_mm256_storeu_ps({addr}, {c});"
+            if isa == "avx2":
+                return f"_mm_storeu_ps({addr}, {c});"
+            if isa == "wasm128":
+                return f"wasm_v128_store64_lane({addr}, {c}, 0);"
+            return f"vst1_f32({addr}, {c});"
+        if elem == "f64" and kind == "f64":
+            if stream:
+                self.used_stream = True
+                if isa == "avx512":
+                    return f"if ((((uintptr_t)({addr})) & 63u) == 0u) _mm512_stream_pd({addr}, {c}); else _mm512_storeu_pd({addr}, {c});"
+                return f"if ((((uintptr_t)({addr})) & 31u) == 0u) _mm256_stream_pd({addr}, {c}); else _mm256_storeu_pd({addr}, {c});"
+            if isa == "avx512":
+                return f"_mm512_store_pd({addr}, {c});" if aligned else f"_mm512_storeu_pd({addr}, {c});"
+            if isa == "wasm128":
+                return f"wasm_v128_store({addr}, {c});"
+            if isa == "avx2":
+                return f"_mm256_store_pd({addr}, {c});" if aligned else f"_mm256_storeu_pd({addr}, {c});"
+            return f"vst1q_f64({addr}, {c});"
         if elem == "i32" and kind == "i32":
             if stream:
                 self.used_stream = True
@@ -1255,18 +2101,49 @@ class Codegen:
                     f"else _mm256_storeu_si256((__m256i *)({addr}), {c});"
                 )
             if isa == "avx512":
-                return f"_mm512_storeu_si512((__m512i *)({addr}), {c});"
+                return f"_mm512_store_si512((__m512i *)({addr}), {c});" if aligned else f"_mm512_storeu_si512((__m512i *)({addr}), {c});"
             if isa == "wasm128":
                 return f"wasm_v128_store({addr}, {c});"
-            return (
-                f"_mm256_storeu_si256((__m256i *)({addr}), {c});" if isa == "avx2"
-                else f"vst1q_s32({addr}, {c});"
-            )
+            if isa == "avx2":
+                return f"_mm256_store_si256((__m256i *)({addr}), {c});" if aligned else f"_mm256_storeu_si256((__m256i *)({addr}), {c});"
+            return f"vst1q_s32({addr}, {c});"
+        if elem == "u32" and kind in ("u32", "u32_pos"):
+            if isa == "avx512":
+                return f"_mm512_store_si512((__m512i *)({addr}), {c});" if aligned else f"_mm512_storeu_si512((__m512i *)({addr}), {c});"
+            if isa == "wasm128":
+                return f"wasm_v128_store({addr}, {c});"
+            if isa == "avx2":
+                return f"_mm256_store_si256((__m256i *)({addr}), {c});" if aligned else f"_mm256_storeu_si256((__m256i *)({addr}), {c});"
+            return f"vst1q_u32({addr}, {c});"
+        if elem == "u16" and kind == "u16_in_i32":
+            if isa == "avx512":
+                return f"_mm256_storeu_si256((__m256i *)({addr}), _mm512_cvtepi32_epi16({c}));"
+            if isa == "avx2":
+                return (
+                    f"{{ __m256i _bf = {c}; "
+                    "__m128i _p16 = _mm_packus_epi32(_mm256_castsi256_si128(_bf), _mm256_extracti128_si256(_bf, 1)); "
+                    f"_mm_storeu_si128((__m128i *)({addr}), _p16); }}"
+                )
+            if isa == "wasm128":
+                return (
+                    f"{{ v128_t _bf = {c}; "
+                    "v128_t _p16 = wasm_u16x8_narrow_i32x4(_bf, _bf); "
+                    f"wasm_v128_store64_lane({addr}, _p16, 0); }}"
+                )
+            return f"vst1_u16({addr}, vmovn_u32({c}));"
         if elem == "i8" and kind in ("i8", "i32"):
             c = v[1]
             if isa == "avx512":
                 return f"_mm_storeu_si128((__m128i *)({addr}), _mm512_cvtepi32_epi8({c}));"
             if isa == "avx2":
+                if clamped:
+                    return (
+                        f"{{ __m256i _w = {c}; "
+                        "__m128i _p16 = _mm_packs_epi32(_mm256_castsi256_si128(_w), "
+                        "_mm256_extracti128_si256(_w, 1)); "
+                        "__m128i _p8 = _mm_packs_epi16(_p16, _p16); "
+                        f"_mm_storel_epi64((__m128i *)({addr}), _p8); }}"
+                    )
                 return (
                     f"{{ __m256i _w = {c}; "
                     "_w = _mm256_and_si256(_w, _mm256_set1_epi32(0xFF)); "
@@ -1279,6 +2156,14 @@ class Codegen:
                     f"_mm_storel_epi64((__m128i *)({addr}), _p8); }}"
                 )
             if isa == "wasm128":
+                if clamped:
+                    return (
+                        f"{{ v128_t _w = {c}; "
+                        "v128_t _p16 = wasm_i16x8_narrow_i32x4(_w, _w); "
+                        "v128_t _p8 = wasm_i8x16_narrow_i16x8(_p16, _p16); "
+                        "int32_t _pk = wasm_i32x4_extract_lane(_p8, 0); "
+                        f"memcpy({addr}, &_pk, 4); }}"
+                    )
                 return (
                     f"{{ v128_t _w = wasm_v128_and({c}, wasm_i32x4_splat(0xFF)); "
                     "_w = wasm_i32x4_sub(_w, wasm_v128_and("
@@ -1297,32 +2182,19 @@ class Codegen:
             )
         return None
 
-    def vacc_store(self, isa: str, elem: str, addr: str, v: tuple[str, str]) -> Optional[str]:
+    def vacc_store(
+        self, isa: str, elem: str, addr: str, v: tuple[str, str], op: str = "+=", aligned: bool = False
+    ) -> Optional[str]:
+        binop = {"+=": "+", "-=": "-", "*=": "*", "/=": "/"}.get(op)
+        if binop is None:
+            return None
         kind, c = v
-        if elem == "f32" and kind == "f32":
-            if isa == "avx512":
-                return f"_mm512_storeu_ps({addr}, _mm512_add_ps(_mm512_loadu_ps({addr}), {c}));"
-            if isa == "wasm128":
-                return f"wasm_v128_store({addr}, wasm_f32x4_add(wasm_v128_load({addr}), {c}));"
-            return (
-                f"_mm256_storeu_ps({addr}, _mm256_add_ps(_mm256_loadu_ps({addr}), {c}));"
-                if isa == "avx2"
-                else f"vst1q_f32({addr}, vaddq_f32(vld1q_f32({addr}), {c}));"
-            )
-        if elem == "i32" and kind == "i32":
-            if isa == "avx512":
-                return (
-                    f"_mm512_storeu_si512((__m512i *)({addr}), _mm512_add_epi32("
-                    f"_mm512_loadu_si512((const __m512i *)({addr})), {c}));"
-                )
-            if isa == "wasm128":
-                return f"wasm_v128_store({addr}, wasm_i32x4_add(wasm_v128_load({addr}), {c}));"
-            return (
-                f"_mm256_storeu_si256((__m256i *)({addr}), _mm256_add_epi32("
-                f"_mm256_loadu_si256((const __m256i *)({addr})), {c}));"
-                if isa == "avx2"
-                else f"vst1q_s32({addr}, vaddq_s32(vld1q_s32({addr}), {c}));"
-            )
+        if (elem == "f32" and kind in ("f32", "f32_n")) or (elem == "f64" and kind == "f64") or (elem == "i32" and kind == "i32"):
+            old = self.vload(isa, kind, addr, aligned=aligned)
+            comb = self.vbin(isa, binop, kind, old, c)
+            if comb is None:
+                return None
+            return self.vstore(isa, elem, addr, (kind, comb), aligned=aligned, allow_stream=False)
         return None
 
     def vaddr(self, e: Index, var: str, off: str = "0") -> Optional[str]:
@@ -1362,6 +2234,93 @@ class Codegen:
             addr = f"({addr}) + ({off})"
         return f"({addr}) + {var}"
 
+    def _emit_cmp_mask(self, isa: str, op: str, kind: str, l: str, r: str) -> Optional[str]:
+        fpreds = {
+            "<": "_CMP_LT_OQ", "<=": "_CMP_LE_OQ",
+            ">": "_CMP_GT_OQ", ">=": "_CMP_GE_OQ",
+            "==": "_CMP_EQ_OQ", "!=": "_CMP_NEQ_UQ",
+        }
+        ipreds512 = {
+            "<": "_MM_CMPINT_LT", "<=": "_MM_CMPINT_LE",
+            ">": "_MM_CMPINT_NLE", ">=": "_MM_CMPINT_NLT",
+            "==": "_MM_CMPINT_EQ", "!=": "_MM_CMPINT_NE",
+        }
+        if kind == "f32":
+            if isa == "avx512":
+                return f"_mm512_cmp_ps_mask({l}, {r}, {fpreds[op]})"
+            if isa == "avx2":
+                return f"_mm256_cmp_ps({l}, {r}, {fpreds[op]})"
+            if isa == "wasm128":
+                w = {"<": "wasm_f32x4_lt", "<=": "wasm_f32x4_le", ">": "wasm_f32x4_gt", ">=": "wasm_f32x4_ge", "==": "wasm_f32x4_eq", "!=": "wasm_f32x4_ne"}[op]
+                return f"{w}({l}, {r})"
+            if op == "!=":
+                return f"vmvnq_u32(vceqq_f32({l}, {r}))"
+            nc = {"<": "vcltq_f32", "<=": "vcleq_f32", ">": "vcgtq_f32", ">=": "vcgeq_f32", "==": "vceqq_f32"}[op]
+            return f"{nc}({l}, {r})"
+        if kind == "f64":
+            if isa == "avx512":
+                return f"_mm512_cmp_pd_mask({l}, {r}, {fpreds[op]})"
+            if isa == "avx2":
+                return f"_mm256_cmp_pd({l}, {r}, {fpreds[op]})"
+            if isa == "wasm128":
+                w = {"<": "wasm_f64x2_lt", "<=": "wasm_f64x2_le", ">": "wasm_f64x2_gt", ">=": "wasm_f64x2_ge", "==": "wasm_f64x2_eq", "!=": "wasm_f64x2_ne"}[op]
+                return f"{w}({l}, {r})"
+            if op == "!=":
+                return f"vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64({l}, {r}))))"
+            nc = {"<": "vcltq_f64", "<=": "vcleq_f64", ">": "vcgtq_f64", ">=": "vcgeq_f64", "==": "vceqq_f64"}[op]
+            return f"{nc}({l}, {r})"
+        if kind == "i32":
+            if isa == "avx512":
+                return f"_mm512_cmp_epi32_mask({l}, {r}, {ipreds512[op]})"
+            if isa == "avx2":
+                if op == ">":
+                    return f"_mm256_cmpgt_epi32({l}, {r})"
+                if op == "<":
+                    return f"_mm256_cmpgt_epi32({r}, {l})"
+                if op == "==":
+                    return f"_mm256_cmpeq_epi32({l}, {r})"
+                if op == "!=":
+                    return f"_mm256_xor_si256(_mm256_cmpeq_epi32({l}, {r}), _mm256_set1_epi32(-1))"
+                if op == ">=":
+                    return f"_mm256_xor_si256(_mm256_cmpgt_epi32({r}, {l}), _mm256_set1_epi32(-1))"
+                return f"_mm256_xor_si256(_mm256_cmpgt_epi32({l}, {r}), _mm256_set1_epi32(-1))"
+            if isa == "wasm128":
+                w = {"<": "wasm_i32x4_lt", "<=": "wasm_i32x4_le", ">": "wasm_i32x4_gt", ">=": "wasm_i32x4_ge", "==": "wasm_i32x4_eq", "!=": "wasm_i32x4_ne"}[op]
+                return f"{w}({l}, {r})"
+            if op == "!=":
+                return f"vmvnq_u32(vceqq_s32({l}, {r}))"
+            nc = {"<": "vcltq_s32", "<=": "vcleq_s32", ">": "vcgtq_s32", ">=": "vcgeq_s32", "==": "vceqq_s32"}[op]
+            return f"{nc}({l}, {r})"
+        if kind == "i32_n":
+            if isa == "avx512":
+                return f"_mm512_cmp_epi64_mask(_mm512_cvtepi32_epi64({l}), _mm512_cvtepi32_epi64({r}), {ipreds512[op]})"
+            if isa == "avx2":
+                l64 = f"_mm256_cvtepi32_epi64({l})"
+                r64 = f"_mm256_cvtepi32_epi64({r})"
+                if op == ">":
+                    return f"_mm256_cmpgt_epi64({l64}, {r64})"
+                if op == "<":
+                    return f"_mm256_cmpgt_epi64({r64}, {l64})"
+                if op == "==":
+                    return f"_mm256_cmpeq_epi64({l64}, {r64})"
+                if op == "!=":
+                    return f"_mm256_xor_si256(_mm256_cmpeq_epi64({l64}, {r64}), _mm256_set1_epi32(-1))"
+                if op == ">=":
+                    return f"_mm256_xor_si256(_mm256_cmpgt_epi64({r64}, {l64}), _mm256_set1_epi32(-1))"
+                return f"_mm256_xor_si256(_mm256_cmpgt_epi64({l64}, {r64}), _mm256_set1_epi32(-1))"
+            if isa == "wasm128":
+                l64 = f"wasm_i64x2_extend_low_i32x4({l})"
+                r64 = f"wasm_i64x2_extend_low_i32x4({r})"
+                w = {"<": "wasm_i64x2_lt", "<=": "wasm_i64x2_le", ">": "wasm_i64x2_gt", ">=": "wasm_i64x2_ge", "==": "wasm_i64x2_eq", "!=": "wasm_i64x2_ne"}[op]
+                return f"{w}({l64}, {r64})"
+            l64 = f"vmovl_s32({l})"
+            r64 = f"vmovl_s32({r})"
+            if op == "!=":
+                return f"vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64({l64}, {r64}))))"
+            nc = {"<": "vcltq_s64", "<=": "vcleq_s64", ">": "vcgtq_s64", ">=": "vcgeq_s64", "==": "vceqq_s64"}[op]
+            return f"{nc}({l64}, {r64})"
+        return None
+
     def vexpr(
         self,
         e: Node,
@@ -1371,9 +2330,31 @@ class Codegen:
         off: str = "0",
         pre: Optional[list[str]] = None,
         luts: Optional[dict[str, str]] = None,
+        *,
+        f64_mode: bool = False,
+        loop_start_const: Optional[int] = None,
+        store_fwd: Optional[dict[str, tuple[str, str]]] = None,
+        written_bases: Optional[set[str]] = None,
+        inv_read_bases: Optional[set[str]] = None,
+        read_bases: Optional[set[str]] = None,
     ) -> Optional[tuple[str, str]]:
+        kw: dict[str, Any] = {
+            "f64_mode": f64_mode,
+            "loop_start_const": loop_start_const,
+            "store_fwd": store_fwd,
+            "written_bases": written_bases,
+            "inv_read_bases": inv_read_bases,
+            "read_bases": read_bases,
+        }
         if isinstance(e, Num):
-            kind = "f32" if num_is_float(e.raw) else "i32"
+            if e.ty is not None and e.ty.base == "f64":
+                kind = "f64"
+            elif num_is_float(e.raw):
+                kind = "f32_n" if f64_mode else "f32"
+            elif e.ty is not None and e.ty.base == "u32" and not f64_mode:
+                kind = "u32"
+            else:
+                kind = "i32_n" if f64_mode else "i32"
             return (kind, self.vset1(isa, kind, self.expr(e)))
         if isinstance(e, Ident):
             if e.name == var:
@@ -1383,67 +2364,141 @@ class Codegen:
             t = e.ty
             if t is None or t.is_array or t.ptr:
                 return None
+            if t.base == "f64":
+                if not f64_mode:
+                    return None
+                return ("f64", self.vset1(isa, "f64", self.expr(e)))
             if t.base == "f32":
-                return ("f32", self.vset1(isa, "f32", self.expr(e)))
+                k = "f32_n" if f64_mode else "f32"
+                return (k, self.vset1(isa, k, self.expr(e)))
             if t.base in ("i32", "usize"):
-                return ("i32", self.vset1(isa, "i32", self.expr(e)))
+                k = "i32_n" if f64_mode else "i32"
+                return (k, self.vset1(isa, k, self.expr(e)))
+            if t.base == "u32" and not f64_mode:
+                return ("u32", self.vset1(isa, "u32", self.expr(e)))
             return None
         if isinstance(e, Un) and e.op == "-":
-            v = self.vexpr(e.expr, isa, vmap, var, off, pre, luts)
+            if isinstance(e.expr, Num):
+                if e.ty is not None and e.ty.base == "f64":
+                    return ("f64", self.vset1(isa, "f64", f"(-{self.expr(e.expr)})"))
+                if num_is_float(e.expr.raw):
+                    k = "f32_n" if f64_mode else "f32"
+                    return (k, self.vset1(isa, k, f"(-{self.expr(e.expr)})"))
+            v = self.vexpr(e.expr, isa, vmap, var, off, pre, luts, **kw)
             if v is None:
                 return None
             z = self.vset1(isa, v[0], "0")
-            return (v[0], self.vbin(isa, "-", v[0], z, v[1]))
+            sub = self.vbin(isa, "-", v[0], z, v[1])
+            return (v[0], sub) if sub else None
+        if isinstance(e, Bin) and e.op == ">>" and not f64_mode:
+            sh = self._const_int_or_none(e.right)
+            if sh is None or not (0 <= sh < 32):
+                return None
+            a = self.vexpr(e.left, isa, vmap, var, off, pre, luts, **kw)
+            if a is None or a[0] not in ("u32", "u32_pos"):
+                return None
+            if sh == 0:
+                return a
+            if isa == "avx512":
+                return ("u32_pos", f"_mm512_srli_epi32({a[1]}, {sh})")
+            if isa == "avx2":
+                return ("u32_pos", f"_mm256_srli_epi32({a[1]}, {sh})")
+            if isa == "wasm128":
+                return ("u32_pos", f"wasm_u32x4_shr({a[1]}, {sh})")
+            return ("u32_pos", f"vshrq_n_u32({a[1]}, {sh})")
         if isinstance(e, Bin) and e.op in ("+", "-", "*", "/"):
             if e.op in ("+", "-"):
                 sub_pre: list[str] = []
                 sub_luts = dict(luts) if luts is not None else None
                 if isinstance(e.left, Bin) and e.left.op == "*":
-                    la = self.vexpr(e.left.left, isa, vmap, var, off, sub_pre, sub_luts)
-                    lb = self.vexpr(e.left.right, isa, vmap, var, off, sub_pre, sub_luts)
-                    rc = self.vexpr(e.right, isa, vmap, var, off, sub_pre, sub_luts)
+                    la = self.vexpr(e.left.left, isa, vmap, var, off, sub_pre, sub_luts, **kw)
+                    lb = self.vexpr(e.left.right, isa, vmap, var, off, sub_pre, sub_luts, **kw)
+                    rc = self.vexpr(e.right, isa, vmap, var, off, sub_pre, sub_luts, **kw)
                     if (
                         la is not None and lb is not None and rc is not None
-                        and la[0] == "f32" and lb[0] == "f32" and rc[0] == "f32"
+                        and la[0] == lb[0] == rc[0] and la[0] in ("f32", "f64", "f32_n")
                     ):
                         if pre is not None:
                             pre.extend(sub_pre)
                         if luts is not None and sub_luts is not None:
                             luts.update(sub_luts)
                         fn = self.vfma if e.op == "+" else self.vfmsub
-                        return ("f32", fn(isa, la[1], lb[1], rc[1]))
+                        return (la[0], fn(isa, la[1], lb[1], rc[1], kind=la[0]))
                 sub_pre = []
                 sub_luts = dict(luts) if luts is not None else None
                 if isinstance(e.right, Bin) and e.right.op == "*":
-                    la = self.vexpr(e.left, isa, vmap, var, off, sub_pre, sub_luts)
-                    rb = self.vexpr(e.right.left, isa, vmap, var, off, sub_pre, sub_luts)
-                    rc = self.vexpr(e.right.right, isa, vmap, var, off, sub_pre, sub_luts)
+                    la = self.vexpr(e.left, isa, vmap, var, off, sub_pre, sub_luts, **kw)
+                    rb = self.vexpr(e.right.left, isa, vmap, var, off, sub_pre, sub_luts, **kw)
+                    rc = self.vexpr(e.right.right, isa, vmap, var, off, sub_pre, sub_luts, **kw)
                     if (
                         la is not None and rb is not None and rc is not None
-                        and la[0] == "f32" and rb[0] == "f32" and rc[0] == "f32"
+                        and la[0] == rb[0] == rc[0] and la[0] in ("f32", "f64", "f32_n")
                     ):
                         if pre is not None:
                             pre.extend(sub_pre)
                         if luts is not None and sub_luts is not None:
                             luts.update(sub_luts)
                         fn = self.vfma if e.op == "+" else self.vfnmadd
-                        return ("f32", fn(isa, rb[1], rc[1], la[1]))
-            a = self.vexpr(e.left, isa, vmap, var, off, pre, luts)
-            b = self.vexpr(e.right, isa, vmap, var, off, pre, luts)
+                        return (la[0], fn(isa, rb[1], rc[1], la[1], kind=la[0]))
+            a = self.vexpr(e.left, isa, vmap, var, off, pre, luts, **kw)
+            b = self.vexpr(e.right, isa, vmap, var, off, pre, luts, **kw)
             if a is None or b is None or a[0] != b[0]:
                 return None
             c = self.vbin(isa, e.op, a[0], a[1], b[1])
             return (a[0], c) if c else None
         if isinstance(e, Cast):
             t = self.ck.resolve(e.type, allow_dynamic=False)
-            v = self.vexpr(e.expr, isa, vmap, var, off, pre, luts)
+            if t.base == "f64" and f64_mode:
+                # Loop-invariant scalar cast to f64 -> single broadcast
+                if (
+                    var not in collect_names(e.expr)
+                    and not (collect_names(e.expr) & set(vmap))
+                    and self._is_pure_expr(e.expr)
+                    and not self.bounds_check
+                ):
+                    if isinstance(e.expr, Index):
+                        bn = self._index_base_name(e.expr)
+                        if written_bases is not None and bn in written_bases:
+                            return None
+                        if inv_read_bases is not None and bn is not None:
+                            inv_read_bases.add(bn)
+                    return ("f64", self.vset1(isa, "f64", f"(double)({self.expr(e.expr)})"))
+            v = self.vexpr(e.expr, isa, vmap, var, off, pre, luts, **kw)
             if v is None:
                 return None
             kind, c = v
-            if t.base == "f32":
-                if kind == "f32":
+            if t.base == "f64" and f64_mode:
+                if kind == "f64":
                     return v
-                if kind == "i32":
+                if kind == "f32_n":
+                    if isa == "avx512":
+                        return ("f64", f"_mm512_cvtps_pd({c})")
+                    if isa == "avx2":
+                        return ("f64", f"_mm256_cvtps_pd({c})")
+                    if isa == "wasm128":
+                        return ("f64", f"wasm_f64x2_promote_low_f32x4({c})")
+                    return ("f64", f"vcvt_f64_f32({c})")
+                if kind == "i32_n":
+                    if isa == "avx512":
+                        return ("f64", f"_mm512_cvtepi32_pd({c})")
+                    if isa == "avx2":
+                        return ("f64", f"_mm256_cvtepi32_pd({c})")
+                    if isa == "wasm128":
+                        return ("f64", f"wasm_f64x2_convert_low_i32x4({c})")
+                    return ("f64", f"vcvtq_f64_s64(vmovl_s32({c}))")
+                return None
+            if t.base == "f32":
+                if kind == "f32" or (f64_mode and kind == "f32_n"):
+                    return v
+                if kind == "f64" and f64_mode:
+                    if isa == "avx512":
+                        return ("f32_n", f"_mm512_cvtpd_ps({c})")
+                    if isa == "avx2":
+                        return ("f32_n", f"_mm256_cvtpd_ps({c})")
+                    if isa == "wasm128":
+                        return ("f32_n", f"wasm_f32x4_demote_f64x2_zero({c})")
+                    return ("f32_n", f"vcvt_f32_f64({c})")
+                if kind == "i32" and not f64_mode:
                     if isa == "avx512":
                         return ("f32", f"_mm512_cvtepi32_ps({c})")
                     if isa == "wasm128":
@@ -1452,7 +2507,23 @@ class Codegen:
                         "f32",
                         f"_mm256_cvtepi32_ps({c})" if isa == "avx2" else f"vcvtq_f32_s32({c})",
                     )
-            if t.base == "i32":
+                if kind == "u32_pos" and not f64_mode:
+                    if isa == "avx512":
+                        return ("f32", f"_mm512_cvtepi32_ps({c})")
+                    if isa == "avx2":
+                        return ("f32", f"_mm256_cvtepi32_ps({c})")
+                    if isa == "wasm128":
+                        return ("f32", f"wasm_f32x4_convert_u32x4({c})")
+                    return ("f32", f"vcvtq_f32_u32({c})")
+                if kind == "u32" and not f64_mode:
+                    if isa == "avx512":
+                        return ("f32", f"_mm512_cvtepu32_ps({c})")
+                    if isa == "avx2":
+                        return ("f32", f"xl_vcvtepu32_ps_256({c})")
+                    if isa == "wasm128":
+                        return ("f32", f"wasm_f32x4_convert_u32x4({c})")
+                    return ("f32", f"vcvtq_f32_u32({c})")
+            if t.base == "i32" and not f64_mode:
                 if kind == "i32":
                     return v
                 if kind == "f32":
@@ -1464,7 +2535,9 @@ class Codegen:
                         "i32",
                         f"_mm256_cvttps_epi32({c})" if isa == "avx2" else f"vcvtq_s32_f32({c})",
                     )
-            if t.base == "i8" and kind == "f32":
+            if t.base == "u16" and kind == "u16_in_i32":
+                return v
+            if t.base == "i8" and kind == "f32" and not f64_mode:
                 if isa == "avx512":
                     return ("i32", f"_mm512_cvttps_epi32({c})")
                 if isa == "wasm128":
@@ -1473,13 +2546,36 @@ class Codegen:
                     "i32",
                     f"_mm256_cvttps_epi32({c})" if isa == "avx2" else f"vcvtq_s32_f32({c})",
                 )
-            if t.base == "i8" and kind == "i32":
+            if t.base == "i8" and kind == "i32" and not f64_mode:
                 return ("i8", c)
             return None
         if isinstance(e, Call):
             n = e.name
+            if not f64_mode and (n == "f32_to_bf16" or n in self.bf16_rne_fns) and len(e.args) == 1:
+                av = self.vexpr(e.args[0], isa, vmap, var, off, pre, luts, **kw)
+                if av is not None and av[0] == "f32":
+                    sfx = {"avx512": "512", "avx2": "256", "neon": "neon", "wasm128": "wasm128"}[isa]
+                    return ("u16_in_i32", f"xl_vf32_to_bf16_{sfx}({av[1]})")
+                return None
+            if not f64_mode and n == "bf16_to_f32" and len(e.args) == 1 and isinstance(e.args[0], Index):
+                ix = e.args[0]
+                if ix.ty is not None and ix.ty.base == "u16" and not ix.ty.is_array and not ix.ty.ptr:
+                    bn = self._index_base_name(ix)
+                    if not (written_bases is not None and bn in written_bases):
+                        addr = self.vaddr(ix, var, off)
+                        if addr is not None:
+                            if read_bases is not None and bn is not None:
+                                read_bases.add(bn)
+                            if isa == "avx512":
+                                return ("f32", f"_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)({addr}))), 16))")
+                            if isa == "avx2":
+                                return ("f32", f"_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)({addr}))), 16))")
+                            if isa == "wasm128":
+                                return ("f32", f"wasm_i32x4_shl(wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero({addr})), 16)")
+                            return ("f32", f"vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16({addr})), 16))")
             if (
-                luts is not None and pre is not None and n in self.pure_u8_f32
+                not f64_mode
+                and luts is not None and pre is not None and n in self.pure_u8_f32
                 and len(e.args) == 1 and isinstance(e.args[0], Index)
             ):
                 arg_ix = e.args[0]
@@ -1516,7 +2612,7 @@ class Codegen:
                             )
                             pre.append(f"float32x4_t {lv} = vld1q_f32({la});")
                         return ("f32", lv)
-            if n == "from_bits_f32" and len(e.args) == 1:
+            if not f64_mode and n == "from_bits_f32" and len(e.args) == 1:
                 sh = e.args[0]
                 if (
                     isinstance(sh, Bin) and sh.op == "<<"
@@ -1528,32 +2624,36 @@ class Codegen:
                 ):
                     ix = sh.left.expr
                     if ix.ty is not None and ix.ty.base == "u16" and not ix.ty.is_array and not ix.ty.ptr:
-                        addr = self.vaddr(ix, var, off)
-                        if addr is not None:
-                            if isa == "avx512":
+                        bn = self._index_base_name(ix)
+                        if not (written_bases is not None and bn in written_bases):
+                            addr = self.vaddr(ix, var, off)
+                            if addr is not None:
+                                if read_bases is not None and bn is not None:
+                                    read_bases.add(bn)
+                                if isa == "avx512":
+                                    return (
+                                        "f32",
+                                        f"_mm512_castsi512_ps(_mm512_slli_epi32("
+                                        f"_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)({addr}))), 16))",
+                                    )
+                                if isa == "avx2":
+                                    return (
+                                        "f32",
+                                        f"_mm256_castsi256_ps(_mm256_slli_epi32("
+                                        f"_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)({addr}))), 16))",
+                                    )
+                                if isa == "wasm128":
+                                    return (
+                                        "f32",
+                                        f"wasm_i32x4_shl(wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero({addr})), 16)",
+                                    )
                                 return (
                                     "f32",
-                                    f"_mm512_castsi512_ps(_mm512_slli_epi32("
-                                    f"_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)({addr}))), 16))",
+                                    f"vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16({addr})), 16))",
                                 )
-                            if isa == "avx2":
-                                return (
-                                    "f32",
-                                    f"_mm256_castsi256_ps(_mm256_slli_epi32("
-                                    f"_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)({addr}))), 16))",
-                                )
-                            if isa == "wasm128":
-                                return (
-                                    "f32",
-                                    f"wasm_i32x4_shl(wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero({addr})), 16)",
-                                )
-                            return (
-                                "f32",
-                                f"vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16({addr})), 16))",
-                            )
             if n in self.ck.fns:
                 return None
-            args = [self.vexpr(a, isa, vmap, var, off, pre, luts) for a in e.args]
+            args = [self.vexpr(a, isa, vmap, var, off, pre, luts, **kw) for a in e.args]
             if any(a is None for a in args):
                 return None
             kinds = [a[0] for a in args]  # type: ignore[index]
@@ -1563,21 +2663,43 @@ class Codegen:
                 and n in ("gelu_fast", "spear_fast_gelu") and kinds[0] == "f32"
             ):
                 return ("f32", f"xl_vspear_gelu_quintic_512({cs[0]})")
-            if n == "fabs" and kinds[0] == "f32":
-                if isa == "avx512":
+            if n in ("exp_fast", "tanh_fast", "sigmoid_fast", "silu_fast", "gelu_fast") and len(kinds) == 1 and kinds[0] == "f32":
+                sfx = {"avx512": "512", "avx2": "256", "neon": "neon", "wasm128": "wasm128"}[isa]
+                return ("f32", f"xl_v{n}_{sfx}({cs[0]})")
+            if n == "swiglu_fast" and len(kinds) == 2 and kinds[0] == "f32" and kinds[1] == "f32":
+                sfx = {"avx512": "512", "avx2": "256", "neon": "neon", "wasm128": "wasm128"}[isa]
+                prod = self.vbin(isa, "*", "f32", cs[1], f"xl_vsilu_fast_{sfx}({cs[0]})")
+                return ("f32", prod) if prod else None
+            if n == "fabs" and len(kinds) == 1:
+                if kinds[0] == "f32":
+                    if isa == "avx512":
+                        return (
+                            "f32",
+                            f"_mm512_castsi512_ps(_mm512_andnot_si512("
+                            f"_mm512_set1_epi32((int)0x80000000u), _mm512_castps_si512({cs[0]})))",
+                        )
+                    if isa == "wasm128":
+                        return ("f32", f"wasm_f32x4_abs({cs[0]})")
                     return (
                         "f32",
-                        f"_mm512_castsi512_ps(_mm512_andnot_si512("
-                        f"_mm512_set1_epi32((int)0x80000000u), _mm512_castps_si512({cs[0]})))",
+                        f"_mm256_andnot_ps(_mm256_set1_ps(-0.0f), {cs[0]})"
+                        if isa == "avx2" else f"vabsq_f32({cs[0]})",
                     )
-                if isa == "wasm128":
-                    return ("f32", f"wasm_f32x4_abs({cs[0]})")
-                return (
-                    "f32",
-                    f"_mm256_andnot_ps(_mm256_set1_ps(-0.0f), {cs[0]})"
-                    if isa == "avx2" else f"vabsq_f32({cs[0]})",
-                )
-            if n == "round" and kinds[0] == "f32":
+                if kinds[0] == "f64":
+                    if isa == "avx512":
+                        return (
+                            "f64",
+                            f"_mm512_castsi512_pd(_mm512_andnot_si512("
+                            f"_mm512_castpd_si512(_mm512_set1_pd(-0.0)), _mm512_castpd_si512({cs[0]})))",
+                        )
+                    if isa == "wasm128":
+                        return ("f64", f"wasm_f64x2_abs({cs[0]})")
+                    return (
+                        "f64",
+                        f"_mm256_andnot_pd(_mm256_set1_pd(-0.0), {cs[0]})"
+                        if isa == "avx2" else f"vabsq_f64({cs[0]})",
+                    )
+            if n == "round" and len(kinds) == 1 and kinds[0] == "f32":
                 if isa == "avx512":
                     return ("f32", f"xl_vround_ps_512({cs[0]})")
                 if isa == "wasm128":
@@ -1602,6 +2724,20 @@ class Codegen:
                         else f"vmaxq_f32({cs[1]}, {mn})"
                     )
                     return ("f32", mx)
+                if all(k == "f64" for k in kinds):
+                    if isa == "avx512":
+                        return ("f64", f"_mm512_max_pd({cs[1]}, _mm512_min_pd({cs[2]}, {cs[0]}))")
+                    if isa == "wasm128":
+                        return ("f64", f"wasm_f64x2_pmax(wasm_f64x2_pmin({cs[0]}, {cs[2]}), {cs[1]})")
+                    mn = (
+                        f"_mm256_min_pd({cs[2]}, {cs[0]})" if isa == "avx2"
+                        else f"vminq_f64({cs[2]}, {cs[0]})"
+                    )
+                    mx = (
+                        f"_mm256_max_pd({cs[1]}, {mn})" if isa == "avx2"
+                        else f"vmaxq_f64({cs[1]}, {mn})"
+                    )
+                    return ("f64", mx)
                 if all(k == "i32" for k in kinds):
                     if isa == "avx512":
                         return ("i32", f"_mm512_max_epi32(_mm512_min_epi32({cs[0]}, {cs[2]}), {cs[1]})")
@@ -1610,16 +2746,25 @@ class Codegen:
                     if isa == "wasm128":
                         return ("i32", f"wasm_i32x4_max(wasm_i32x4_min({cs[0]}, {cs[2]}), {cs[1]})")
                     return ("i32", f"vmaxq_s32(vminq_s32({cs[0]}, {cs[2]}), {cs[1]})")
-            if n == "fma" and len(kinds) == 3 and all(k == "f32" for k in kinds):
-                return ("f32", self.vfma(isa, cs[0], cs[1], cs[2]))
-            if n == "sqrt" and len(kinds) == 1 and kinds[0] == "f32":
-                if isa == "avx512":
-                    return ("f32", f"_mm512_sqrt_ps({cs[0]})")
-                if isa == "avx2":
-                    return ("f32", f"_mm256_sqrt_ps({cs[0]})")
-                if isa == "wasm128":
-                    return ("f32", f"wasm_f32x4_sqrt({cs[0]})")
-                return ("f32", f"xl_vsqrt_f32({cs[0]})")
+            if n == "fma" and len(kinds) == 3 and kinds[0] == kinds[1] == kinds[2] and kinds[0] in ("f32", "f64"):
+                return (kinds[0], self.vfma(isa, cs[0], cs[1], cs[2], kind=kinds[0]))
+            if n == "sqrt" and len(kinds) == 1:
+                if kinds[0] == "f32":
+                    if isa == "avx512":
+                        return ("f32", f"_mm512_sqrt_ps({cs[0]})")
+                    if isa == "avx2":
+                        return ("f32", f"_mm256_sqrt_ps({cs[0]})")
+                    if isa == "wasm128":
+                        return ("f32", f"wasm_f32x4_sqrt({cs[0]})")
+                    return ("f32", f"xl_vsqrt_f32({cs[0]})")
+                if kinds[0] == "f64":
+                    if isa == "avx512":
+                        return ("f64", f"_mm512_sqrt_pd({cs[0]})")
+                    if isa == "avx2":
+                        return ("f64", f"_mm256_sqrt_pd({cs[0]})")
+                    if isa == "wasm128":
+                        return ("f64", f"wasm_f64x2_sqrt({cs[0]})")
+                    return ("f64", f"vsqrtq_f64({cs[0]})")
             if n in ("fmin", "min", "fmax", "max") and len(kinds) == 2 and kinds[0] == kinds[1]:
                 is_min = n in ("fmin", "min")
                 if kinds[0] == "f32":
@@ -1634,6 +2779,18 @@ class Codegen:
                     if isa in ("avx512", "avx2") and isinstance(e.args[0], Num) and not isinstance(e.args[1], Num):
                         return ("f32", f"{fn}({cs[1]}, {cs[0]})")
                     return ("f32", f"{fn}({cs[0]}, {cs[1]})")
+                if kinds[0] == "f64":
+                    if isa == "avx512":
+                        fn = "_mm512_min_pd" if is_min else "_mm512_max_pd"
+                    elif isa == "avx2":
+                        fn = "_mm256_min_pd" if is_min else "_mm256_max_pd"
+                    elif isa == "wasm128":
+                        fn = "wasm_f64x2_pmin" if is_min else "wasm_f64x2_pmax"
+                    else:
+                        fn = "vminq_f64" if is_min else "vmaxq_f64"
+                    if isa in ("avx512", "avx2") and isinstance(e.args[0], Num) and not isinstance(e.args[1], Num):
+                        return ("f64", f"{fn}({cs[1]}, {cs[0]})")
+                    return ("f64", f"{fn}({cs[0]}, {cs[1]})")
                 if kinds[0] == "i32":
                     if isa == "avx512":
                         fn = "_mm512_min_epi32" if is_min else "_mm512_max_epi32"
@@ -1649,56 +2806,94 @@ class Codegen:
             c = e.cond
             if not (isinstance(c, Bin) and c.op in ("<", "<=", ">", ">=", "==", "!=")):
                 return None
-            vl = self.vexpr(c.left, isa, vmap, var, off, pre, luts)
-            vr = self.vexpr(c.right, isa, vmap, var, off, pre, luts)
-            va = self.vexpr(e.a, isa, vmap, var, off, pre, luts)
-            vb = self.vexpr(e.b, isa, vmap, var, off, pre, luts)
-            if (
-                vl is None or vr is None or va is None or vb is None
-                or vl[0] != "f32" or vr[0] != "f32" or va[0] != "f32" or vb[0] != "f32"
+            vl = self.vexpr(c.left, isa, vmap, var, off, pre, luts, **kw)
+            vr = self.vexpr(c.right, isa, vmap, var, off, pre, luts, **kw)
+            va = self.vexpr(e.a, isa, vmap, var, off, pre, luts, **kw)
+            vb = self.vexpr(e.b, isa, vmap, var, off, pre, luts, **kw)
+            if vl is None or vr is None or va is None or vb is None:
+                return None
+            if vl[0] != vr[0] or va[0] != vb[0]:
+                return None
+            ck, rk = vl[0], va[0]
+            if not (
+                (not f64_mode and ck in ("f32", "i32") and rk in ("f32", "i32"))
+                or (f64_mode and ck in ("f64", "i32_n") and rk == "f64")
             ):
                 return None
-            preds = {
-                "<": "_CMP_LT_OQ", "<=": "_CMP_LE_OQ",
-                ">": "_CMP_GT_OQ", ">=": "_CMP_GE_OQ",
-                "==": "_CMP_EQ_OQ", "!=": "_CMP_NEQ_UQ",
-            }
+            mask = self._emit_cmp_mask(isa, c.op, ck, vl[1], vr[1])
+            if mask is None:
+                return None
             if isa == "avx512":
-                return (
-                    "f32",
-                    f"_mm512_mask_mov_ps({vb[1]}, _mm512_cmp_ps_mask({vl[1]}, {vr[1]}, {preds[c.op]}), {va[1]})",
-                )
+                blend_fn = {"f32": "_mm512_mask_mov_ps", "f64": "_mm512_mask_mov_pd", "i32": "_mm512_mask_mov_epi32"}[rk]
+                return (rk, f"{blend_fn}({vb[1]}, {mask}, {va[1]})")
             if isa == "avx2":
-                return (
-                    "f32",
-                    f"_mm256_blendv_ps({vb[1]}, {va[1]}, _mm256_cmp_ps({vl[1]}, {vr[1]}, {preds[c.op]}))",
-                )
+                if rk == "f32":
+                    m_cast = mask if ck == "f32" else f"_mm256_castsi256_ps({mask})"
+                    return ("f32", f"_mm256_blendv_ps({vb[1]}, {va[1]}, {m_cast})")
+                if rk == "f64":
+                    m_cast = mask if ck == "f64" else f"_mm256_castsi256_pd({mask})"
+                    return ("f64", f"_mm256_blendv_pd({vb[1]}, {va[1]}, {m_cast})")
+                m_cast = mask if ck == "i32" else f"_mm256_castps_si256({mask})"
+                return ("i32", f"_mm256_blendv_epi8({vb[1]}, {va[1]}, {m_cast})")
             if isa == "wasm128":
-                wcmps = {
-                    "<": "wasm_f32x4_lt", "<=": "wasm_f32x4_le",
-                    ">": "wasm_f32x4_gt", ">=": "wasm_f32x4_ge",
-                    "==": "wasm_f32x4_eq", "!=": "wasm_f32x4_ne",
-                }
-                return ("f32", f"wasm_v128_bitselect({va[1]}, {vb[1]}, {wcmps[c.op]}({vl[1]}, {vr[1]}))")
-            if c.op == "!=":
-                mask = f"vmvnq_u32(vceqq_f32({vl[1]}, {vr[1]}))"
-            else:
-                neon_cmps = {
-                    "<": "vcltq_f32", "<=": "vcleq_f32",
-                    ">": "vcgtq_f32", ">=": "vcgeq_f32",
-                    "==": "vceqq_f32",
-                }
-                mask = f"{neon_cmps[c.op]}({vl[1]}, {vr[1]})"
-            return ("f32", f"vbslq_f32({mask}, {va[1]}, {vb[1]})")
+                return (rk, f"wasm_v128_bitselect({va[1]}, {vb[1]}, {mask})")
+            blend_fn = {"f32": "vbslq_f32", "f64": "vbslq_f64", "i32": "vbslq_s32"}[rk]
+            return (rk, f"{blend_fn}({mask}, {va[1]}, {vb[1]})")
         if isinstance(e, Index):
-            addr = self.vaddr(e, var, off)
             t = e.ty
-            if addr is None or t is None or t.is_array or t.ptr:
+            if t is None or t.is_array or t.ptr or self.bounds_check:
+                return None
+            if store_fwd is not None:
+                ikey = self._index_key(e)
+                if ikey in store_fwd:
+                    return store_fwd[ikey]
+            bn = self._index_base_name(e)
+            # Loop-invariant Index broadcast (e.g. gamma[ch], beta[ch], s[b])
+            if var not in collect_names(e):
+                if written_bases is not None and bn in written_bases:
+                    return None
+                if inv_read_bases is not None and bn is not None:
+                    inv_read_bases.add(bn)
+                if t.base == "f64":
+                    if not f64_mode:
+                        return None
+                    return ("f64", self.vset1(isa, "f64", self.expr(e)))
+                if t.base == "f32":
+                    k = "f32_n" if f64_mode else "f32"
+                    return (k, self.vset1(isa, k, self.expr(e)))
+                if t.base == "i32":
+                    k = "i32_n" if f64_mode else "i32"
+                    return (k, self.vset1(isa, k, self.expr(e)))
+                if t.base == "u32" and not f64_mode:
+                    return ("u32", self.vset1(isa, "u32", self.expr(e)))
+                return None
+            if written_bases is not None and bn in written_bases:
+                return None
+            addr = self.vaddr(e, var, off)
+            if addr is None:
+                return None
+            if read_bases is not None and bn is not None:
+                read_bases.add(bn)
+            if f64_mode:
+                if t.base == "f64":
+                    al = self._is_aligned_index(e, isa, var, 8, loop_start_const)
+                    return ("f64", self.vload(isa, "f64", addr, aligned=al))
+                if t.base == "f32":
+                    return ("f32_n", self.vload(isa, "f32_n", addr))
+                if t.base == "i32":
+                    return ("i32_n", self.vload(isa, "i32_n", addr))
                 return None
             if t.base == "f32":
-                return ("f32", self.vload(isa, "f32", addr))
+                al = self._is_aligned_index(e, isa, var, 4, loop_start_const)
+                return ("f32", self.vload(isa, "f32", addr, aligned=al))
             if t.base == "i32":
-                return ("i32", self.vload(isa, "i32", addr))
+                al = self._is_aligned_index(e, isa, var, 4, loop_start_const)
+                return ("i32", self.vload(isa, "i32", addr, aligned=al))
+            if t.base == "u32":
+                al = self._is_aligned_index(e, isa, var, 4, loop_start_const)
+                return ("u32", self.vload(isa, "u32", addr, aligned=al))
+            if t.base == "i8":
+                return ("i32", self.vload(isa, "i8", addr))
             return None
         return None
 
@@ -1709,32 +2904,103 @@ class Codegen:
         var: str,
         off: str = "0",
         luts: Optional[dict[str, str]] = None,
+        *,
+        f64_mode: bool = False,
+        loop_start_const: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
+        # Fast-path for i8 * i8 -> i32 dot product via madd_epi16 / vpadalq / wasm_i32x4_dot_i16x8
+        if not f64_mode and not luts:
+            i8_dot = self._match_i8_dot(body, var)
+            if i8_dot is not None:
+                acc_name, ix_a, ix_b = i8_dot
+                addr_a = self.vaddr(ix_a, var, off)
+                addr_b = self.vaddr(ix_b, var, off)
+                if addr_a is not None and addr_b is not None:
+                    if isa == "avx512bw":
+                        ve = (
+                            f"_mm512_madd_epi16("
+                            f"_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)({addr_a}))), "
+                            f"_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)({addr_b}))))"
+                        )
+                        lanes = VLANES_I8DOT["avx512bw"]
+                    elif isa == "avx2":
+                        ve = (
+                            f"_mm256_madd_epi16("
+                            f"_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)({addr_a}))), "
+                            f"_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)({addr_b}))))"
+                        )
+                        lanes = VLANES_I8DOT["avx2"]
+                    elif isa == "wasm128":
+                        ve = (
+                            f"wasm_i32x4_dot_i16x8("
+                            f"wasm_i16x8_extend_low_i8x16(wasm_v128_load64_zero({addr_a})), "
+                            f"wasm_i16x8_extend_low_i8x16(wasm_v128_load64_zero({addr_b})))"
+                        )
+                        lanes = VLANES_I8DOT["wasm128"]
+                    elif isa == "neon":
+                        ve = f"vmull_s8(vld1_s8({addr_a}), vld1_s8({addr_b}))"
+                        lanes = VLANES_I8DOT["neon"]
+                    else:
+                        ve = ""
+                        lanes = 0
+                    if ve:
+                        red_entry = {
+                            "kind": "sum", "dtype": "i32", "acc": acc_name,
+                            "vexpr": ve, "i8_dot_neon": (isa == "neon"),
+                        }
+                        return {
+                            "lanes": lanes, "f64_mode": False, "i8_dot": True,
+                            "pre": [], "lines": [],
+                            "red": red_entry, "reds": [red_entry], "luts": {},
+                        }
+                return None
+
+        if isa == "avx512bw":
+            return None
+
         vmap: dict[str, tuple[str, str]] = {}
         pre: list[str] = []
         lines: list[str] = []
         reds: list[dict[str, Any]] = []
-        sum_accs: set[str] = set()
+        red_accs: set[str] = set()
         seen_names: set[str] = set()
-        for st in body.stmts:
+        i8_safe_vars: set[str] = set()
+        store_fwd: dict[str, tuple[str, str]] = {}
+        store_fwd_bases: dict[str, str] = {}
+        written_bases: set[str] = set()
+        written_ptr = False
+        inv_read_bases: set[str] = set()
+        red_read_bases: set[str] = set()
+        vexpr_kw: dict[str, Any] = {
+            "f64_mode": f64_mode,
+            "loop_start_const": loop_start_const,
+            "store_fwd": store_fwd,
+            "written_bases": written_bases,
+            "inv_read_bases": inv_read_bases,
+        }
+        stmts = body.stmts
+        for st_idx, st in enumerate(stmts):
             if isinstance(st, Let):
                 if st.type_ref is not None and self.ck.resolve(st.type_ref, allow_dynamic=False).is_array:
                     return None
-                if st.name in sum_accs:
+                if st.name in red_accs:
                     return None
                 rhs_names = collect_names(st.expr)
-                if rhs_names & sum_accs:
+                if rhs_names & red_accs:
                     return None
-                v = self.vexpr(st.expr, isa, vmap, var, off, pre, luts)
+                v = self.vexpr(st.expr, isa, vmap, var, off, pre, luts, **vexpr_kw)
                 if v is None:
                     return None
+                if st.expr is not None and self._is_i8_clamped(st.expr, i8_safe_vars):
+                    i8_safe_vars.add(st.name)
                 seen_names |= rhs_names
                 tmp = self.fresh(f"_v{st.name}")
                 pre.append(f"{self.vtype(isa, v[0])} {tmp} = {v[1]};")
                 vmap[st.name] = (v[0], tmp)
                 continue
-            # Match BOTH `acc += expr` AND `acc = acc + expr` / `acc = expr + acc`
+            # Match `acc += expr` / `acc = acc + expr` / `acc = expr + acc`
             add_match = None
+            minmax_match = None
             if isinstance(st, Assign) and isinstance(st.target, Ident):
                 if st.op == "+=":
                     add_match = (st.target.name, st.expr)
@@ -1743,89 +3009,242 @@ class Codegen:
                         add_match = (st.target.name, st.expr.right)
                     elif isinstance(st.expr.right, Ident) and st.expr.right.name == st.target.name:
                         add_match = (st.target.name, st.expr.left)
+                elif st.op == "=" and isinstance(st.expr, Call) and st.expr.name in ("max", "fmax", "min", "fmin") and len(st.expr.args) == 2:
+                    a0, a1 = st.expr.args
+                    if isinstance(a0, Ident) and a0.name == st.target.name:
+                        minmax_match = (
+                            "max" if st.expr.name in ("max", "fmax") else "min",
+                            st.target.name, a1, st.expr.name in ("fmax", "fmin"),
+                        )
+                    elif isinstance(a1, Ident) and a1.name == st.target.name:
+                        minmax_match = (
+                            "max" if st.expr.name in ("max", "fmax") else "min",
+                            st.target.name, a0, st.expr.name in ("fmax", "fmin"),
+                        )
             if add_match is not None:
-                if luts or any(r["kind"] != "sum" for r in reds):
+                if luts or any(r["kind"] == "argmax" for r in reds):
                     return None
                 acc_name, add_rhs = add_match
-                if acc_name == var or acc_name in vmap or acc_name in sum_accs:
+                if acc_name == var or acc_name in vmap or acc_name in red_accs:
                     return None
                 rhs_names = collect_names(add_rhs)
-                if acc_name in seen_names or acc_name in rhs_names or (rhs_names & sum_accs):
+                if acc_name in seen_names or acc_name in rhs_names or (rhs_names & red_accs):
+                    return None
+                acc_ty = st.target.ty
+                if acc_ty is None or acc_ty.is_array or acc_ty.ptr or acc_ty.base not in ("f32", "f64", "i32"):
+                    return None
+                if f64_mode and acc_ty.base != "f64":
                     return None
                 fma_ab: Optional[tuple[str, str]] = None
                 v: Optional[tuple[str, str]] = None
-                if isinstance(add_rhs, Bin) and add_rhs.op == "*":
+                r_reads: set[str] = set()
+                if acc_ty.base in ("f32", "f64") and isinstance(add_rhs, Bin) and add_rhs.op == "*":
                     sub_pre: list[str] = []
-                    vl = self.vexpr(add_rhs.left, isa, vmap, var, off, sub_pre)
-                    vr = self.vexpr(add_rhs.right, isa, vmap, var, off, sub_pre)
-                    if vl is not None and vr is not None and vl[0] == "f32" and vr[0] == "f32":
+                    sub_reads: set[str] = set()
+                    vl = self.vexpr(add_rhs.left, isa, vmap, var, off, sub_pre, read_bases=sub_reads, **vexpr_kw)
+                    vr = self.vexpr(add_rhs.right, isa, vmap, var, off, sub_pre, read_bases=sub_reads, **vexpr_kw)
+                    if vl is not None and vr is not None and vl[0] == acc_ty.base and vr[0] == acc_ty.base:
                         pre.extend(sub_pre)
+                        r_reads |= sub_reads
                         fma_ab = (vl[1], vr[1])
-                        v = ("f32", self.vbin(isa, "*", "f32", vl[1], vr[1]) or "")
+                        v = (acc_ty.base, self.vbin(isa, "*", acc_ty.base, vl[1], vr[1]) or "")
                 if v is None:
-                    v = self.vexpr(add_rhs, isa, vmap, var, off, pre)
-                if v is None or v[0] != "f32":
+                    v = self.vexpr(add_rhs, isa, vmap, var, off, pre, read_bases=r_reads, **vexpr_kw)
+                if v is None or v[0] != acc_ty.base:
                     return None
+                red_read_bases |= r_reads
                 seen_names |= rhs_names
-                sum_accs.add(acc_name)
-                r_entry: dict[str, Any] = {"kind": "sum", "acc": acc_name, "vexpr": v[1]}
+                red_accs.add(acc_name)
+                r_entry: dict[str, Any] = {"kind": "sum", "dtype": acc_ty.base, "acc": acc_name, "vexpr": v[1]}
                 if fma_ab is not None:
                     r_entry["fma_ab"] = fma_ab
                 reds.append(r_entry)
                 continue
-            if isinstance(st, Assign) and isinstance(st.target, Index) and st.op in ("=", "+="):
+            if minmax_match is not None:
+                if luts or any(r["kind"] == "argmax" for r in reds):
+                    return None
+                rkind, acc_name, rhs_node, is_fmm = minmax_match
+                if acc_name == var or acc_name in vmap or acc_name in red_accs:
+                    return None
+                rhs_names = collect_names(rhs_node)
+                if acc_name in seen_names or acc_name in rhs_names or (rhs_names & red_accs):
+                    return None
+                acc_ty = st.target.ty
+                if acc_ty is None or acc_ty.is_array or acc_ty.ptr or acc_ty.base not in ("f32", "f64", "i32"):
+                    return None
+                if f64_mode and acc_ty.base != "f64":
+                    return None
+                r_reads = set()
+                v = self.vexpr(rhs_node, isa, vmap, var, off, pre, read_bases=r_reads, **vexpr_kw)
+                if v is None or v[0] != acc_ty.base:
+                    return None
+                red_read_bases |= r_reads
+                seen_names |= rhs_names
+                red_accs.add(acc_name)
+                reds.append({
+                    "kind": rkind, "dtype": acc_ty.base, "acc": acc_name,
+                    "vexpr": v[1], "is_fminmax": is_fmm,
+                })
+                continue
+            if isinstance(st, Assign) and isinstance(st.target, Index) and st.op in ("=", "+=", "-=", "*=", "/="):
+                if any(r["kind"] == "argmax" for r in reds):
+                    return None
                 addr = self.vaddr(st.target, var, off)
                 t = st.target.ty
-                if addr is None or t is None:
+                if addr is None or t is None or t.is_array or t.ptr:
                     return None
-                if st.op == "+=" and t.base == "f32" and isinstance(st.expr, Bin) and st.expr.op == "*":
+                bn = self._index_base_name(st.target)
+                if bn is not None and (bn in inv_read_bases or bn in red_read_bases):
+                    return None
+                if st.target.base.ty is not None and st.target.base.ty.ptr:
+                    written_ptr = True
+                elem_bytes = 8 if t.base == "f64" else 4
+                al = (
+                    t.base in ("f32", "f64", "i32", "u32")
+                    and not (f64_mode and t.base != "f64")
+                    and self._is_aligned_index(st.target, isa, var, elem_bytes, loop_start_const)
+                )
+                rhs_names = collect_names(st.expr)
+                if rhs_names & red_accs:
+                    return None
+                if (
+                    st.op in ("+=", "-=")
+                    and t.base in ("f32", "f64")
+                    and isinstance(st.expr, Bin) and st.expr.op == "*"
+                ):
                     sub_pre = []
                     sub_luts = dict(luts) if luts is not None else None
-                    vl = self.vexpr(st.expr.left, isa, vmap, var, off, sub_pre, sub_luts)
-                    vr = self.vexpr(st.expr.right, isa, vmap, var, off, sub_pre, sub_luts)
-                    if vl is not None and vr is not None and vl[0] == "f32" and vr[0] == "f32":
+                    vl = self.vexpr(st.expr.left, isa, vmap, var, off, sub_pre, sub_luts, **vexpr_kw)
+                    vr = self.vexpr(st.expr.right, isa, vmap, var, off, sub_pre, sub_luts, **vexpr_kw)
+                    expect_k = "f32_n" if (f64_mode and t.base == "f32") else t.base
+                    if vl is not None and vr is not None and vl[0] == expect_k and vr[0] == expect_k:
                         pre.extend(sub_pre)
                         if luts is not None and sub_luts is not None:
                             luts.update(sub_luts)
-                        fma_e = self.vfma(isa, vl[1], vr[1], self.vload(isa, "f32", addr))
-                        if isa == "avx512":
-                            lines.append(f"_mm512_storeu_ps({addr}, {fma_e});")
-                        elif isa == "wasm128":
-                            lines.append(f"wasm_v128_store({addr}, {fma_e});")
-                        elif isa == "avx2":
-                            lines.append(f"_mm256_storeu_ps({addr}, {fma_e});")
-                        else:
-                            lines.append(f"vst1q_f32({addr}, {fma_e});")
+                        old_v = self.vload(isa, expect_k, addr, aligned=al)
+                        fma_fn = self.vfma if st.op == "+=" else self.vfnmadd
+                        fma_e = fma_fn(isa, vl[1], vr[1], old_v, kind=expect_k)
+                        line = self.vstore(isa, t.base, addr, (expect_k, fma_e), aligned=al, allow_stream=False)
+                        if line is None:
+                            return None
+                        lines.append(line)
+                        if bn is not None:
+                            for fk in [k for k, b in store_fwd_bases.items() if b == bn]:
+                                store_fwd.pop(fk, None)
+                                store_fwd_bases.pop(fk, None)
+                            written_bases.add(bn)
+                        seen_names |= rhs_names
                         continue
-                v = self.vexpr(st.expr, isa, vmap, var, off, pre, luts)
+                v = self.vexpr(st.expr, isa, vmap, var, off, pre, luts, **vexpr_kw)
                 if v is None:
                     return None
-                line = self.vacc_store(isa, t.base, addr, v) if st.op == "+=" else self.vstore(isa, t.base, addr, v)
+                clamped = (t.base == "i8" and st.op == "=" and self._is_i8_clamped(st.expr, i8_safe_vars))
+                # If this store's base is referenced later in the loop, hoist RHS into SSA temp for same-index forwarding
+                later_uses_base = bn is not None and any(bn in collect_names(later) for later in stmts[st_idx + 1:])
+                if st.op == "=" and later_uses_base and v[0] in ("f32", "f64", "i32", "f32_n"):
+                    tmp_s = self.fresh("_vs")
+                    pre.append(f"{self.vtype(isa, v[0])} {tmp_s} = {v[1]};")
+                    v = (v[0], tmp_s)
+                    line = self.vstore(isa, t.base, addr, v, clamped=clamped, aligned=al)
+                elif st.op == "=":
+                    line = self.vstore(isa, t.base, addr, v, clamped=clamped, aligned=al)
+                else:
+                    line = self.vacc_store(isa, t.base, addr, v, op=st.op, aligned=al)
                 if line is None:
                     return None
                 lines.append(line)
+                if bn is not None:
+                    for fk in [k for k, b in store_fwd_bases.items() if b == bn]:
+                        store_fwd.pop(fk, None)
+                        store_fwd_bases.pop(fk, None)
+                    if st.op == "=" and later_uses_base and v[0] in ("f32", "f64", "i32", "f32_n"):
+                        tkey = self._index_key(st.target)
+                        store_fwd[tkey] = v
+                        store_fwd_bases[tkey] = bn
+                    written_bases.add(bn)
+                seen_names |= rhs_names
                 continue
             if isinstance(st, If) and st.otherwise is None:
                 c = st.cond
-                if not (isinstance(c, Bin) and c.op == ">" and isinstance(c.right, Ident)):
+                if not (isinstance(c, Bin) and c.op in (">", "<")):
                     return None
-                if len(st.then.stmts) == 1:
+                # Pattern A: `if x > acc { acc = x }` or `if x < acc { acc = x }`
+                if isinstance(c.right, Ident) and len(st.then.stmts) == 1:
                     a = st.then.stmts[0]
-                    if not (
+                    if (
                         isinstance(a, Assign) and a.op == "="
                         and isinstance(a.target, Ident)
                         and a.target.name == c.right.name
                         and a.expr == c.left
                     ):
+                        if luts or any(r["kind"] == "argmax" for r in reds):
+                            return None
+                        acc_name = c.right.name
+                        if acc_name == var or acc_name in vmap or acc_name in red_accs:
+                            return None
+                        rhs_names = collect_names(c.left)
+                        if acc_name in seen_names or acc_name in rhs_names or (rhs_names & red_accs):
+                            return None
+                        acc_ty = a.target.ty
+                        if acc_ty is None or acc_ty.is_array or acc_ty.ptr or acc_ty.base not in ("f32", "f64", "i32"):
+                            return None
+                        if f64_mode and acc_ty.base != "f64":
+                            return None
+                        r_reads = set()
+                        v = self.vexpr(c.left, isa, vmap, var, off, pre, read_bases=r_reads, **vexpr_kw)
+                        if v is None or v[0] != acc_ty.base:
+                            return None
+                        red_read_bases |= r_reads
+                        seen_names |= rhs_names
+                        red_accs.add(acc_name)
+                        reds.append({
+                            "kind": "max" if c.op == ">" else "min",
+                            "dtype": acc_ty.base, "acc": acc_name,
+                            "vexpr": v[1], "is_fminmax": False,
+                        })
+                        continue
+                # Pattern C (1-var argmax): `if a[i] > a[bi] { bi = i }`
+                if c.op == ">" and isinstance(c.right, Index) and len(st.then.stmts) == 1:
+                    a = st.then.stmts[0]
+                    if not (isinstance(a, Assign) and a.op == "=" and isinstance(a.target, Ident)):
                         return None
-                    if reds or luts:
+                    bi_name = a.target.name
+                    if bi_name == var or bi_name in vmap:
                         return None
-                    v = self.vexpr(c.left, isa, vmap, var, off, pre)
-                    if v is None or v[0] != "f32":
+                    idx_cast = ""
+                    if isinstance(a.expr, Ident) and a.expr.name == var:
+                        pass
+                    elif isinstance(a.expr, Cast) and isinstance(a.expr.expr, Ident) and a.expr.expr.name == var:
+                        ct = self.ck.resolve(a.expr.type, allow_dynamic=False)
+                        if ct.ptr or ct.is_array or ct.base not in ("i32", "usize", "u32", "i64", "u64"):
+                            return None
+                        idx_cast = f"({self.ctype(ct)})"
+                    else:
                         return None
-                    reds.append({"kind": "max", "acc": c.right.name, "vexpr": v[1]})
+                    r_names = collect_names(c.right)
+                    if var in r_names or bi_name not in r_names:
+                        return None
+                    rhs_names = seen_names | collect_names(c.left)
+                    if bi_name in rhs_names:
+                        return None
+                    if reds or lines or luts:
+                        return None
+                    rt = c.right.ty
+                    if rt is None or rt.is_array or rt.ptr or rt.base not in ("f32", "f64"):
+                        return None
+                    if f64_mode and rt.base != "f64":
+                        return None
+                    v = self.vexpr(c.left, isa, vmap, var, off, pre, **vexpr_kw)
+                    if v is None or v[0] != rt.base:
+                        return None
+                    reds.append({
+                        "kind": "argmax", "dtype": rt.base,
+                        "acc": None, "init_expr": self.expr(c.right),
+                        "idx": bi_name, "idx_cast": idx_cast, "vexpr": v[1],
+                    })
                     continue
-                if len(st.then.stmts) == 2:
+                # Pattern B (2-var argmax): `if x > bv { bv = x; bi = i }`
+                if c.op == ">" and isinstance(c.right, Ident) and len(st.then.stmts) == 2:
                     a0, a1 = st.then.stmts[0], st.then.stmts[1]
                     if not (
                         isinstance(a0, Assign) and a0.op == "="
@@ -1855,28 +3274,41 @@ class Codegen:
                     rhs_names = seen_names | collect_names(c.left)
                     if bv_name in rhs_names or bi_name in rhs_names:
                         return None
-                    if reds or luts:
+                    if reds or lines or luts:
                         return None
-                    v = self.vexpr(c.left, isa, vmap, var, off, pre)
-                    if v is None or v[0] != "f32":
+                    bvt = a0.target.ty
+                    if bvt is None or bvt.is_array or bvt.ptr or bvt.base not in ("f32", "f64"):
+                        return None
+                    if f64_mode and bvt.base != "f64":
+                        return None
+                    v = self.vexpr(c.left, isa, vmap, var, off, pre, **vexpr_kw)
+                    if v is None or v[0] != bvt.base:
                         return None
                     reds.append({
-                        "kind": "argmax",
-                        "acc": bv_name,
-                        "idx": bi_name,
-                        "idx_cast": idx_cast,
-                        "vexpr": v[1],
+                        "kind": "argmax", "dtype": bvt.base,
+                        "acc": bv_name, "init_expr": None,
+                        "idx": bi_name, "idx_cast": idx_cast, "vexpr": v[1],
                     })
                     continue
                 return None
             return None
         if not reds and not lines:
             return None
-        if reds and lines:
+        if written_bases & inv_read_bases:
             return None
+        if reds and lines:
+            if (
+                luts
+                or any(r["kind"] == "argmax" for r in reds)
+                or written_ptr
+                or bool(written_bases & red_read_bases)
+            ):
+                return None
         red = reds[0] if len(reds) == 1 else None
+        plan_lanes = VLANES_F64[isa] if f64_mode else VLANES[isa]
         return {
-            "lanes": VLANES[isa], "pre": pre, "lines": lines,
+            "lanes": plan_lanes, "f64_mode": f64_mode, "i8_dot": False,
+            "pre": pre, "lines": lines,
             "red": red, "reds": reds,
             "luts": dict(luts) if luts is not None else {},
         }
@@ -2124,47 +3556,89 @@ class Codegen:
     def _emit_shard_f32_sum(
         self, s: For, lo: str, hi: str, sa: str, acc_name: str,
         inner: dict[str, Type], isa: str,
-    ) -> None:
-        p = self.vplan(s.body, isa, s.var)
+    ) -> int:
+        p0 = self.vplan(s.body, isa, s.var)
         lanes = VLANES[isa]
-        vn = self.fresh("_svn")
-        va = self.fresh("_sva")
         self.emit(f"size_t {s.var} = {lo};")
-        if p is not None and p["red"] is not None and p["red"]["kind"] == "sum":
-            self.emit(f"const size_t {vn} = {lo} + (({hi} - {lo}) & ~(size_t){lanes - 1});")
-            self.emit(f"{self.vtype(isa, 'f32')} {va} = {self.vset1(isa, 'f32', '0')};")
+        unroll = 1
+        if p0 is not None and p0["red"] is not None and p0["red"]["kind"] == "sum" and p0["red"].get("dtype", "f32") == "f32":
+            ps = [p0]
+            for k in range(1, 4):
+                pk = self.vplan(s.body, isa, s.var, str(k * lanes))
+                if pk is None or pk["red"] is None or pk["red"]["kind"] != "sum":
+                    break
+                ps.append(pk)
+            unroll = len(ps)
+            span = self.fresh("_sspan")
+            vn = self.fresh("_svn")
+            va0 = self.fresh("_sva")
+            self.emit(f"const size_t {span} = ({hi} > {lo}) ? ({hi} - {lo}) : 0;")
+            self.emit(f"const size_t {vn} = {lo} + ({span} & ~(size_t){lanes - 1});")
+            self.emit(f"{self.vtype(isa, 'f32')} {va0} = {self.vset1(isa, 'f32', '0')};")
+            if unroll > 1:
+                step = lanes * unroll
+                vns = self.fresh("_svns")
+                extra = [self.fresh("_svu") for _ in range(1, unroll)]
+                all_vas = [va0, *extra]
+                self.emit(f"const size_t {vns} = {lo} + ({span} & ~(size_t){step - 1});")
+                self.emit(f"if ({vns} > {lo}) {{")
+                self.ind += 1
+                for ea in extra:
+                    self.emit(f"{self.vtype(isa, 'f32')} {ea} = {self.vset1(isa, 'f32', '0')};")
+                self.emit(f"for (; {s.var} < {vns}; {s.var} += {step}) {{")
+                self.ind += 1
+                for av, p in zip(all_vas, ps):
+                    for line in p["pre"]:
+                        self.emit(line)
+                    fma_ab = p["red"].get("fma_ab")
+                    if fma_ab is not None:
+                        self.emit(f"{av} = {self.vfma(isa, fma_ab[0], fma_ab[1], av)};")
+                    else:
+                        self.emit(f"{av} = {self.vbin(isa, '+', 'f32', av, p['red']['vexpr'])};")
+                self.ind -= 1
+                self.emit("}")
+                if len(all_vas) == 4:
+                    self.emit(f"{all_vas[0]} = {self.vbin(isa, '+', 'f32', all_vas[0], all_vas[1])};")
+                    self.emit(f"{all_vas[2]} = {self.vbin(isa, '+', 'f32', all_vas[2], all_vas[3])};")
+                    self.emit(f"{all_vas[0]} = {self.vbin(isa, '+', 'f32', all_vas[0], all_vas[2])};")
+                else:
+                    for ea in extra:
+                        self.emit(f"{va0} = {self.vbin(isa, '+', 'f32', va0, ea)};")
+                self.ind -= 1
+                self.emit("}")
             self.emit(f"for (; {s.var} < {vn}; {s.var} += {lanes}) {{")
             self.ind += 1
-            for line in p["pre"]:
+            for line in p0["pre"]:
                 self.emit(line)
-            fma_ab = p["red"].get("fma_ab")
+            fma_ab = p0["red"].get("fma_ab")
             if fma_ab is not None:
-                self.emit(f"{va} = {self.vfma(isa, fma_ab[0], fma_ab[1], va)};")
+                self.emit(f"{va0} = {self.vfma(isa, fma_ab[0], fma_ab[1], va0)};")
             else:
-                self.emit(f"{va} = {self.vbin(isa, '+', 'f32', va, p['red']['vexpr'])};")
+                self.emit(f"{va0} = {self.vbin(isa, '+', 'f32', va0, p0['red']['vexpr'])};")
             self.ind -= 1
             self.emit("}")
             if isa == "avx512":
-                self.emit(f"{sa} = _mm512_reduce_add_ps({va});")
+                self.emit(f"{sa} = _mm512_reduce_add_ps({va0});")
+            elif isa == "avx2":
+                self.emit(f"{sa} = xl_vhadd_ps_256({va0});")
             else:
-                tl = self.fresh("_sl")
-                self.emit(f"float {tl}[{lanes}];")
-                store = (
-                    f"_mm256_storeu_ps({tl}, {va});" if isa == "avx2"
-                    else f"vst1q_f32({tl}, {va});"
-                )
-                self.emit(store)
-                for k in range(lanes):
-                    self.emit(f"{sa} += {tl}[{k}];")
+                self.emit(f"{sa} = xl_vhadd_f32({va0});")
         self.emit(f"for (; {s.var} < {hi}; ++{s.var}) {{")
         self.ind += 1
-        for st in s.body.stmts:
-            if isinstance(st, Assign) and isinstance(st.target, Ident) and st.op == "+=" and st.target.name == acc_name:
-                self.emit(f"{sa} += {self.expr(st.expr)};")
-            else:
-                self.gen_stmt(st, inner)
+        prev_rec = self._recording_facts
+        self._recording_facts = False
+        try:
+            for st in s.body.stmts:
+                m = self._match_kulisch_update(st) if isinstance(st, Assign) else None
+                if m is not None and m[0] == acc_name and m[1] == "+":
+                    self.emit(f"{sa} += {self.expr(m[2])};")
+                else:
+                    self.gen_stmt(st, inner)
+        finally:
+            self._recording_facts = prev_rec
         self.ind -= 1
         self.emit("}")
+        return unroll
 
     def gen_parallel_det_for(self, s: For, env: dict[str, Type]) -> bool:
         attr_args = self.fn_attrs["parallel_det"]
@@ -2179,7 +3653,11 @@ class Codegen:
 
         p512 = self.vplan(s.body, "avx512", s.var)
         p_any = p512 or self.vplan(s.body, "avx2", s.var)
-        if p_any is not None and p_any["red"] is not None and p_any["red"]["kind"] == "sum":
+        if (
+            p_any is not None and not p_any.get("lines")
+            and p_any["red"] is not None and p_any["red"]["kind"] == "sum"
+            and p_any["red"].get("dtype", "f32") == "f32"
+        ):
             acc_name = p_any["red"]["acc"]
             self.simd = True
             start_v, end_v = self._emit_loop_bounds(s)
@@ -2200,11 +3678,13 @@ class Codegen:
             self.emit(f"const size_t {hi_v} = {start_v} + ((size_t)({sh_i} + 1) * {span_v}) / {shards};")
             self.emit(f"float {sa_v} = 0.0f;")
             self._in_parallel_det = True
+            u512 = 1
+            u256 = 1
             try:
                 self.emit("#if defined(__AVX512F__)")
-                self._emit_shard_f32_sum(s, lo_v, hi_v, sa_v, acc_name, inner, "avx512")
+                u512 = self._emit_shard_f32_sum(s, lo_v, hi_v, sa_v, acc_name, inner, "avx512")
                 self.emit("#elif defined(__AVX2__)")
-                self._emit_shard_f32_sum(s, lo_v, hi_v, sa_v, acc_name, inner, "avx2")
+                u256 = self._emit_shard_f32_sum(s, lo_v, hi_v, sa_v, acc_name, inner, "avx2")
                 self.emit("#elif defined(__ARM_NEON)")
                 self._emit_shard_f32_sum(s, lo_v, hi_v, sa_v, acc_name, inner, "neon")
                 self.emit("#else")
@@ -2214,8 +3694,9 @@ class Codegen:
                 self._recording_facts = False
                 try:
                     for st in s.body.stmts:
-                        if isinstance(st, Assign) and isinstance(st.target, Ident) and st.op == "+=" and st.target.name == acc_name:
-                            self.emit(f"{sa_v} += {self.expr(st.expr)};")
+                        m = self._match_kulisch_update(st) if isinstance(st, Assign) else None
+                        if m is not None and m[0] == acc_name and m[1] == "+":
+                            self.emit(f"{sa_v} += {self.expr(m[2])};")
                         else:
                             self.gen_stmt(st, inner)
                 finally:
@@ -2230,10 +3711,10 @@ class Codegen:
             self.emit("}")
             self.emit(f"for (int {sh_i} = 0; {sh_i} < {shards}; ++{sh_i}) {acc_name} += {sh_acc}[{sh_i}];")
             p_isas: dict[str, Any] = {
-                "avx2": {"lanes": VLANES["avx2"], "unroll": 1, "step": VLANES["avx2"], "shards": shards}
+                "avx2": {"lanes": VLANES["avx2"], "unroll": u256, "step": VLANES["avx2"] * u256, "shards": shards}
             }
             if p512 is not None:
-                p_isas["avx512"] = {"lanes": VLANES["avx512"], "unroll": 1, "step": VLANES["avx512"], "shards": shards}
+                p_isas["avx512"] = {"lanes": VLANES["avx512"], "unroll": u512, "step": VLANES["avx512"] * u512, "shards": shards}
             self._record_loop({
                 "line": getattr(s, "line", 0),
                 "var": s.var,
@@ -2268,6 +3749,13 @@ class Codegen:
             self.emit("}")
             self.ind -= 1
             self.emit("}")
+            self._record_loop({
+                "line": getattr(s, "line", 0),
+                "var": s.var,
+                "vectorized": False,
+                "lowering": "parallel_det_outer",
+                "isas": {},
+            })
             return True
         return False
 
@@ -2398,26 +3886,56 @@ class Codegen:
         })
         return True
 
+    def _isa_guard(self, isa: str, f64_mode: bool) -> str:
+        if isa == "avx512bw":
+            return "defined(__AVX512F__) && defined(__AVX512BW__)"
+        if isa == "avx512":
+            return "defined(__AVX512F__)"
+        if isa == "avx2":
+            return "defined(__AVX2__)"
+        if isa == "neon":
+            return "defined(__ARM_NEON) && defined(__aarch64__)" if f64_mode else "defined(__ARM_NEON)"
+        return "defined(__wasm_simd128__)"
+
     def gen_vec_for(self, s: For, env: dict[str, Type]) -> bool:
-        if not (isinstance(s.start, Num) and not num_is_float(s.start.raw) and int(s.start.raw, 0) == 0):
-            return False
+        const_start = self._const_int_or_none(s.start)
         const_end = self._const_int_or_none(s.end)
-        if const_end is not None and const_end <= 0:
+        cs_eff = max(0, const_start) if const_start is not None else None
+        ce_eff = max(0, const_end) if const_end is not None else None
+        if ce_eff is not None and ce_eff <= 0:
             return False
+        if cs_eff is not None and ce_eff is not None:
+            const_span: Optional[int] = ce_eff - cs_eff
+            if const_span < 2:
+                return False
+        else:
+            const_span = None
+
+        is_i8_dot = self._match_i8_dot(s.body, s.var) is not None
+        f64_mode = (not is_i8_dot) and self._body_uses_f64(s.body)
+        isa_order = ("avx512bw", "avx2", "neon", "wasm128") if is_i8_dot else ("avx512", "avx2", "neon", "wasm128")
+
         plans: dict[str, list[dict[str, Any]]] = {}
-        for isa in ("avx512", "avx2", "neon", "wasm128"):
-            if const_end is not None and const_end < VLANES[isa]:
+        for isa in isa_order:
+            est_lanes = VLANES_I8DOT[isa] if is_i8_dot else (VLANES_F64[isa] if f64_mode else VLANES[isa])
+            if const_span is not None and const_span < est_lanes:
                 continue
             luts: dict[str, str] = {}
-            p = self.vplan(s.body, isa, s.var, luts=luts)
+            p = self.vplan(s.body, isa, s.var, luts=luts, f64_mode=f64_mode, loop_start_const=cs_eff)
             if p is None:
+                continue
+            lanes = p["lanes"]
+            if const_span is not None and const_span < lanes:
                 continue
             ps = [p]
             reds = p.get("reds", [])
-            if not reds or (len(reds) == 1 and reds[0]["kind"] in ("argmax", "sum", "max")):
-                max_u = 4 if const_end is None else min(4, max(1, const_end // VLANES[isa]))
+            if not reds or (len(reds) == 1 and reds[0]["kind"] in ("argmax", "sum", "max", "min")):
+                max_u = 4 if const_span is None else min(4, max(1, const_span // lanes))
                 for k in range(1, max_u):
-                    q = self.vplan(s.body, isa, s.var, str(k * VLANES[isa]), luts=luts)
+                    q = self.vplan(
+                        s.body, isa, s.var, str(k * lanes),
+                        luts=luts, f64_mode=f64_mode, loop_start_const=cs_eff,
+                    )
                     if q is None:
                         break
                     ps.append(q)
@@ -2426,19 +3944,21 @@ class Codegen:
         if not plans:
             return False
         self.simd = True
-        end = self.fresh("_end")
-        self.emit(f"const size_t {end} = {self._safe_loop_end(s.end)};")
+        if cs_eff == 0:
+            start_v = "0"
+            end_v = self.fresh("_end")
+            self.emit(f"const size_t {end_v} = {self._safe_loop_end(s.end)};")
+        else:
+            start_v, end_v = self._emit_loop_bounds(s)
         inner = dict(env)
         inner[s.var] = Type("usize")
-        isa_macros = {
-            "avx512": "__AVX512F__", "avx2": "__AVX2__",
-            "neon": "__ARM_NEON", "wasm128": "__wasm_simd128__",
-        }
-        for k, isa in enumerate([x for x in ("avx512", "avx2", "neon", "wasm128") if x in plans]):
-            self.emit(f"#{'if' if k == 0 else 'elif'} defined({isa_macros[isa]})")
-            self.emit_plan(plans[isa], s, end, inner, isa)
+        active_isas = [x for x in isa_order if x in plans]
+        for k, isa in enumerate(active_isas):
+            guard = self._isa_guard(isa, f64_mode)
+            self.emit(f"#{'if' if k == 0 else 'elif'} {guard}")
+            self.emit_plan(plans[isa], s, start_v, end_v, inner, isa)
         self.emit("#else")
-        self.emit(f"for (size_t {s.var} = 0; {s.var} < {end}; ++{s.var}) {{")
+        self.emit(f"for (size_t {s.var} = {start_v}; {s.var} < {end_v}; ++{s.var}) {{")
         self.ind += 1
         prev_rec = self._recording_facts
         self._recording_facts = False
@@ -2454,10 +3974,11 @@ class Codegen:
             reds = [r["kind"] for r in ps[0].get("reds", [])]
             if not reds and ps[0].get("red") is not None:
                 reds = [ps[0]["red"]["kind"]]
+            lanes = ps[0]["lanes"]
             isa_facts[isa] = {
-                "lanes": VLANES[isa],
+                "lanes": lanes,
                 "unroll": len(ps),
-                "step": VLANES[isa] * len(ps),
+                "step": lanes * len(ps),
                 "reductions": reds,
             }
         self._record_loop({
@@ -2469,205 +3990,323 @@ class Codegen:
         })
         return True
 
-    def _emit_argmax_step(self, chunks: list[dict[str, Any]], var: str, acc: str, isa: str, lanes: int) -> None:
+    def _emit_argmax_step(
+        self, chunks: list[dict[str, Any]], var: str, acc: str, bv: str, isa: str, lanes: int
+    ) -> None:
         red0 = chunks[0]["red"]
-        bv, bi, idx_cast = red0["acc"], red0["idx"], red0["idx_cast"]
+        dtype = red0.get("dtype", "f32")
+        bi, idx_cast = red0["idx"], red0["idx_cast"]
+        ct = "double" if dtype == "f64" else "float"
         step = lanes * len(chunks)
         for p in chunks:
             for line in p["pre"]:
                 self.emit(line)
         if isa == "avx512":
-            cmps = [f"(unsigned)_mm512_cmp_ps_mask({p['red']['vexpr']}, {acc}, _CMP_GT_OQ)" for p in chunks]
+            cmp_fn = "_mm512_cmp_pd_mask" if dtype == "f64" else "_mm512_cmp_ps_mask"
+            cmps = [f"(unsigned){cmp_fn}({p['red']['vexpr']}, {acc}, _CMP_GT_OQ)" for p in chunks]
             mvar = self.fresh("_am")
             self.emit(f"unsigned {mvar} = {' | '.join(cmps)};")
             hit_cond = mvar
         elif isa == "avx2":
-            cmps = [f"_mm256_movemask_ps(_mm256_cmp_ps({p['red']['vexpr']}, {acc}, _CMP_GT_OQ))" for p in chunks]
+            if dtype == "f64":
+                cmps = [f"_mm256_movemask_pd(_mm256_cmp_pd({p['red']['vexpr']}, {acc}, _CMP_GT_OQ))" for p in chunks]
+            else:
+                cmps = [f"_mm256_movemask_ps(_mm256_cmp_ps({p['red']['vexpr']}, {acc}, _CMP_GT_OQ))" for p in chunks]
             mvar = self.fresh("_am")
             self.emit(f"int {mvar} = {' | '.join(cmps)};")
             hit_cond = mvar
         elif isa == "wasm128":
+            cmp_fn = "wasm_f64x2_gt" if dtype == "f64" else "wasm_f32x4_gt"
             acc_cmp = None
             for ci, p in enumerate(chunks):
                 cvar = self.fresh(f"_ac{ci}")
-                self.emit(f"v128_t {cvar} = wasm_f32x4_gt({p['red']['vexpr']}, {acc});")
+                self.emit(f"v128_t {cvar} = {cmp_fn}({p['red']['vexpr']}, {acc});")
                 acc_cmp = cvar if acc_cmp is None else f"wasm_v128_or({acc_cmp}, {cvar})"
             hit_cond = f"wasm_v128_any_true({acc_cmp})"
         else:
             acc_cmp = None
-            for ci, p in enumerate(chunks):
-                cvar = self.fresh(f"_ac{ci}")
-                self.emit(f"uint32x4_t {cvar} = vcgtq_f32({p['red']['vexpr']}, {acc});")
-                acc_cmp = cvar if acc_cmp is None else f"vorrq_u32({acc_cmp}, {cvar})"
-            u64var = self.fresh("_au")
-            self.emit(f"uint64x2_t {u64var} = vreinterpretq_u64_u32({acc_cmp});")
-            hit_cond = f"(vgetq_lane_u64({u64var}, 0) | vgetq_lane_u64({u64var}, 1)) != 0"
+            if dtype == "f64":
+                for ci, p in enumerate(chunks):
+                    cvar = self.fresh(f"_ac{ci}")
+                    self.emit(f"uint64x2_t {cvar} = vcgtq_f64({p['red']['vexpr']}, {acc});")
+                    acc_cmp = cvar if acc_cmp is None else f"vorrq_u64({acc_cmp}, {cvar})"
+                hit_cond = f"(vgetq_lane_u64({acc_cmp}, 0) | vgetq_lane_u64({acc_cmp}, 1)) != 0"
+            else:
+                for ci, p in enumerate(chunks):
+                    cvar = self.fresh(f"_ac{ci}")
+                    self.emit(f"uint32x4_t {cvar} = vcgtq_f32({p['red']['vexpr']}, {acc});")
+                    acc_cmp = cvar if acc_cmp is None else f"vorrq_u32({acc_cmp}, {cvar})"
+                u64var = self.fresh("_au")
+                self.emit(f"uint64x2_t {u64var} = vreinterpretq_u64_u32({acc_cmp});")
+                hit_cond = f"(vgetq_lane_u64({u64var}, 0) | vgetq_lane_u64({u64var}, 1)) != 0"
         self.emit(f"if ({hit_cond}) {{")
         self.ind += 1
         chunk_arr = self.fresh("_achk")
-        self.emit(f"float {chunk_arr}[{step}];")
+        self.emit(f"{ct} {chunk_arr}[{step}];")
         for ci, p in enumerate(chunks):
             off = ci * lanes
             if isa == "avx512":
-                self.emit(f"_mm512_storeu_ps({chunk_arr} + {off}, {p['red']['vexpr']});")
+                st_fn = "_mm512_storeu_pd" if dtype == "f64" else "_mm512_storeu_ps"
+                self.emit(f"{st_fn}({chunk_arr} + {off}, {p['red']['vexpr']});")
             elif isa == "wasm128":
                 self.emit(f"wasm_v128_store({chunk_arr} + {off}, {p['red']['vexpr']});")
+            elif isa == "avx2":
+                st_fn = "_mm256_storeu_pd" if dtype == "f64" else "_mm256_storeu_ps"
+                self.emit(f"{st_fn}({chunk_arr} + {off}, {p['red']['vexpr']});")
             else:
-                self.emit(
-                    f"_mm256_storeu_ps({chunk_arr} + {off}, {p['red']['vexpr']});"
-                    if isa == "avx2"
-                    else f"vst1q_f32({chunk_arr} + {off}, {p['red']['vexpr']});"
-                )
+                st_fn = "vst1q_f64" if dtype == "f64" else "vst1q_f32"
+                self.emit(f"{st_fn}({chunk_arr} + {off}, {p['red']['vexpr']});")
         ak = self.fresh("_ak")
         self.emit(f"for (size_t {ak} = 0; {ak} < {step}; ++{ak}) {{")
         self.ind += 1
         self.emit(f"if ({chunk_arr}[{ak}] > {bv}) {{ {bv} = {chunk_arr}[{ak}]; {bi} = {idx_cast}({var} + {ak}); }}")
         self.ind -= 1
         self.emit("}")
-        self.emit(f"{acc} = {self.vset1(isa, 'f32', bv)};")
+        self.emit(f"{acc} = {self.vset1(isa, dtype, bv)};")
         self.ind -= 1
         self.emit("}")
 
-    def emit_plan(self, plans: list[dict[str, Any]], s: For, end: str, env: dict[str, Type], isa: str) -> None:
-        var, lanes, red = s.var, VLANES[isa], plans[0]["red"]
+    def _emit_hreduce_expr(self, isa: str, kind: str, dtype: str, acc: str) -> str:
+        op_s = {"sum": "add", "max": "max", "min": "min"}[kind]
+        if isa in ("avx512", "avx512bw"):
+            sfx = {"f32": "ps", "f64": "pd", "i32": "epi32"}[dtype]
+            return f"_mm512_reduce_{op_s}_{sfx}({acc})"
+        if isa == "avx2":
+            sfx = {"f32": "ps_256", "f64": "pd_256", "i32": "epi32_256"}[dtype]
+            return f"xl_vh{op_s}_{sfx}({acc})"
+        if isa == "wasm128":
+            return f"xl_vh{op_s}_{dtype}_wasm128({acc})"
+        sfx = {"f32": "f32", "f64": "f64", "i32": "s32"}[dtype]
+        return f"xl_vh{op_s}_{sfx}({acc})"
+
+    def _emit_vec_minmax(self, isa: str, kind: str, dtype: str, acc_var: str, val_expr: str) -> str:
+        is_min = kind == "min"
+        if isa == "avx512":
+            sfx = {"f32": "ps", "f64": "pd", "i32": "epi32"}[dtype]
+            fn = f"_mm512_{'min' if is_min else 'max'}_{sfx}"
+            return f"{fn}({val_expr}, {acc_var})"
+        if isa == "avx2":
+            sfx = {"f32": "ps", "f64": "pd", "i32": "epi32"}[dtype]
+            fn = f"_mm256_{'min' if is_min else 'max'}_{sfx}"
+            return f"{fn}({val_expr}, {acc_var})"
+        if isa == "wasm128":
+            if dtype == "f32":
+                fn = "wasm_f32x4_pmin" if is_min else "wasm_f32x4_pmax"
+            elif dtype == "f64":
+                fn = "wasm_f64x2_pmin" if is_min else "wasm_f64x2_pmax"
+            else:
+                fn = "wasm_i32x4_min" if is_min else "wasm_i32x4_max"
+            return f"{fn}({acc_var}, {val_expr})"
+        sfx = {"f32": "f32", "f64": "f64", "i32": "s32"}[dtype]
+        fn = f"v{'min' if is_min else 'max'}q_{sfx}"
+        return f"{fn}({val_expr}, {acc_var})"
+
+    def emit_plan(
+        self,
+        plans: list[dict[str, Any]],
+        s: For,
+        start_v: str,
+        end_v: str,
+        env: dict[str, Type],
+        isa: str,
+    ) -> None:
+        var = s.var
+        lanes = plans[0]["lanes"]
+        red = plans[0]["red"]
         reds = plans[0].get("reds") or ([red] if red is not None else [])
-        is_sum = bool(reds) and all(r["kind"] == "sum" for r in reds)
         is_argmax = len(reds) == 1 and reds[0]["kind"] == "argmax"
-        is_single_sum = len(reds) == 1 and reds[0]["kind"] == "sum"
-        is_single_max = len(reds) == 1 and reds[0]["kind"] == "max"
-        max_fn = "_mm512_max_ps" if isa == "avx512" else ("_mm256_max_ps" if isa == "avx2" else "vmaxq_f32")
+        is_single_red = len(reds) == 1 and reds[0]["kind"] in ("sum", "max", "min")
+
+        def _red_init(rdict: dict[str, Any]) -> str:
+            k = rdict["kind"]
+            dt = rdict.get("dtype", "f32")
+            if k == "sum":
+                return "0"
+            if k == "max":
+                return "-INFINITY" if dt in ("f32", "f64") else "INT32_MIN"
+            return "INFINITY" if dt in ("f32", "f64") else "INT32_MAX"
 
         def _emit_red_update(acc_var: str, rdict: dict[str, Any]) -> None:
+            dt = rdict.get("dtype", "f32")
             if rdict["kind"] == "sum":
-                fma_ab = rdict.get("fma_ab")
-                if fma_ab is not None:
-                    self.emit(f"{acc_var} = {self.vfma(isa, fma_ab[0], fma_ab[1], acc_var)};")
+                if rdict.get("i8_dot_neon"):
+                    self.emit(f"{acc_var} = vpadalq_s16({acc_var}, {rdict['vexpr']});")
+                elif rdict.get("fma_ab") is not None:
+                    fma_ab = rdict["fma_ab"]
+                    self.emit(f"{acc_var} = {self.vfma(isa, fma_ab[0], fma_ab[1], acc_var, kind=dt)};")
                 else:
-                    self.emit(f"{acc_var} = {self.vbin(isa, '+', 'f32', acc_var, rdict['vexpr'])};")
+                    self.emit(f"{acc_var} = {self.vbin(isa, '+', dt, acc_var, rdict['vexpr'])};")
             else:
-                if isa == "wasm128":
-                    self.emit(f"{acc_var} = wasm_f32x4_pmax({acc_var}, {rdict['vexpr']});")
-                else:
-                    self.emit(f"{acc_var} = {max_fn}({rdict['vexpr']}, {acc_var});")
+                self.emit(f"{acc_var} = {self._emit_vec_minmax(isa, rdict['kind'], dt, acc_var, rdict['vexpr'])};")
 
         luts = plans[0].get("luts", {})
+        self.emit("{")
+        self.ind += 1
+        if start_v == "0":
+            span_v = end_v
+        else:
+            span_v = self.fresh("_span")
+            self.emit(f"const size_t {span_v} = ({end_v} > {start_v}) ? ({end_v} - {start_v}) : 0;")
+
+        def _vn_expr(mask_step: int) -> str:
+            if start_v == "0":
+                return f"{span_v} & ~(size_t){mask_step - 1}"
+            return f"{start_v} + ({span_v} & ~(size_t){mask_step - 1})"
+
         if luts:
-            self.emit(f"if ({end} >= 512) {{")
+            self.emit(f"if ({span_v} >= 512) {{")
             self.ind += 1
             for fn_name, lut_var in luts.items():
                 self.emit(f"float {lut_var}[256];")
                 lk = self.fresh("_lk")
                 self.emit(f"for (size_t {lk} = 0; {lk} < 256; ++{lk}) {lut_var}[{lk}] = xl_{fn_name}((uint8_t){lk});")
-        self.emit("{")
-        self.ind += 1
-        self.emit(f"size_t {var} = 0;")
-        accs: list[str] = []
-        for r in reds:
-            acc = self.fresh("_vacc")
-            init = r["acc"] if r["kind"] == "argmax" else ("0" if r["kind"] == "sum" else "-INFINITY")
-            self.emit(f"{self.vtype(isa, 'f32')} {acc} = {self.vset1(isa, 'f32', init)};")
-            accs.append(acc)
+        self.emit(f"size_t {var} = {start_v};")
         vn = self.fresh("_vn")
-        self.emit(f"const size_t {vn} = {end} & ~(size_t){lanes - 1};")
-        if (not reds or is_argmax or is_single_sum or is_single_max) and len(plans) > 1:
-            step = lanes * len(plans)
-            vns = self.fresh("_vns")
-            self.emit(f"const size_t {vns} = {end} & ~(size_t){step - 1};")
-            if is_single_sum or is_single_max:
-                uinit = "0" if is_single_sum else "-INFINITY"
-                extra_accs = [self.fresh("_vu") for _ in range(1, len(plans))]
-                all_accs = [accs[0], *extra_accs]
-                self.emit(f"if ({vns} > 0) {{")
-                self.ind += 1
-                for ea in extra_accs:
-                    self.emit(f"{self.vtype(isa, 'f32')} {ea} = {self.vset1(isa, 'f32', uinit)};")
-                self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
-                self.ind += 1
-                for av, p in zip(all_accs, plans):
-                    for line in p["pre"] + p["lines"]:
-                        self.emit(line)
-                    p_reds = p.get("reds") or ([p["red"]] if p["red"] is not None else [])
-                    _emit_red_update(av, p_reds[0])
-                self.ind -= 1
-                self.emit("}")
+        self.emit(f"const size_t {vn} = {_vn_expr(lanes)};")
 
-                def _merge_acc(dst: str, src: str) -> None:
-                    if is_single_sum:
-                        self.emit(f"{dst} = {self.vbin(isa, '+', 'f32', dst, src)};")
-                    elif isa == "wasm128":
-                        self.emit(f"{dst} = wasm_f32x4_pmax({dst}, {src});")
-                    else:
-                        self.emit(f"{dst} = {max_fn}({src}, {dst});")
-
-                if len(all_accs) == 4:
-                    _merge_acc(all_accs[0], all_accs[1])
-                    _merge_acc(all_accs[2], all_accs[3])
-                    _merge_acc(all_accs[0], all_accs[2])
-                else:
-                    for ea in all_accs[1:]:
-                        _merge_acc(all_accs[0], ea)
-                self.ind -= 1
-                self.emit("}")
+        if is_argmax:
+            r0 = reds[0]
+            dt0 = r0.get("dtype", "f32")
+            ct0 = "double" if dt0 == "f64" else "float"
+            self.emit(f"if ({vn} > {start_v}) {{")
+            self.ind += 1
+            if r0["acc"] is None:
+                bv_var = self.fresh("_abv")
+                self.emit(f"{ct0} {bv_var} = {r0['init_expr']};")
             else:
+                bv_var = r0["acc"]
+            acc = self.fresh("_vacc")
+            self.emit(f"{self.vtype(isa, dt0)} {acc} = {self.vset1(isa, dt0, bv_var)};")
+            if len(plans) > 1:
+                step = lanes * len(plans)
+                vns = self.fresh("_vns")
+                self.emit(f"const size_t {vns} = {_vn_expr(step)};")
                 self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
                 self.ind += 1
-                if is_argmax:
-                    self._emit_argmax_step(plans, var, accs[0], isa, lanes)
+                self._emit_argmax_step(plans, var, acc, bv_var, isa, lanes)
+                self.ind -= 1
+                self.emit("}")
+            self.emit(f"for (; {var} < {vn}; {var} += {lanes}) {{")
+            self.ind += 1
+            self._emit_argmax_step([plans[0]], var, acc, bv_var, isa, lanes)
+            self.ind -= 1
+            self.emit("}")
+            self.ind -= 1
+            self.emit("}")
+        else:
+            accs: list[str] = []
+            for r in reds:
+                acc = self.fresh("_vacc")
+                dt = r.get("dtype", "f32")
+                self.emit(f"{self.vtype(isa, dt)} {acc} = {self.vset1(isa, dt, _red_init(r))};")
+                accs.append(acc)
+            if (not reds or is_single_red) and len(plans) > 1:
+                step = lanes * len(plans)
+                vns = self.fresh("_vns")
+                self.emit(f"const size_t {vns} = {_vn_expr(step)};")
+                if is_single_red:
+                    r0 = reds[0]
+                    dt0 = r0.get("dtype", "f32")
+                    uinit = _red_init(r0)
+                    extra_accs = [self.fresh("_vu") for _ in range(1, len(plans))]
+                    all_accs = [accs[0], *extra_accs]
+                    self.emit(f"if ({vns} > {start_v}) {{")
+                    self.ind += 1
+                    for ea in extra_accs:
+                        self.emit(f"{self.vtype(isa, dt0)} {ea} = {self.vset1(isa, dt0, uinit)};")
+                    self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
+                    self.ind += 1
+                    for av, p in zip(all_accs, plans):
+                        for line in p["pre"] + p["lines"]:
+                            self.emit(line)
+                        p_reds = p.get("reds") or ([p["red"]] if p["red"] is not None else [])
+                        _emit_red_update(av, p_reds[0])
+                    self.ind -= 1
+                    self.emit("}")
+
+                    def _merge_acc(dst: str, src: str) -> None:
+                        if r0["kind"] == "sum":
+                            self.emit(f"{dst} = {self.vbin(isa, '+', dt0, dst, src)};")
+                        else:
+                            self.emit(f"{dst} = {self._emit_vec_minmax(isa, r0['kind'], dt0, dst, src)};")
+
+                    if len(all_accs) == 4:
+                        _merge_acc(all_accs[0], all_accs[1])
+                        _merge_acc(all_accs[2], all_accs[3])
+                        _merge_acc(all_accs[0], all_accs[2])
+                    else:
+                        for ea in all_accs[1:]:
+                            _merge_acc(all_accs[0], ea)
+                    self.ind -= 1
+                    self.emit("}")
                 else:
+                    self.emit(f"for (; {var} < {vns}; {var} += {step}) {{")
+                    self.ind += 1
                     for p in plans:
                         for line in p["pre"] + p["lines"]:
                             self.emit(line)
-                self.ind -= 1
-                self.emit("}")
-        self.emit(f"for (; {var} < {vn}; {var} += {lanes}) {{")
-        self.ind += 1
-        if is_argmax:
-            self._emit_argmax_step([plans[0]], var, accs[0], isa, lanes)
-        else:
+                    self.ind -= 1
+                    self.emit("}")
+            self.emit(f"for (; {var} < {vn}; {var} += {lanes}) {{")
+            self.ind += 1
             for line in plans[0]["pre"] + plans[0]["lines"]:
                 self.emit(line)
-            if is_sum:
-                for acc, r in zip(accs, reds):
-                    _emit_red_update(acc, r)
-            elif reds:
-                _emit_red_update(accs[0], reds[0])
-        self.ind -= 1
-        self.emit("}")
-        if reds and not is_argmax:
             for acc, r in zip(accs, reds):
-                tmp = self.fresh("_lane")
-                self.emit(f"float {tmp}[{lanes}];")
-                if isa == "avx512":
-                    self.emit(f"_mm512_storeu_ps({tmp}, {acc});")
-                elif isa == "wasm128":
-                    self.emit(f"wasm_v128_store({tmp}, {acc});")
-                else:
-                    self.emit(
-                        f"_mm256_storeu_ps({tmp}, {acc});" if isa == "avx2" else f"vst1q_f32({tmp}, {acc});"
-                    )
-                for k in range(lanes):
-                    if r["kind"] == "sum":
-                        self.emit(f"{r['acc']} += {tmp}[{k}];")
+                _emit_red_update(acc, r)
+            self.ind -= 1
+            self.emit("}")
+            if reds:
+                self.emit(f"if ({vn} > {start_v}) {{")
+                self.ind += 1
+                is_wasm = isinstance(self, WasmCodegen)
+                for acc, r in zip(accs, reds):
+                    dt = r.get("dtype", "f32")
+                    rk = r["kind"]
+                    hexpr = self._emit_hreduce_expr(isa, rk, dt, acc)
+                    if rk == "sum":
+                        self.emit(f"{r['acc']} += {hexpr};")
+                    elif r.get("is_fminmax") and dt in ("f32", "f64"):
+                        if is_wasm:
+                            fn = ("xl_fmax" if rk == "max" else "xl_fmin") + ("" if dt == "f64" else "f")
+                        else:
+                            fn = ("fmax" if rk == "max" else "fmin") + ("" if dt == "f64" else "f")
+                        self.emit(f"{r['acc']} = {fn}({r['acc']}, {hexpr});")
                     else:
-                        self.emit(f"{r['acc']} = ({tmp}[{k}] > {r['acc']}) ? {tmp}[{k}] : {r['acc']};")
-        self.emit(f"for (; {var} < {end}; ++{var}) {{")
+                        hv = self.fresh("_hv")
+                        ct = CTYPE[dt]
+                        cmp_op = ">" if rk == "max" else "<"
+                        self.emit(f"{ct} {hv} = {hexpr}; if ({hv} {cmp_op} {r['acc']}) {r['acc']} = {hv};")
+                self.ind -= 1
+                self.emit("}")
+
+        self.emit(f"for (; {var} < {end_v}; ++{var}) {{")
         self.ind += 1
-        self.gen_block(s.body, env)
-        self.ind -= 1
-        self.emit("}")
+        prev_rec = self._recording_facts
+        self._recording_facts = False
+        try:
+            self.gen_block(s.body, env)
+        finally:
+            self._recording_facts = prev_rec
         self.ind -= 1
         self.emit("}")
         if luts:
             self.ind -= 1
             self.emit("} else {")
             self.ind += 1
-            self.emit(f"for (size_t {var} = 0; {var} < {end}; ++{var}) {{")
+            self.emit(f"for (size_t {var} = {start_v}; {var} < {end_v}; ++{var}) {{")
             self.ind += 1
-            self.gen_block(s.body, env)
+            prev_rec = self._recording_facts
+            self._recording_facts = False
+            try:
+                self.gen_block(s.body, env)
+            finally:
+                self._recording_facts = prev_rec
             self.ind -= 1
             self.emit("}")
             self.ind -= 1
             self.emit("}")
+        self.ind -= 1
+        self.emit("}")
 
     def is_zero(self, e: Node) -> bool:
         if not isinstance(e, Num):
@@ -2983,13 +4622,16 @@ WASM_PREAMBLE = [
     "#include <stdint.h>",
     "#define XL_MERSENNE61 ((1ULL << 61) - 1ULL)",
     "#define XL_EFT_VOL volatile",
+    "#ifndef XL_SIMD_FN",
+    "#if defined(__GNUC__) || defined(__clang__)",
+    "#define XL_SIMD_FN static inline __attribute__((unused))",
+    "#else",
+    "#define XL_SIMD_FN static inline",
+    "#endif",
+    "#endif",
     "#if defined(__wasm_simd128__)",
     "#include <wasm_simd128.h>",
-    "static inline v128_t xl_vround_wasm128(v128_t v) {",
-    "    v128_t h = wasm_v128_or(wasm_v128_and(v, wasm_i32x4_splat((int)0x80000000u)),",
-    "                            wasm_f32x4_splat(0.5f));",
-    "    return wasm_f32x4_trunc(wasm_f32x4_add(v, h));",
-    "}",
+    *_WASM128_SIMD_HELPERS,
     "#endif",
     "",
     "#ifndef INFINITY",
@@ -3049,11 +4691,14 @@ WASM_PREAMBLE = [
     "static inline float xl_clamp_f(float x, float lo, float hi) { return x != x ? x : (x < lo ? lo : (x > hi ? hi : x)); }",
     "static inline double xl_clamp_d(double x, double lo, double hi) { return x != x ? x : (x < lo ? lo : (x > hi ? hi : x)); }",
     "static inline int64_t xl_clamp_i(int64_t x, int64_t lo, int64_t hi) { return x < lo ? lo : (x > hi ? hi : x); }",
-    "#define xl_clamp(x, lo, hi) _Generic((x), float: xl_clamp_f, double: xl_clamp_d, default: xl_clamp_i)(x, lo, hi)",
+    "static inline uint64_t xl_clamp_u64(uint64_t x, uint64_t lo, uint64_t hi) { return x < lo ? lo : (x > hi ? hi : x); }",
+    "#define xl_clamp(x, lo, hi) _Generic((x), float: xl_clamp_f, double: xl_clamp_d, unsigned char: xl_clamp_u64, unsigned short: xl_clamp_u64, unsigned int: xl_clamp_u64, unsigned long: xl_clamp_u64, unsigned long long: xl_clamp_u64, default: xl_clamp_i)(x, lo, hi)",
     "",
     "/* freestanding math (zero libm imports) */",
     "static inline float xl_fabsf(float x) { return __builtin_fabsf(x); }",
     "static inline double xl_fabs(double x) { return __builtin_fabs(x); }",
+    "static inline int32_t xl_i32_abs(int32_t x) { return x < 0 ? (int32_t)(0u - (uint32_t)x) : x; }",
+    "static inline int64_t xl_i64_abs(int64_t x) { return x < 0 ? (int64_t)(0ULL - (uint64_t)x) : x; }",
     "static inline float xl_fmaxf(float a, float b) { return a > b ? a : (b == b ? b : a); }",
     "static inline float xl_fminf(float a, float b) { return a < b ? a : (b == b ? b : a); }",
     "static inline double xl_fmax(double a, double b) { return a > b ? a : (b == b ? b : a); }",
@@ -3062,11 +4707,21 @@ WASM_PREAMBLE = [
     "static inline double xl_round(double x) { return __builtin_trunc(x + (x >= 0.0 ? 0.5 : -0.5)); }",
     "static inline float xl_exp_fast(float x) {",
     "    if (x != x) return x;",
+    "    x = x < -87.0f ? -87.0f : (x > 88.0f ? 88.0f : x);",
+    "    float n = __builtin_floorf(x * 1.4426950408889634f + 0.5f);",
+    "    float r = (x - n * 0.693145751953125f) - n * 1.428606765330187e-6f;",
+    "    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666667f + r * (0.008333333f + r * (0.0013888889f + r * 0.0001984127f))))));",
+    "    int k = (int)n;",
+    "    k = k < -126 ? -126 : (k > 127 ? 127 : k);",
+    "    return p * xl_from_bits_f32((uint32_t)(k + 127) << 23);",
+    "}",
+    "static inline float xl_exp_f32(float x) {",
+    "    if (x != x) return x;",
     "    if (x > 88.7f) return INFINITY;",
     "    if (x < -87.3f) return 0.0f;",
     "    float k = __builtin_floorf(x * 1.4426950408889634f + 0.5f);",
-    "    float r = x - k * 0.6931471805599453f;",
-    "    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.008333334f))));",
+    "    float r = (x - k * 0.693145751953125f) - k * 1.428606765330187e-6f;",
+    "    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666667f + r * (0.008333333f + r * (0.0013888889f + r * 0.0001984127f))))));",
     "    int ki = (int)k + 127;",
     "    if (ki <= 0) return 0.0f;",
     "    if (ki >= 255) return INFINITY;",
@@ -3078,13 +4733,21 @@ WASM_PREAMBLE = [
     "    if (x < -708.0) return 0.0;",
     "    double k = __builtin_floor(x * 1.4426950408889634 + 0.5);",
     "    double r = x - k * 0.6931471805599453;",
-    "    double p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * (0.001388888888888889 + r * 0.0001984126984126984))))));",
+    "    double p = 1.0 + r * (1.0 + r * (0.5 + r * ((1.0/6.0) + r * ((1.0/24.0) + r * ((1.0/120.0) + r * ((1.0/720.0) + r * ((1.0/5040.0) + r * ((1.0/40320.0) + r * ((1.0/362880.0) + r * ((1.0/3628800.0) + r * ((1.0/39916800.0) + r * ((1.0/479001600.0) + r * (1.0/6227020800.0)))))))))))));",
     "    int ki = (int)k + 1023;",
     "    if (ki <= 0) return 0.0;",
     "    if (ki >= 2047) return xl_from_bits_f64(0x7FF0000000000000ULL);",
     "    return p * xl_from_bits_f64((uint64_t)ki << 52);",
     "}",
-    "static inline float xl_exp2_f32(float x) { return xl_exp_fast(x * 0.6931471805599453f); }",
+    "static inline float xl_exp2_f32(float x) { return xl_exp_f32(x * 0.6931471805599453f); }",
+    "static inline double xl_expm1_d(double x) {",
+    "    if (x != x) return x;",
+    "    if (xl_fabs(x) < 1e-4) {",
+    "        return x * (1.0 + x * (0.5 + x * ((1.0/6.0) + x * ((1.0/24.0) + x * ((1.0/120.0) + x * (1.0/720.0))))));",
+    "    }",
+    "    return xl_exp_d(x) - 1.0;",
+    "}",
+    "static inline float xl_expm1_f32(float x) { return (float)xl_expm1_d((double)x); }",
     "static inline float xl_log_fast(float x) {",
     "    if (x != x) return x;",
     "    if (x <= 0.0f) return -INFINITY;",
@@ -3106,19 +4769,133 @@ WASM_PREAMBLE = [
     "    if (m > 1.4142135623730951) { m *= 0.5; e += 1; }",
     "    double t = (m - 1.0) / (m + 1.0);",
     "    double t2 = t * t;",
-    "    double l = 2.0 * t * (1.0 + t2 * (1.0/3.0 + t2 * (1.0/5.0 + t2 * (1.0/7.0 + t2 * (1.0/9.0 + t2 * (1.0/11.0 + t2 * (1.0/13.0)))))));",
+    "    double l = 2.0 * t * (1.0 + t2 * (1.0/3.0 + t2 * (1.0/5.0 + t2 * (1.0/7.0 + t2 * (1.0/9.0 + t2 * (1.0/11.0 + t2 * (1.0/13.0 + t2 * (1.0/15.0 + t2 * (1.0/17.0 + t2 * (1.0/19.0))))))))));",
     "    return l + (double)e * 0.6931471805599453;",
     "}",
-    "static inline float xl_log2_f32(float x) { return xl_log_fast(x) * 1.4426950408889634f; }",
-    "static inline float xl_pow_f32(float a, float b) { return a == 0.0f ? (b > 0.0f ? 0.0f : 1.0f) : xl_exp_fast(b * xl_log_fast(xl_fabsf(a))); }",
-    "static inline float xl_sin_f32(float x) {",
-    "    const float inv2p = 0.15915494309189535f, tp = 6.283185307179586f;",
-    "    x -= tp * __builtin_floorf(x * inv2p + 0.5f);",
-    "    float x2 = x * x;",
-    "    return x * (1.0f + x2 * (-0.16666667f + x2 * (0.008333334f + x2 * (-0.0001984127f + x2 * 2.7557319e-6f))));",
+    "static inline double xl_log1p_d(double x) {",
+    "    if (x != x || x < -1.0) return __builtin_nan(\"\");",
+    "    if (x == -1.0) return -xl_from_bits_f64(0x7FF0000000000000ULL);",
+    "    if (xl_fabs(x) < 1e-4) {",
+    "        return x * (1.0 + x * (-0.5 + x * ((1.0/3.0) + x * (-0.25 + x * (0.2 + x * ((-1.0/6.0) + x * (1.0/7.0)))))));",
+    "    }",
+    "    return xl_log_d(1.0 + x);",
     "}",
-    "static inline float xl_cos_f32(float x) { return xl_sin_f32(x + 1.5707963267948966f); }",
-    "static inline float xl_tan_f32(float x) { return xl_sin_f32(x) / xl_cos_f32(x); }",
+    "static inline float xl_log1p_f32(float x) { return (float)xl_log1p_d((double)x); }",
+    "static inline float xl_log2_f32(float x) { return xl_log_fast(x) * 1.4426950408889634f; }",
+    "static inline double xl_pow_d(double a, double b) {",
+    "    if (b == 0.0) return 1.0;",
+    "    if (a != a || b != b) return __builtin_nan(\"\");",
+    "    if (a == 0.0) return b > 0.0 ? 0.0 : xl_from_bits_f64(0x7FF0000000000000ULL);",
+    "    double bt = __builtin_trunc(b);",
+    "    int is_int = (b == bt);",
+    "    if (a < 0.0 && !is_int) return __builtin_nan(\"\");",
+    "    double neg = 1.0;",
+    "    if (a < 0.0) {",
+    "        double ab = xl_fabs(bt);",
+    "        if (ab - 2.0 * __builtin_floor(ab * 0.5) == 1.0) neg = -1.0;",
+    "    }",
+    "    double aa = xl_fabs(a);",
+    "    if (is_int && xl_fabs(bt) <= 64.0) {",
+    "        int e = (int)(bt < 0.0 ? -bt : bt);",
+    "        double r = 1.0, base = aa;",
+    "        while (e > 0) { if (e & 1) r *= base; base *= base; e >>= 1; }",
+    "        if (bt < 0.0) r = 1.0 / r;",
+    "        return neg * r;",
+    "    }",
+    "    return neg * xl_exp_d(b * xl_log_d(aa));",
+    "}",
+    "static inline float xl_pow_f32(float a, float b) { return (float)xl_pow_d((double)a, (double)b); }",
+    "static inline void xl_sincos_d(double x, double *out_s, double *out_c) {",
+    "    if (x != x || xl_fabs(x) == xl_from_bits_f64(0x7FF0000000000000ULL)) {",
+    "        double qn = __builtin_nan(\"\"); *out_s = qn; *out_c = qn; return;",
+    "    }",
+    "    const double inv_pio2 = 0.6366197723675814;",
+    "    const double pio2_1 = 1.57079632673412561417;",
+    "    const double pio2_2 = 6.07710050630396597660e-11;",
+    "    const double pio2_3 = 2.02226624871116645580e-21;",
+    "    double qd = __builtin_floor(x * inv_pio2 + 0.5);",
+    "    double r = ((x - qd * pio2_1) - qd * pio2_2) - qd * pio2_3;",
+    "    double r2 = r * r;",
+    "    double sr = r * (1.0 + r2 * (-1.0/6.0 + r2 * (1.0/120.0 + r2 * (-1.0/5040.0 + r2 * (1.0/362880.0 + r2 * (-1.0/39916800.0 + r2 * (1.0/6227020800.0 + r2 * (-1.0/1307674368000.0))))))));",
+    "    double cr = 1.0 + r2 * (-0.5 + r2 * (1.0/24.0 + r2 * (-1.0/720.0 + r2 * (1.0/40320.0 + r2 * (-1.0/3628800.0 + r2 * (1.0/479001600.0 + r2 * (-1.0/87178291200.0 + r2 * (1.0/20922789888000.0))))))));",
+    "    int q = (int)(qd - 4.0 * __builtin_floor(qd * 0.25));",
+    "    if (q == 0) { *out_s = sr; *out_c = cr; }",
+    "    else if (q == 1) { *out_s = cr; *out_c = -sr; }",
+    "    else if (q == 2) { *out_s = -sr; *out_c = -cr; }",
+    "    else { *out_s = -cr; *out_c = sr; }",
+    "}",
+    "static inline double xl_sin_d(double x) { double s, c; xl_sincos_d(x, &s, &c); return s; }",
+    "static inline double xl_cos_d(double x) { double s, c; xl_sincos_d(x, &s, &c); return c; }",
+    "static inline double xl_tan_d(double x) { double s, c; xl_sincos_d(x, &s, &c); return s / c; }",
+    "static inline float xl_sin_f32(float x) { return (float)xl_sin_d((double)x); }",
+    "static inline float xl_cos_f32(float x) { return (float)xl_cos_d((double)x); }",
+    "static inline float xl_tan_f32(float x) { return (float)xl_tan_d((double)x); }",
+    "static inline double xl_atan_d(double x) {",
+    "    if (x != x) return x;",
+    "    double s = x < 0.0 ? -1.0 : 1.0;",
+    "    double ax = xl_fabs(x);",
+    "    int inv = 0;",
+    "    if (ax > 1.0) { ax = 1.0 / ax; inv = 1; }",
+    "    double off = 0.0;",
+    "    if (ax > 0.2679491924311227) {",
+    "        const double s3 = 1.7320508075688772;",
+    "        ax = (s3 * ax - 1.0) / (s3 + ax);",
+    "        off = 0.5235987755982989;",
+    "    }",
+    "    double t2 = ax * ax;",
+    "    double p = ax;",
+    "    double num = ax;",
+    "    for (int k = 1; k <= 13; ++k) { num *= -t2; p += num / (double)(2 * k + 1); }",
+    "    double r = off + p;",
+    "    if (inv) r = 1.5707963267948966 - r;",
+    "    return s * r;",
+    "}",
+    "static inline float xl_atan_f32(float x) { return (float)xl_atan_d((double)x); }",
+    "static inline double xl_atan2_d(double y, double x) {",
+    "    if (y != y || x != x) return __builtin_nan(\"\");",
+    "    const double pi = 3.14159265358979323846, pio2 = 1.57079632679489661923;",
+    "    const double inf = xl_from_bits_f64(0x7FF0000000000000ULL);",
+    "    double ax = xl_fabs(x), ay = xl_fabs(y);",
+    "    if (ay == inf && ax == inf) {",
+    "        double a = (x > 0.0) ? 0.7853981633974483 : 2.356194490192345;",
+    "        return (xl_bits_f64(y) >> 63) ? -a : a;",
+    "    }",
+    "    if (x > 0.0) return xl_atan_d(y / x);",
+    "    if (x < 0.0) return xl_atan_d(y / x) + ((xl_bits_f64(y) >> 63) ? -pi : pi);",
+    "    if (y > 0.0) return pio2;",
+    "    if (y < 0.0) return -pio2;",
+    "    return ((xl_bits_f64(x) >> 63) ? ((xl_bits_f64(y) >> 63) ? -pi : pi) : y);",
+    "}",
+    "static inline float xl_atan2_f32(float y, float x) { return (float)xl_atan2_d((double)y, (double)x); }",
+    "static inline double xl_asin_d(double x) {",
+    "    if (x != x || x < -1.0 || x > 1.0) return __builtin_nan(\"\");",
+    "    if (x == 1.0) return 1.57079632679489661923;",
+    "    if (x == -1.0) return -1.57079632679489661923;",
+    "    return xl_atan2_d(x, __builtin_sqrt((1.0 - x) * (1.0 + x)));",
+    "}",
+    "static inline float xl_asin_f32(float x) { return (float)xl_asin_d((double)x); }",
+    "static inline double xl_acos_d(double x) {",
+    "    if (x != x || x < -1.0 || x > 1.0) return __builtin_nan(\"\");",
+    "    if (x == 1.0) return 0.0;",
+    "    if (x == -1.0) return 3.14159265358979323846;",
+    "    return xl_atan2_d(__builtin_sqrt((1.0 - x) * (1.0 + x)), x);",
+    "}",
+    "static inline float xl_acos_f32(float x) { return (float)xl_acos_d((double)x); }",
+    "static inline double xl_sinh_d(double x) {",
+    "    if (x != x) return x;",
+    "    double ax = xl_fabs(x);",
+    "    if (ax < 0.5) { double e = xl_expm1_d(x); return 0.5 * (e + e / (e + 1.0)); }",
+    "    if (ax > 709.78) { double h = xl_exp_d(ax * 0.5); double v = 0.5 * h * h; return x < 0.0 ? -v : v; }",
+    "    return 0.5 * (xl_exp_d(x) - xl_exp_d(-x));",
+    "}",
+    "static inline float xl_sinh_f32(float x) { return (float)xl_sinh_d((double)x); }",
+    "static inline double xl_cosh_d(double x) {",
+    "    if (x != x) return x;",
+    "    double ax = xl_fabs(x);",
+    "    if (ax > 709.78) { double h = xl_exp_d(ax * 0.5); return 0.5 * h * h; }",
+    "    return 0.5 * (xl_exp_d(x) + xl_exp_d(-x));",
+    "}",
+    "static inline float xl_cosh_f32(float x) { return (float)xl_cosh_d((double)x); }",
     "static inline float xl_sigmoid_f(float x) { return 1.0f / (1.0f + xl_exp_fast(-x)); }",
     "static inline double xl_sigmoid_d(double x) { return 1.0 / (1.0 + xl_exp_d(-x)); }",
     "static inline float xl_sigmoid_fast(float x) { return xl_sigmoid_f(x); }",
@@ -3146,13 +4923,54 @@ WASM_PREAMBLE = [
     "static inline float xl_mish_fast(float x) { return xl_mish(x); }",
     "static inline float xl_swiglu(float g, float u) { return u * xl_silu_fast(g); }",
     "static inline float xl_swiglu_fast(float g, float u) { return xl_swiglu(g, u); }",
+    "static inline float xl_huber(float x) { float a = xl_fabsf(x), b = a < 1.0f ? a : 1.0f; return 0.5f * b * b + (a - b); }",
+    "static inline double xl_huber_d(double x) { double a = xl_fabs(x), b = a < 1.0 ? a : 1.0; return 0.5 * b * b + (a - b); }",
+    "static inline float xl_smoothstep(float x) { return x * x * (3.0f - 2.0f * x); }",
+    "static inline double xl_smoothstep_d(double x) { return x * x * (3.0 - 2.0 * x); }",
+    "static inline float xl_smootherstep(float x) { return x * x * x * (x * (6.0f * x - 15.0f) + 10.0f); }",
+    "static inline double xl_smootherstep_d(double x) { return x * x * x * (x * (6.0 * x - 15.0) + 10.0); }",
+    "static inline float xl_lorentz(float beta) { return 1.0f / __builtin_sqrtf(xl_fabsf(1.0f - beta * beta)); }",
+    "static inline double xl_lorentz_d(double beta) { return 1.0 / __builtin_sqrt(xl_fabs(1.0 - beta * beta)); }",
     "static inline float xl_erf_fast(float x) {",
     "    float ax = xl_fabsf(x);",
     "    float t = 1.0f / (1.0f + 0.3275911f * ax);",
     "    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * xl_exp_fast(-ax * ax);",
     "    return x < 0.0f ? -y : y;",
     "}",
-    "static inline double xl_erf_d(double x) { return (double)xl_erf_fast((float)x); }",
+    "static inline double xl_erf_series_d(double x) {",
+    "    double x2 = x * x, term = 1.0, sum = 1.0;",
+    "    for (int k = 1; k < 60; ++k) { term *= (2.0 * x2) / (double)(2 * k + 1); sum += term; if (term <= sum * 1e-17) break; }",
+    "    return 1.1283791670955126 * x * xl_exp_d(-x2) * sum;",
+    "}",
+    "static inline double xl_erfc_cf_d(double ax) {",
+    "    if (ax > 27.0) return 0.0;",
+    "    double f = ax, c = ax, d = 0.0;",
+    "    for (int k = 1; k <= 60; ++k) {",
+    "        double ak = 0.5 * (double)k;",
+    "        d = ax + ak * d; if (xl_fabs(d) < 1e-300) d = 1e-300;",
+    "        c = ax + ak / c; if (xl_fabs(c) < 1e-300) c = 1e-300;",
+    "        d = 1.0 / d;",
+    "        double delta = c * d;",
+    "        f *= delta;",
+    "        if (xl_fabs(delta - 1.0) < 1e-16) break;",
+    "    }",
+    "    return (xl_exp_d(-ax * ax) * 0.5641895835477563) / f;",
+    "}",
+    "static inline double xl_erf_d(double x) {",
+    "    if (x != x) return x;",
+    "    double ax = xl_fabs(x);",
+    "    if (ax <= 2.0) return xl_erf_series_d(x);",
+    "    if (ax > 6.0) return x < 0.0 ? -1.0 : 1.0;",
+    "    double v = 1.0 - xl_erfc_cf_d(ax);",
+    "    return x < 0.0 ? -v : v;",
+    "}",
+    "static inline double xl_erfc_d(double x) {",
+    "    if (x != x) return x;",
+    "    if (x < 0.0) return 2.0 - xl_erfc_d(-x);",
+    "    if (x <= 2.0) return 1.0 - xl_erf_series_d(x);",
+    "    return xl_erfc_cf_d(x);",
+    "}",
+    "static inline float xl_erfc_f32(float x) { return (float)xl_erfc_d((double)x); }",
     "static inline float xl_normcdf(float x) { return 0.5f * (1.0f + xl_erf_fast(x * 0.7071067811865476f)); }",
     "static inline float xl_normcdf_fast(float x) { return xl_normcdf(x); }",
     "static inline float xl_spear_gelu_quintic_f32(float x) {",
@@ -3268,6 +5086,7 @@ _WASM_JEWELS_EXT_SYMS = (
     "xl_freivalds_bf16_matvec_m61",
     "xl_freivalds_conv1d_m61",
     "xl_freivalds_dist2_m61",
+    "xl_freivalds_verify_f32",
 )
 
 WASM_JEWELS_EXTENDED: list[str] = [
@@ -3293,12 +5112,55 @@ WASM_JEWELS_EXTENDED: list[str] = [
     "    return (uint64_t *)0;",
     "#endif",
     "}",
+    "static inline float *xl_w_scratch_f32(size_t n, float *stk, size_t *saved_top, int *used_arena) {",
+    "    if (n <= 512) return stk;",
+    "#if defined(__wasm__)",
+    "    if (_xl_wasm_top == 0) _xl_wasm_top = (size_t)&__heap_base;",
+    "    *saved_top = _xl_wasm_top;",
+    "    if (n > (size_t)UINT32_MAX / 4u) return (float *)0;",
+    "    uint32_t ptr = xl_wasm_alloc((uint32_t)(n * 4u));",
+    "    if (!ptr) { _xl_wasm_top = *saved_top; return (float *)0; }",
+    "    *used_arena = 1;",
+    "    return (float *)(uintptr_t)ptr;",
+    "#else",
+    "    (void)saved_top; (void)used_arena;",
+    "    return (float *)0;",
+    "#endif",
+    "}",
     "static inline void xl_w_scratch_restore(size_t saved_top, int used_arena) {",
     "#if defined(__wasm__)",
     "    if (used_arena) _xl_wasm_top = saved_top;",
     "#else",
     "    (void)saved_top; (void)used_arena;",
     "#endif",
+    "}",
+    "static inline int xl_w_isfinite_f32(float x) { return (xl_bits_f32(x) & 0x7F800000u) != 0x7F800000u; }",
+    "static inline int xl_freivalds_verify_f32(const float *mat_c, const float *mat_a, const float *mat_b, int rows_m, int inner_k, int cols_n, int n_probes, float rel_tol) {",
+    "    if (rows_m <= 0 || inner_k <= 0 || cols_n <= 0 || n_probes <= 0) return 1;",
+    "    if (!mat_c || !mat_a || !mat_b) return 0;",
+    "    float rv_stk[512], uv_stk[512]; size_t s1 = 0, s2 = 0; int a1 = 0, a2 = 0;",
+    "    float *rv = xl_w_scratch_f32((size_t)cols_n, rv_stk, &s1, &a1); if (!rv) return 0;",
+    "    float *uv = xl_w_scratch_f32((size_t)inner_k, uv_stk, &s2, &a2); if (!uv) { xl_w_scratch_restore(s1, a1); return 0; }",
+    "    uint64_t rng = UINT64_C(0x517cc1b727220a95) ^ ((uint64_t)rows_m * UINT64_C(1315423911)) ^ ((uint64_t)inner_k * UINT64_C(2654435761)) ^ ((++_xl_w_fv_nonce) * UINT64_C(0x9e3779b97f4a7c15));",
+    "    int ok = 1;",
+    "    for (int pi = 0; pi < n_probes && ok; ++pi) {",
+    "        for (int ni = 0; ni < cols_n; ++ni) rv[ni] = (xl_w_fv_splitmix64(&rng) & 1ULL) ? 1.0f : -1.0f;",
+    "        for (int ki = 0; ki < inner_k; ++ki) { const float *bk = mat_b + (size_t)ki * (size_t)cols_n; float s = 0.0f; for (int ni = 0; ni < cols_n; ++ni) s += bk[ni] * rv[ni]; uv[ki] = s; }",
+    "        float max_d = 0.0f, max_ref = 0.0f;",
+    "        for (int ri = 0; ri < rows_m; ++ri) {",
+    "            const float *am = mat_a + (size_t)ri * (size_t)inner_k; const float *cm = mat_c + (size_t)ri * (size_t)cols_n;",
+    "            float sv = 0.0f, sw = 0.0f;",
+    "            for (int ki = 0; ki < inner_k; ++ki) sv += am[ki] * uv[ki];",
+    "            for (int ni = 0; ni < cols_n; ++ni) sw += cm[ni] * rv[ni];",
+    "            if (!xl_w_isfinite_f32(sv) || !xl_w_isfinite_f32(sw)) { ok = 0; break; }",
+    "            float diff = xl_fabsf(sv - sw); float rf = xl_fabsf(sw);",
+    "            if (diff > max_d) max_d = diff;",
+    "            if (rf > max_ref) max_ref = rf;",
+    "        }",
+    "        if (ok && (max_d / (max_ref + 1e-6f)) > rel_tol) ok = 0;",
+    "    }",
+    "    xl_w_scratch_restore(s2, a2); xl_w_scratch_restore(s1, a1);",
+    "    return ok;",
     "}",
     "static inline int xl_freivalds_matmul_m61(const int64_t *mat_c, const int64_t *mat_a, const int64_t *mat_b, size_t m, size_t k, size_t n, uint64_t seed) {",
     "    if (m == 0 || k == 0 || n == 0) return 1;",
@@ -3572,6 +5434,15 @@ class WasmCodegen(Codegen):
         f64 = any(a.ty and a.ty.base == "f64" for a in e.args)
         if n == "fabs":
             return f"xl_fabs({args[0]})" if f64 else f"xl_fabsf({args[0]})"
+        if n == "abs":
+            if f64:
+                return f"xl_fabs({args[0]})"
+            b = e.args[0].ty.base if e.args[0].ty else "i32"
+            if b == "f32":
+                return f"xl_fabsf({args[0]})"
+            if b in ("u8", "u16", "u32", "u64", "usize"):
+                return f"({args[0]})"
+            return f"xl_i64_abs({args[0]})" if b == "i64" else f"xl_i32_abs({args[0]})"
         if n == "sqrt":
             return f"__builtin_sqrt({args[0]})" if f64 else f"__builtin_sqrtf({args[0]})"
         if n == "round":
@@ -3579,26 +5450,45 @@ class WasmCodegen(Codegen):
         if n in ("floor", "ceil", "trunc"):
             sfx = "" if f64 else "f"
             return f"__builtin_{n}{sfx}({args[0]})"
+        if n == "copysign":
+            sfx = "" if f64 else "f"
+            return f"__builtin_copysign{sfx}({args[0]}, {args[1]})"
         if n == "fmax":
             return f"xl_fmax({args[0]}, {args[1]})" if f64 else f"xl_fmaxf({args[0]}, {args[1]})"
         if n == "fmin":
             return f"xl_fmin({args[0]}, {args[1]})" if f64 else f"xl_fminf({args[0]}, {args[1]})"
         if n == "exp":
-            return f"xl_exp_d({args[0]})" if f64 else f"xl_exp_fast({args[0]})"
+            return f"xl_exp_d({args[0]})" if f64 else f"xl_exp_f32({args[0]})"
         if n == "exp2":
             return f"xl_exp_d((double)({args[0]}) * 0.6931471805599453)" if f64 else f"xl_exp2_f32({args[0]})"
+        if n == "expm1":
+            return f"xl_expm1_d({args[0]})" if f64 else f"xl_expm1_f32({args[0]})"
         if n == "log":
             return f"xl_log_d({args[0]})" if f64 else f"xl_log_fast({args[0]})"
+        if n == "log1p":
+            return f"xl_log1p_d({args[0]})" if f64 else f"xl_log1p_f32({args[0]})"
         if n == "log2":
             return f"(xl_log_d({args[0]}) * 1.4426950408889634)" if f64 else f"xl_log2_f32({args[0]})"
         if n == "pow":
-            return f"xl_exp_d((double)({args[1]}) * xl_log_d(__builtin_fabs({args[0]})))" if f64 else f"xl_pow_f32({args[0]}, {args[1]})"
+            return f"xl_pow_d({args[0]}, {args[1]})" if f64 else f"xl_pow_f32({args[0]}, {args[1]})"
         if n == "sin":
-            return f"(double)xl_sin_f32((float)({args[0]}))" if f64 else f"xl_sin_f32({args[0]})"
+            return f"xl_sin_d({args[0]})" if f64 else f"xl_sin_f32({args[0]})"
         if n == "cos":
-            return f"(double)xl_cos_f32((float)({args[0]}))" if f64 else f"xl_cos_f32({args[0]})"
+            return f"xl_cos_d({args[0]})" if f64 else f"xl_cos_f32({args[0]})"
         if n == "tan":
-            return f"(double)xl_tan_f32((float)({args[0]}))" if f64 else f"xl_tan_f32({args[0]})"
+            return f"xl_tan_d({args[0]})" if f64 else f"xl_tan_f32({args[0]})"
+        if n == "atan":
+            return f"xl_atan_d({args[0]})" if f64 else f"xl_atan_f32({args[0]})"
+        if n == "atan2":
+            return f"xl_atan2_d({args[0]}, {args[1]})" if f64 else f"xl_atan2_f32({args[0]}, {args[1]})"
+        if n == "asin":
+            return f"xl_asin_d({args[0]})" if f64 else f"xl_asin_f32({args[0]})"
+        if n == "acos":
+            return f"xl_acos_d({args[0]})" if f64 else f"xl_acos_f32({args[0]})"
+        if n == "sinh":
+            return f"xl_sinh_d({args[0]})" if f64 else f"xl_sinh_f32({args[0]})"
+        if n == "cosh":
+            return f"xl_cosh_d({args[0]})" if f64 else f"xl_cosh_f32({args[0]})"
         if n == "tanh":
             if "spear_fast" in self.fn_attrs and not f64:
                 return f"xl_spear_tanh_v2_f32({args[0]})"
@@ -3607,6 +5497,10 @@ class WasmCodegen(Codegen):
             if "spear_fast" in self.fn_attrs and not f64:
                 return f"xl_spear_erf_v2_f32({args[0]})"
             return f"xl_erf_d({args[0]})" if f64 else f"xl_erf_fast({args[0]})"
+        if n == "erfc":
+            return f"xl_erfc_d({args[0]})" if f64 else f"xl_erfc_f32({args[0]})"
+        if n in ("huber", "smoothstep", "smootherstep", "lorentz"):
+            return f"xl_{n}_d({args[0]})" if f64 else f"xl_{n}({args[0]})"
         if n == "fma":
             return f"(({args[0]}) * ({args[1]}) + ({args[2]}))"
         if n == "rsqrt":
@@ -3746,7 +5640,7 @@ def _checker_only_facts(
     *,
     target: str,
     source_name: Optional[str] = None,
-    compiler_version: str = "2.0.0",
+    compiler_version: str = "2.1.0",
 ) -> dict[str, Any]:
     """Build factual capability/call report for GPU targets without CPU SIMD claims."""
     fn_facts: list[dict[str, Any]] = []
@@ -3805,7 +5699,7 @@ def generate_with_facts(
     bounds_check: bool = False,
     line_directives: bool = False,
     source_name: Optional[str] = None,
-    compiler_version: str = "2.0.0",
+    compiler_version: str = "2.1.0",
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Check a merged program and return ``(code, manifest, signed_facts_report)``."""
     ck = Checker(prog)
@@ -3842,7 +5736,7 @@ def compile_source_with_facts(
     require_signature: bool = False,
     bounds_check: bool = False,
     line_directives: bool = False,
-    compiler_version: str = "2.0.0",
+    compiler_version: str = "2.1.0",
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Compile an XL source string and return ``(code, manifest, signed_facts_report)``."""
     from .ast_nodes import Import

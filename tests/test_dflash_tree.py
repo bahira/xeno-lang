@@ -13,8 +13,12 @@ import pytest
 np = pytest.importorskip("numpy")
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import xlc  # noqa: E402
+
 RUNTIME_DIR = ROOT / "runtime"
-XL_SRC = ROOT / "tests" / "dflash_tree.xl"
+XL_SRC = xlc.find_lib_dir() / "dflash_tree.xl"
 XLC_PATH = ROOT / "xlc.py"
 
 CTX = 16

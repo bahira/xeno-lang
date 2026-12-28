@@ -34,6 +34,10 @@ const OP_SOFTMAX: u32 = 6
 const OP_SILU: u32 = 7
 const OP_SPEAR_SILU: u32 = 8
 const OP_SPEAR_SIGMOID: u32 = 9
+const OP_ADD_ROW: u32 = 10
+const OP_SCALE: u32 = 11
+const OP_RMSNORM: u32 = 12
+const OP_CROSS_ENTROPY: u32 = 13
 
 struct ADNode {
   op: u32
@@ -41,7 +45,7 @@ struct ADNode {
   b: usize          // second parent (ADNONE for unary ops)
   val: Tensor       // forward value
   adj: Tensor       // accumulated adjoint
-  saved: Tensor     // op-specific saved value (softmax: its output)
+  saved: Tensor     // op-specific saved value (softmax/ce: p, scale: s, rmsnorm: inv_rms)
 }
 
 struct Tape {
@@ -144,9 +148,15 @@ fn ad_relu(t: &Tape, a: usize) -> usize {
 @export
 fn ad_softmax(t: &Tape, a: usize) -> usize {
   if a >= t.n { return ADNONE }
-  let i: usize = tape_push(t, OP_SOFTMAX, a, ADNONE, t.nodes[a].val.rows, t.nodes[a].val.cols)
+  let rows: usize = t.nodes[a].val.rows
+  let cols: usize = t.nodes[a].val.cols
+  if rows == 0 || cols == 0 { return ADNONE }
+  let i: usize = tape_push(t, OP_SOFTMAX, a, ADNONE, rows, cols)
   if i == ADNONE { return ADNONE }
-  tensor_softmax(&t.nodes[i].val, &t.nodes[a].val)
+  if !tensor_softmax(&t.nodes[i].val, &t.nodes[a].val) {
+    t.n -= 1
+    return ADNONE
+  }
   t.nodes[i].saved.rows = t.nodes[i].val.rows
   t.nodes[i].saved.cols = t.nodes[i].val.cols
   for j in 0..(t.nodes[i].val.rows * t.nodes[i].val.cols) {
@@ -183,6 +193,114 @@ fn ad_spear_sigmoid(t: &Tape, a: usize) -> usize {
   if i == ADNONE { return ADNONE }
   let n: usize = t.nodes[a].val.rows * t.nodes[a].val.cols
   for j in 0..n { t.nodes[i].val.data[j] = spear_fast_sigmoid(t.nodes[a].val.data[j]) }
+  return i
+}
+
+// Row broadcast add: out[M, N] = a[M, N] + b[1, N].
+@export
+fn ad_add_row(t: &Tape, a: usize, b: usize) -> usize {
+  if a >= t.n || b >= t.n { return ADNONE }
+  let M: usize = t.nodes[a].val.rows
+  let N: usize = t.nodes[a].val.cols
+  if M == 0 || N == 0 { return ADNONE }
+  if t.nodes[b].val.rows != 1 || t.nodes[b].val.cols != N { return ADNONE }
+  let i: usize = tape_push(t, OP_ADD_ROW, a, b, M, N)
+  if i == ADNONE { return ADNONE }
+  for r in 0..M {
+    let base: usize = r * N
+    for c in 0..N {
+      t.nodes[i].val.data[base + c] = t.nodes[a].val.data[base + c] + t.nodes[b].val.data[c]
+    }
+  }
+  return i
+}
+
+// Scalar multiplication: out = a * s (scale stored in saved.data[0]).
+@export
+fn ad_scale(t: &Tape, a: usize, s: f32) -> usize {
+  if a >= t.n { return ADNONE }
+  let rows: usize = t.nodes[a].val.rows
+  let cols: usize = t.nodes[a].val.cols
+  let i: usize = tape_push(t, OP_SCALE, a, ADNONE, rows, cols)
+  if i == ADNONE { return ADNONE }
+  if !tensor_scale(&t.nodes[i].val, &t.nodes[a].val, s) {
+    t.n -= 1
+    return ADNONE
+  }
+  t.nodes[i].saved.rows = 1
+  t.nodes[i].saved.cols = 1
+  t.nodes[i].saved.data[0] = s
+  return i
+}
+
+// Row-wise RMSNorm: x[M, N], w[1, N], eps > 0 finite. inv_rms[r] saved in saved.data[r].
+@export
+fn ad_rmsnorm(t: &Tape, x: usize, w: usize, eps: f32) -> usize {
+  if x >= t.n || w >= t.n { return ADNONE }
+  let M: usize = t.nodes[x].val.rows
+  let N: usize = t.nodes[x].val.cols
+  if M == 0 || N == 0 { return ADNONE }
+  if t.nodes[w].val.rows != 1 || t.nodes[w].val.cols != N { return ADNONE }
+  let eps_u: u32 = bits_f32(eps)
+  if !(eps > 0.0) || (eps_u & 0x7F800000) == 0x7F800000 { return ADNONE }
+  let i: usize = tape_push(t, OP_RMSNORM, x, w, M, N)
+  if i == ADNONE { return ADNONE }
+  t.nodes[i].saved.rows = M
+  t.nodes[i].saved.cols = 1
+  for r in 0..M {
+    let base: usize = r * N
+    let ss: f64 = 0.0
+    for c in 0..N {
+      let v: f64 = f64(t.nodes[x].val.data[base + c])
+      ss += v * v
+    }
+    let inv: f32 = f32(1.0 / sqrt(ss / f64(N) + f64(eps)))
+    t.nodes[i].saved.data[r] = inv
+    for c in 0..N {
+      t.nodes[i].val.data[base + c] = t.nodes[x].val.data[base + c] * inv * t.nodes[w].val.data[c]
+    }
+  }
+  return i
+}
+
+// Row-wise softmax cross-entropy mean over M rows:
+//   logits[M, V], targets[M, V] -> scalar [1, 1]. Softmax p stored in saved.data.
+@export
+fn ad_cross_entropy(t: &Tape, logits: usize, targets: usize) -> usize {
+  if logits >= t.n || targets >= t.n { return ADNONE }
+  if !tensor_same(&t.nodes[logits].val, &t.nodes[targets].val) { return ADNONE }
+  let M: usize = t.nodes[logits].val.rows
+  let V: usize = t.nodes[logits].val.cols
+  if M == 0 || V == 0 { return ADNONE }
+  let i: usize = tape_push(t, OP_CROSS_ENTROPY, logits, targets, 1, 1)
+  if i == ADNONE { return ADNONE }
+  t.nodes[i].saved.rows = M
+  t.nodes[i].saved.cols = V
+  let total: f64 = 0.0
+  for r in 0..M {
+    let base: usize = r * V
+    let m: f64 = f64(t.nodes[logits].val.data[base])
+    for c in 1..V {
+      let z: f64 = f64(t.nodes[logits].val.data[base + c])
+      if z > m { m = z }
+    }
+    let expsum: f64 = 0.0
+    for c in 0..V {
+      let e: f64 = exp(f64(t.nodes[logits].val.data[base + c]) - m)
+      t.nodes[i].saved.data[base + c] = f32(e)
+      expsum += e
+    }
+    let log_expsum: f64 = log(expsum)
+    let inv_sum: f64 = 1.0 / expsum
+    for c in 0..V {
+      let p: f32 = f32(f64(t.nodes[i].saved.data[base + c]) * inv_sum)
+      t.nodes[i].saved.data[base + c] = p
+      let z: f64 = f64(t.nodes[logits].val.data[base + c])
+      let neg_log_p: f64 = (m - z) + log_expsum
+      total += f64(t.nodes[targets].val.data[base + c]) * neg_log_p
+    }
+  }
+  t.nodes[i].val.data[0] = f32(total / f64(M))
   return i
 }
 
@@ -267,6 +385,86 @@ fn ad_backward_node(t: &Tape, i: usize) -> void {
       let d: f32 = 1.369594 + fabs(t.nodes[pa].val.data[j])
       t.nodes[pa].adj.data[j] += t.nodes[i].adj.data[j] * (0.619014 * 1.369594 / (d * d))
     }
+  } else if op == OP_ADD_ROW {
+    let M: usize = t.nodes[i].val.rows
+    let N: usize = t.nodes[i].val.cols
+    for r in 0..M {
+      let base: usize = r * N
+      for c in 0..N {
+        t.nodes[pa].adj.data[base + c] += t.nodes[i].adj.data[base + c]
+      }
+    }
+    for c in 0..N {
+      let acc: f64 = 0.0
+      for r in 0..M {
+        acc += f64(t.nodes[i].adj.data[r * N + c])
+      }
+      t.nodes[pb].adj.data[c] += f32(acc)
+    }
+  } else if op == OP_SCALE {
+    let s: f32 = t.nodes[i].saved.data[0]
+    for j in 0..n {
+      t.nodes[pa].adj.data[j] += t.nodes[i].adj.data[j] * s
+    }
+  } else if op == OP_RMSNORM {
+    let M: usize = t.nodes[i].val.rows
+    let N: usize = t.nodes[i].val.cols
+    let inv_n: f64 = 1.0 / f64(N)
+    for r in 0..M {
+      let base: usize = r * N
+      let inv: f64 = f64(t.nodes[i].saved.data[r])
+      let s: f64 = 0.0
+      for c in 0..N {
+        let g: f64 = f64(t.nodes[i].adj.data[base + c])
+        let xv: f64 = f64(t.nodes[pa].val.data[base + c])
+        let wv: f64 = f64(t.nodes[pb].val.data[c])
+        s += g * wv * xv
+      }
+      let coeff: f64 = inv * inv * s * inv_n
+      for c in 0..N {
+        let g: f64 = f64(t.nodes[i].adj.data[base + c])
+        let xv: f64 = f64(t.nodes[pa].val.data[base + c])
+        let wv: f64 = f64(t.nodes[pb].val.data[c])
+        t.nodes[pa].adj.data[base + c] += f32(inv * (g * wv - xv * coeff))
+      }
+    }
+    for c in 0..N {
+      let dw: f64 = 0.0
+      for r in 0..M {
+        let base: usize = r * N
+        let inv: f64 = f64(t.nodes[i].saved.data[r])
+        dw += f64(t.nodes[i].adj.data[base + c]) * f64(t.nodes[pa].val.data[base + c]) * inv
+      }
+      t.nodes[pb].adj.data[c] += f32(dw)
+    }
+  } else if op == OP_CROSS_ENTROPY {
+    let M: usize = t.nodes[pa].val.rows
+    let V: usize = t.nodes[pa].val.cols
+    let scale: f64 = f64(t.nodes[i].adj.data[0]) / f64(M)
+    for r in 0..M {
+      let base: usize = r * V
+      let m: f64 = f64(t.nodes[pa].val.data[base])
+      for c in 1..V {
+        let z: f64 = f64(t.nodes[pa].val.data[base + c])
+        if z > m { m = z }
+      }
+      let expsum: f64 = 0.0
+      let sum_t: f64 = 0.0
+      for c in 0..V {
+        expsum += exp(f64(t.nodes[pa].val.data[base + c]) - m)
+        sum_t += f64(t.nodes[pb].val.data[base + c])
+      }
+      let log_expsum: f64 = log(expsum)
+      for c in 0..V {
+        let z: f64 = f64(t.nodes[pa].val.data[base + c])
+        let tv: f64 = f64(t.nodes[pb].val.data[base + c])
+        let p: f64 = f64(t.nodes[i].saved.data[base + c])
+        let dz: f64 = scale * (sum_t * p - tv)
+        let dt: f64 = scale * ((m - z) + log_expsum)
+        t.nodes[pa].adj.data[base + c] += f32(dz)
+        t.nodes[pb].adj.data[base + c] += f32(dt)
+      }
+    }
   }
 }
 
@@ -282,6 +480,10 @@ fn ad_backward(t: &Tape) -> void {
     }
   }
   let last: usize = t.n - 1
+  if t.nodes[last].val.rows != 1 || t.nodes[last].val.cols != 1 ||
+     t.nodes[last].adj.rows != 1 || t.nodes[last].adj.cols != 1 {
+    return
+  }
   t.nodes[last].adj.data[0] = 1.0
   let i: usize = t.n
   while i > 0 {

@@ -44,7 +44,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import zlib
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-XL_SOURCE = REPO_ROOT / "tests" / "persistent_engine.xl"
+if (REPO_ROOT / "xlc.py").is_file() and str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+import xlc  # noqa: E402
+
+XL_SOURCE = xlc.find_lib_dir() / "persistent_engine.xl"
 RUNTIME_DIR = REPO_ROOT / "runtime"
 
 N_STRAT = 8

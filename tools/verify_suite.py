@@ -483,7 +483,7 @@ def run_c99_zero_alloc_and_wasm_proof() -> Dict[str, Any]:
         wasm_zero_host_imports = len(user_externs) == 0
 
         # 2. Also emit persistent_engine.xl to C99
-        pe_src = (REPO_ROOT / "tests" / "persistent_engine.xl").read_text(encoding="utf-8")
+        pe_src = (xlc.find_lib_dir() / "persistent_engine.xl").read_text(encoding="utf-8")
         pe_c, _pe_man = xlc.compile_source(pe_src)
         pe_c_path = out_dir / "persistent_engine.c"
         pe_c_path.write_text(pe_c, encoding="utf-8")
@@ -631,14 +631,16 @@ def run_all_checks() -> Dict[str, Any]:
         and zero_alloc["pure_manifest_flag"]
         and zero_alloc["wasm_zero_host_imports_src"]
     )
-    return {
+    from xlc_core.facts import sign_facts_receipt
+
+    return sign_facts_receipt({
         "suite": "xeno-lang-blood-synergies",
         "status": "PASS" if all_ok else "FAIL",
         "bounded_model_checker": bmc,
         "tape_shrinker": shrink,
         "simdisk_wal": simdisk,
         "c99_zero_alloc_and_wasm": zero_alloc,
-    }
+    })
 
 
 def main(argv: Optional[List[str]] = None) -> int:

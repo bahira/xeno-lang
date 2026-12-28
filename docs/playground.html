@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>XL v2.0.0 Live WASM32 SIMD128 Playground &amp; Studio</title>
+  <title>XL v2.1.0 Live WASM32 SIMD128 Playground &amp; Studio</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
     :root {
@@ -98,23 +98,27 @@
 </head>
 <body>
   <header>
-    <div><strong>XL v2.0.0</strong> &mdash; Zero-Import WASM32 SIMD128 Playground &amp; Studio</div>
-    <nav style="display:flex;gap:1rem;align-items:center;">
+    <div><strong>XL v2.1.0</strong> &mdash; Zero-Import WASM32 SIMD128 Playground &amp; Studio</div>
+    <nav style="display:flex;gap:0.9rem;flex-wrap:wrap;align-items:center;">
+      <a href="https://github.com/bahira/xeno-lang/blob/main/docs/CLI.md">CLI</a>
+      <a href="https://github.com/bahira/xeno-lang/blob/main/docs/API.md">API</a>
+      <a href="https://github.com/bahira/xeno-lang/blob/main/docs/LANGUAGE.md">Language</a>
+      <a href="https://github.com/bahira/xeno-lang/blob/main/docs/LSP.md">LSP</a>
       <a href="monetization_showcase.html">Services &amp; B2B</a>
-      <a href="index.html">&larr; Back to Overview</a>
+      <a href="index.html">&larr; Overview</a>
     </nav>
   </header>
   <main>
     <div>
       <span class="badge">imports: 0</span>
-      <span class="badge">wasm32 -msimd128 (8,638 B)</span>
+      <span class="badge" id="size-badge">wasm32 -msimd128 (16,822 B)</span>
       <span class="badge cyan">zero CDNs</span>
       <span class="badge" id="status-badge">loading ./assets/xl_unified.wasm...</span>
     </div>
     <h1>Run real XL kernels &amp; preview multi-target lowering live</h1>
     <p class="sub">
-      The 4 runner cards execute the real freestanding binary <code>docs/assets/xl_unified.wasm</code>
-      compiled by <code>xlc v2.0.0</code> with an empty import object <code>{}</code>.
+      The 5 runner cards execute the real freestanding binary <code>docs/assets/xl_unified.wasm</code>
+      compiled by <code>xlc v2.1.0</code> with an empty import object <code>{}</code>.
       Below, the interactive Studio runs a zero-dependency in-browser XL lexer, parser, type-check,
       and C99 / WASM32 / CUDA 2D / WGSL preview emitter.
     </p>
@@ -144,6 +148,12 @@
         <button id="btn-packed" disabled>Run int4 + bf16</button>
         <div class="out" id="out-packed">waiting for WASM...</div>
       </div>
+      <div class="card">
+        <h3>5. Algebraic Jewels (Kulisch92 + RBF + M61)</h3>
+        <p>Executes <code>xl_jewels_kulisch92_dot</code> (<code>[1e308, &pi;, -1e308] &rarr; &pi;</code> vs JS <code>0</code>), 0-FN Valuation RBF prefilter, and Mersenne-61 Freivalds 1-bit tamper catch.</p>
+        <button id="btn-jewels" disabled>Run Algebraic Jewels</button>
+        <div class="out" id="out-jewels">waiting for WASM...</div>
+      </div>
     </div>
 
     <h2>Interactive XL v2.0 Studio <span class="meta">(in-browser preview emitter)</span></h2>
@@ -160,16 +170,26 @@
     </div>
     <div class="studio">
       <div>
-        <div class="bar"><span class="meta">XL v2.0 source (editable)</span></div>
+        <div class="bar" style="justify-content:space-between;">
+          <span class="meta">XL v2.0 source (Tab indents)</span>
+          <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">
+            <button class="ghost" id="btn-copy-xl" type="button">Copy .xl</button>
+            <button class="ghost" id="btn-download-xl" type="button">Download .xl</button>
+            <button class="ghost" id="btn-share-xl" type="button">Share link</button>
+          </div>
+        </div>
         <textarea id="xl-editor" spellcheck="false"></textarea>
         <div id="xl-diag" class="diag ok">Ready.</div>
       </div>
       <div>
-        <div class="bar" id="target-bar">
-          <button class="ghost active" data-target="c99">C99 / SIMD</button>
-          <button class="ghost" data-target="wasm">WASM32 C</button>
-          <button class="ghost" data-target="cuda">CUDA 2D</button>
-          <button class="ghost" data-target="wgsl">WGSL</button>
+        <div class="bar" style="justify-content:space-between;">
+          <div style="display:flex;gap:0.4rem;flex-wrap:wrap;" id="target-bar">
+            <button class="ghost active" data-target="c99">C99 / SIMD</button>
+            <button class="ghost" data-target="wasm">WASM32 C</button>
+            <button class="ghost" data-target="cuda">CUDA 2D</button>
+            <button class="ghost" data-target="wgsl">WGSL</button>
+          </div>
+          <button class="ghost" id="btn-copy-preview" type="button">Copy output</button>
         </div>
         <pre id="xl-preview"></pre>
       </div>
@@ -254,7 +274,7 @@ fn score_batch_dyn(
     const XL_ATTRS = new Set([
       "export","inline","align","stream","spear_fast","parallel_det",
       "verify_freivalds","persistent","packed","warp_reduce","kulisch",
-      "certified","pure","soa"
+      "certified","pure","soa","no_alloc","no_io","prop"
     ]);
     const XL_BASE = new Set([
       "f32","f64","i8","i16","i32","i64","u8","u16","u32","u64",
@@ -263,7 +283,9 @@ fn score_batch_dyn(
     const C_MAP = {
       f32:"float", f64:"double", i8:"int8_t", i16:"int16_t", i32:"int32_t", i64:"int64_t",
       u8:"uint8_t", u16:"uint16_t", u32:"uint32_t", u64:"uint64_t",
-      usize:"size_t", bool:"bool", void:"void", str:"xl_str"
+      usize:"size_t", bool:"bool", void:"void", str:"xl_str",
+      view1d_f32:"xl_view1d_f32", view2d_f32:"xl_view2d_f32",
+      view1d_f64:"xl_view1d_f64", view2d_f64:"xl_view2d_f64"
     };
     const W_MAP = {
       f32:"f32", i8:"i32", i16:"i32", i32:"i32", u8:"u32", u16:"u32", u32:"u32",
@@ -280,6 +302,20 @@ fn score_batch_dyn(
         if (ch === "\n") { i++; line++; col = 1; continue; }
         if (ch === "/" && src[i + 1] === "/") {
           while (i < src.length && src[i] !== "\n") { i++; col++; }
+          continue;
+        }
+        if (ch === "/" && src[i + 1] === "*") {
+          const sl = line, sc = col;
+          i += 2; col += 2;
+          let closed = false;
+          while (i < src.length) {
+            if (src[i] === "*" && src[i + 1] === "/") {
+              i += 2; col += 2; closed = true; break;
+            }
+            if (src[i] === "\n") { i++; line++; col = 1; }
+            else { i++; col++; }
+          }
+          if (!closed) return {toks, error: `${sl}:${sc}: unterminated block comment`};
           continue;
         }
         const sl = line, sc = col;
@@ -331,14 +367,80 @@ fn score_batch_dyn(
         if (!t || (val !== undefined && t.val !== val)) return null;
         p++; return t;
       };
+      const lastLoc = () => {
+        const t = toks[toks.length - 1];
+        return t ? `${t.line}:${t.col}` : "1:1";
+      };
       const fns = [];
-      let braceDepth = 0;
-      for (const t of toks) {
-        if (t.val === "{") braceDepth++;
-        else if (t.val === "}") braceDepth--;
-        if (braceDepth < 0) { diags.push(`${t.line}:${t.col}: unmatched '}'`); braceDepth = 0; }
+      const localStructs = new Set();
+      let sDepth = 0;
+      for (let idx = 0; idx < toks.length; idx++) {
+        const t = toks[idx];
+        if (t.val === "{") sDepth++;
+        else if (t.val === "}") sDepth = Math.max(0, sDepth - 1);
+        else if (sDepth === 0 && t.kind === "id" && t.val === "struct" && toks[idx + 1] && toks[idx + 1].kind === "id") {
+          localStructs.add(toks[idx + 1].val);
+        }
       }
-      if (braceDepth !== 0) diags.push(`unclosed '{' (${braceDepth} remaining)`);
+      const parseType = (locTok, allowDims) => {
+        const ptr = !!eat("&");
+        const bt = eat();
+        if (!bt || bt.kind !== "id") {
+          diags.push(`${locTok.line}:${locTok.col}: expected type`);
+          return null;
+        }
+        let base = bt.val;
+        if (base === "view1d" || base === "view2d") {
+          if (peek() && peek().val === "<") {
+            const lt = eat("<");
+            const et = eat();
+            if (!et || et.kind !== "id") {
+              diags.push(`${lt.line}:${lt.col}: expected element type in ${base}<...>`);
+            } else {
+              if (!XL_BASE.has(et.val)) diags.push(`${et.line}:${et.col}: unknown view element type '${et.val}'`);
+              base = `${base}_${et.val}`;
+            }
+            if (!eat(">")) diags.push(`${lt.line}:${lt.col}: unclosed '<' in ${bt.val}<...>`);
+          } else {
+            diags.push(`${bt.line}:${bt.col}: expected '<T>' after '${base}'`);
+          }
+        } else if (!XL_BASE.has(base) && !localStructs.has(base)) {
+          diags.push(`${bt.line}:${bt.col}: unknown or custom type '${base}'`);
+        }
+        const dims = [];
+        if (allowDims) {
+          while (peek() && peek().val === "[") {
+            const lb = eat("[");
+            const d = eat();
+            if (!d || d.val === "]") {
+              diags.push(`${lb.line}:${lb.col}: expected array dimension after '['`);
+              break;
+            }
+            dims.push(d.val);
+            if (!eat("]")) {
+              diags.push(`${d.line}:${d.col}: unclosed '[' in array dimension`);
+              break;
+            }
+          }
+        }
+        return {base, dims, ptr};
+      };
+      const counts = {"{": 0, "(": 0, "[": 0};
+      const pairs = {"}": "{", ")": "(", "]": "["};
+      for (const t of toks) {
+        if (t.val in counts) counts[t.val]++;
+        else if (t.val in pairs) {
+          const open = pairs[t.val];
+          counts[open]--;
+          if (counts[open] < 0) {
+            diags.push(`${t.line}:${t.col}: unmatched '${t.val}'`);
+            counts[open] = 0;
+          }
+        }
+      }
+      for (const open of ["{", "(", "["]) {
+        if (counts[open] > 0) diags.push(`${lastLoc()}: unclosed '${open}' (${counts[open]} remaining)`);
+      }
 
       while (p < toks.length) {
         const attrs = [];
@@ -349,51 +451,89 @@ fn score_batch_dyn(
           if (!XL_ATTRS.has(nm.val)) diags.push(`${nm.line}:${nm.col}: unknown attribute @${nm.val}`);
           const args = [];
           if (peek() && peek().val === "(") {
-            eat("(");
+            const lp = eat("(");
             while (peek() && peek().val !== ")") {
               const a = eat();
+              if (!a) break;
               if (a.val !== ",") args.push(a.kind === "str" ? `"${a.val}"` : a.val);
             }
-            eat(")");
+            if (!eat(")")) diags.push(`${lp.line}:${lp.col}: unclosed '(' in attribute @${nm.val}`);
           }
           attrs.push({name: nm.val, args});
         }
-        if (peek() && peek().val === "fn") {
+        if (peek() && peek().val === "struct") {
+          eat("struct");
+          if (peek() && peek().kind === "id") eat();
+          if (peek() && peek().val === "{") {
+            let d = 0;
+            while (p < toks.length) {
+              const cur = eat();
+              if (!cur) break;
+              if (cur.val === "{") d++;
+              else if (cur.val === "}") { d--; if (d === 0) break; }
+            }
+          }
+        } else if (peek() && peek().val === "fn") {
           const kw = eat("fn");
           const nameTok = eat();
           if (!nameTok || nameTok.kind !== "id") { diags.push(`${kw.line}:${kw.col}: expected function name`); continue; }
-          if (!eat("(")) { diags.push(`${nameTok.line}:${nameTok.col}: expected '('`); continue; }
+          const generics = [];
+          if (peek() && peek().val === "<") {
+            const lt = eat("<");
+            while (peek() && peek().val !== ">" && peek().val !== "(" && peek().val !== "{") {
+              const gp = eat();
+              if (!gp || gp.kind !== "id") {
+                diags.push(`${(gp || lt).line}:${(gp || lt).col}: expected generic parameter name`);
+                break;
+              }
+              let gty = "usize";
+              if (eat(":")) {
+                const gt = eat();
+                if (!gt || gt.kind !== "id") {
+                  diags.push(`${gp.line}:${gp.col}: expected generic parameter type`);
+                  break;
+                }
+                gty = gt.val;
+                if (!XL_BASE.has(gty)) diags.push(`${gt.line}:${gt.col}: unknown generic type '${gty}'`);
+              }
+              generics.push({name: gp.val, type: gty});
+              eat(",");
+            }
+            if (!eat(">")) diags.push(`${lt.line}:${lt.col}: unclosed '<' in generic parameter list of '${nameTok.val}'`);
+          }
+          const lp = eat("(");
+          if (!lp) { diags.push(`${nameTok.line}:${nameTok.col}: expected '('`); continue; }
           const params = [];
           while (peek() && peek().val !== ")") {
             const pn = eat();
-            if (!pn || pn.kind !== "id") break;
-            if (!eat(":")) { diags.push(`${pn.line}:${pn.col}: expected ':' after param '${pn.val}'`); break; }
-            const ptr = !!eat("&");
-            const bt = eat();
-            if (!bt || bt.kind !== "id") { diags.push(`${pn.line}:${pn.col}: expected type`); break; }
-            if (!XL_BASE.has(bt.val)) diags.push(`${bt.line}:${bt.col}: unknown or custom type '${bt.val}'`);
-            const dims = [];
-            while (peek() && peek().val === "[") {
-              eat("[");
-              const d = eat();
-              if (d) dims.push(d.val);
-              eat("]");
+            if (!pn || pn.kind !== "id") {
+              if (pn) diags.push(`${pn.line}:${pn.col}: expected parameter name`);
+              break;
             }
-            params.push({name: pn.val, base: bt.val, dims, ptr});
+            if (!eat(":")) { diags.push(`${pn.line}:${pn.col}: expected ':' after param '${pn.val}'`); break; }
+            const pt = parseType(pn, true);
+            if (!pt) break;
+            params.push({name: pn.val, base: pt.base, dims: pt.dims, ptr: pt.ptr});
             eat(",");
           }
-          eat(")");
+          if (!eat(")")) diags.push(`${lp.line}:${lp.col}: unclosed '(' in parameter list of '${nameTok.val}'`);
           let ret = "void";
-          if (eat("->")) {
-            const rt = eat();
-            if (rt) ret = rt.val;
-            if (ret !== "void" && !XL_BASE.has(ret)) diags.push(`${rt.line}:${rt.col}: unknown return type '${ret}'`);
+          const arrow = eat("->");
+          if (arrow) {
+            const rt = peek();
+            if (!rt || (rt.kind !== "id" && rt.val !== "&")) {
+              diags.push(`${arrow.line}:${arrow.col}: expected return type after '->'`);
+            } else {
+              const parsedRet = parseType(arrow, false);
+              if (parsedRet) ret = parsedRet.base;
+            }
           }
-          let bodyStart = p, bodyText = "";
+          let bodyText = "";
           if (peek() && peek().val === "{") {
             let d = 0, st = peek().line;
             while (p < toks.length) {
               const cur = eat();
+              if (!cur) break;
               if (cur.val === "{") d++;
               else if (cur.val === "}") { d--; if (d === 0) break; }
             }
@@ -405,8 +545,8 @@ fn score_batch_dyn(
           const loops = [...bodyText.matchAll(/for\s+([A-Za-z_]\w*)\s+in\s+([^.\n]+)\.\.([^\s{]+)/g)]
             .map(m => ({v: m[1], lo: m[2].trim(), hi: m[3].trim()}));
           const has2D = /for\s+[A-Za-z_]\w*\s+in[^{]+\{\s*for\s+[A-Za-z_]\w*\s+in/.test(bodyText);
-          fns.push({name: nameTok.val, attrs, params, ret, bodyText, isDyn, loops, has2D});
-        } else {
+          fns.push({name: nameTok.val, attrs, generics, params, ret, bodyText, isDyn, loops, has2D});
+        } else if (p < toks.length) {
           p++;
         }
       }
@@ -445,13 +585,17 @@ fn score_batch_dyn(
         }
         if (isCert) out.push(`// @certified(${isCert.args.join(", ")}) -> SHA-256 / Ed25519 + domain clamp + NaN guard`);
         if (attrNames.has("pure")) out.push("/* @pure: zero-io zero-alloc */");
+        if (attrNames.has("no_alloc")) out.push("/* @no_alloc: zero heap allocation enforced */");
+        if (attrNames.has("no_io")) out.push("/* @no_io: zero stdout/I/O enforced */");
+        if (attrNames.has("prop")) out.push("/* @prop: property-test target for xlc test / --check-props */");
         if (isKulischExact) out.push("/* @kulisch(\"exact\") -> xl_kulisch92_dot_f64 / xl_kulisch32_dot_f32 (0 ULP, 0 malloc) */");
 
         if (target === "c99" || target === "wasm") {
           const retC = C_MAP[fn.ret] || fn.ret;
           const sig = fn.params.map(pr => {
             const ct = C_MAP[pr.base] || pr.base;
-            return pr.dims.length ? `${ct} *${target === "c99" ? "restrict " : ""}${pr.name}` : `${ct} ${pr.name}`;
+            if (pr.dims.length) return `${ct} *${target === "c99" ? "restrict " : ""}${pr.name}`;
+            return pr.ptr ? `${ct} *${pr.name}` : `${ct} ${pr.name}`;
           }).join(", ") || "void";
           const q = isExport
             ? (target === "wasm" ? `__attribute__((export_name("xl_${fn.name}"))) ` : "XL_EXPORT ")
@@ -464,12 +608,13 @@ fn score_batch_dyn(
           }
           if (fn.bodyText.includes("valuation_rbf_")) out.push("    // 0-mul IEEE-754 valuation RBF prefilter");
           if (fn.bodyText.includes("add_m61") || fn.bodyText.includes("mul_m61")) out.push("    // Mersenne-61 F_{2^61-1} exact field op");
-          out.push("    /* ... lowered body ... */");
+          out.push("    /* body lowered by xlc compiler */");
           out.push("}\n");
         } else if (target === "cuda") {
           const sig = fn.params.map(pr => {
             const ct = C_MAP[pr.base] || pr.base;
-            return pr.dims.length ? `${ct} *__restrict__ ${pr.name}` : `${ct} ${pr.name}`;
+            if (pr.dims.length) return `${ct} *__restrict__ ${pr.name}`;
+            return pr.ptr ? `${ct} *${pr.name}` : `${ct} ${pr.name}`;
           }).join(", ") || "void";
           out.push(`extern "C" __global__ void xl_${fn.name}(${sig}) {`);
           if (fn.has2D && fn.loops.length >= 2) {
@@ -477,10 +622,12 @@ fn score_batch_dyn(
             out.push(`    // flattened 2D grid-stride over (${l0.v}, ${l1.v})`);
             out.push(`    const size_t _nr = (size_t)(${l0.hi}) - (size_t)(${l0.lo});`);
             out.push(`    const size_t _nc = (size_t)(${l1.hi}) - (size_t)(${l1.lo});`);
-            out.push("    if (_nc > 0u) for (size_t _g = blockIdx.x * blockDim.x + threadIdx.x; _g < _nr * _nc; _g += blockDim.x * gridDim.x) { ... }");
+            out.push("    if (_nc > 0u) for (size_t _g = blockIdx.x * blockDim.x + threadIdx.x; _g < _nr * _nc; _g += blockDim.x * gridDim.x) { /* body lowered by xlc compiler */ }");
           } else if (fn.loops.length) {
             const l = fn.loops[0];
-            out.push(`    for (size_t ${l.v} = ${l.lo} + blockIdx.x * blockDim.x + threadIdx.x; ${l.v} < ${l.hi}; ${l.v} += blockDim.x * gridDim.x) { ... }`);
+            out.push(`    for (size_t ${l.v} = ${l.lo} + blockIdx.x * blockDim.x + threadIdx.x; ${l.v} < ${l.hi}; ${l.v} += blockDim.x * gridDim.x) { /* body lowered by xlc compiler */ }`);
+          } else {
+            out.push("    /* body lowered by xlc compiler */");
           }
           out.push("}\n");
         } else {
@@ -498,13 +645,40 @@ fn score_batch_dyn(
           out.push(`fn xl_${fn.name}(@builtin(global_invocation_id) _gid: vec3<u32>, @builtin(local_invocation_id) _lid: vec3<u32>, @builtin(num_workgroups) _nwg: vec3<u32>) {`);
           if (fn.has2D && fn.loops.length >= 2) {
             out.push(`  // flattened 2D grid-stride (${fn.loops[0].v}, ${fn.loops[1].v})`);
+            out.push("  /* body lowered by xlc compiler */");
           } else if (fn.loops.length) {
-            out.push(`  for (var ${fn.loops[0].v}: u32 = u32(${fn.loops[0].lo}) + _gid.x; ${fn.loops[0].v} < u32(${fn.loops[0].hi}); ${fn.loops[0].v} = ${fn.loops[0].v} + 64u * _nwg.x) { ... }`);
+            out.push(`  for (var ${fn.loops[0].v}: u32 = u32(${fn.loops[0].lo}) + _gid.x; ${fn.loops[0].v} < u32(${fn.loops[0].hi}); ${fn.loops[0].v} = ${fn.loops[0].v} + 64u * _nwg.x) { /* body lowered by xlc compiler */ }`);
+          } else {
+            out.push("  /* body lowered by xlc compiler */");
           }
           out.push("}\n");
         }
       }
       return out.join("\n");
+    }
+
+    function encodeHash(text) {
+      const bytes = new TextEncoder().encode(text);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function decodeHash(hash) {
+      const m = /^#code=([A-Za-z0-9\-_]+)$/.exec(hash || "");
+      if (!m) return null;
+      try {
+        const b64 = m[1].replace(/-/g, "+").replace(/_/g, "/");
+        const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+        const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+        return new TextDecoder().decode(bytes);
+      } catch (_) {
+        return null;
+      }
+    }
+    function flashBtn(btn, label) {
+      const old = btn.textContent;
+      btn.textContent = label;
+      setTimeout(() => { btn.textContent = old; }, 1200);
     }
 
     const editor = document.getElementById("xl-editor");
@@ -540,29 +714,66 @@ fn score_batch_dyn(
         refreshStudio();
       });
     });
+    editor.addEventListener("keydown", ev => {
+      if (ev.key !== "Tab") return;
+      ev.preventDefault();
+      const s = editor.selectionStart, e = editor.selectionEnd;
+      if (ev.shiftKey && editor.value.slice(Math.max(0, s - 2), s) === "  ") {
+        editor.setRangeText("", s - 2, s, "end");
+      } else {
+        editor.setRangeText("  ", s, e, "end");
+      }
+      refreshStudio();
+    });
+    document.getElementById("btn-copy-xl").addEventListener("click", ev => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(editor.value).catch(() => {});
+      }
+      flashBtn(ev.currentTarget, "Copied!");
+    });
+    document.getElementById("btn-copy-preview").addEventListener("click", ev => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(preview.textContent).catch(() => {});
+      }
+      flashBtn(ev.currentTarget, "Copied!");
+    });
+    document.getElementById("btn-download-xl").addEventListener("click", () => {
+      const blob = new Blob([editor.value], {type: "text/plain;charset=utf-8"});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "kernel.xl";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+    document.getElementById("btn-share-xl").addEventListener("click", ev => {
+      const hash = "#code=" + encodeHash(editor.value);
+      history.replaceState(null, "", hash);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(location.href).catch(() => {});
+      }
+      flashBtn(ev.currentTarget, "Link copied!");
+    });
     editor.addEventListener("input", refreshStudio);
-    editor.value = PRESETS.dyn_axpy;
+    editor.value = decodeHash(location.hash) || PRESETS.dyn_axpy;
     refreshStudio();
 
     (async () => {
       const badge = document.getElementById("status-badge");
+      const sizeBadge = document.getElementById("size-badge");
       try {
-        let mod;
-        if (WebAssembly.instantiateStreaming) {
-          try {
-            mod = await WebAssembly.instantiateStreaming(fetch("./assets/xl_unified.wasm"), {});
-          } catch (_) {
-            const bytes = await (await fetch("./assets/xl_unified.wasm")).arrayBuffer();
-            mod = await WebAssembly.instantiate(bytes, {});
-          }
-        } else {
-          const bytes = await (await fetch("./assets/xl_unified.wasm")).arrayBuffer();
-          mod = await WebAssembly.instantiate(bytes, {});
-        }
+        const resp = await fetch("./assets/xl_unified.wasm");
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const bytes = await resp.arrayBuffer();
+        const mod = await WebAssembly.instantiate(bytes, {});
         const ex = mod.instance.exports;
         const exportsList = Object.keys(ex).filter(k => k.startsWith("xl_"));
-        badge.textContent = `READY (${exportsList.length} exports, 0 imports)`;
-        ["btn-kulisch", "btn-axpy", "btn-b243", "btn-packed"].forEach(id => {
+        const byteStr = bytes.byteLength.toLocaleString("en-US");
+        if (sizeBadge) sizeBadge.textContent = `wasm32 -msimd128 (${byteStr} B)`;
+        badge.textContent = `READY (${exportsList.length} exports, 0 imports, ${byteStr} B)`;
+        ["btn-kulisch", "btn-axpy", "btn-b243", "btn-packed", "btn-jewels"].forEach(id => {
           document.getElementById(id).disabled = false;
         });
 
@@ -635,6 +846,59 @@ fn score_batch_dyn(
           let maxD = 0; for (let i = 0; i < 64; i++) maxD = Math.max(maxD, Math.abs(fo[i] - f[i]));
           document.getElementById("out-packed").textContent =
             `INT4: 64 vals -> 32 B, diffs=${d4}/64\nBF16: max |rt - in| = ${maxD.toExponential(2)}  PASS`;
+        };
+
+        document.getElementById("btn-jewels").onclick = () => {
+          ex.xl_wasm_reset();
+          const ka = new Float64Array([1e308, Math.PI, -1e308, 0.0]);
+          const kb = new Float64Array([1.0, 1.0, 1.0, 0.0]);
+          let naive = 0.0;
+          for (let i = 0; i < 4; i++) naive += ka[i] * kb[i];
+          const pKA = ex.xl_wasm_alloc(4 * 8), pKB = ex.xl_wasm_alloc(4 * 8), pKO = ex.xl_wasm_alloc(8);
+          new Float64Array(ex.memory.buffer, pKA, 4).set(ka);
+          new Float64Array(ex.memory.buffer, pKB, 4).set(kb);
+          ex.xl_jewels_kulisch92_dot(pKA, pKB, pKO);
+          const k92 = new Float64Array(ex.memory.buffer, pKO, 1)[0];
+
+          const tau = Math.fround(0.05);
+          const rx = Float32Array.from({length: 64}, (_, i) => Math.fround((i - 32) * 0.15));
+          const pRX = ex.xl_wasm_alloc(64 * 4), pKeep = ex.xl_wasm_alloc(64 * 4);
+          new Float32Array(ex.memory.buffer, pRX, 64).set(rx);
+          ex.xl_jewels_rbf_prefilter(pRX, pKeep, tau);
+          const keep = new Int32Array(ex.memory.buffer, pKeep, 64);
+          let kept = 0, fn = 0;
+          for (let i = 0; i < 64; i++) {
+            if (keep[i] !== 0) kept++;
+            if (Math.exp(-rx[i] * rx[i]) >= tau && keep[i] === 0) fn++;
+          }
+
+          const matA = new BigInt64Array([
+            3n, -1n, 2n, 5n,
+            -4n, 7n, 0n, 2n,
+            1n, 6n, -3n, 4n,
+            8n, -2n, 5n, -1n
+          ]);
+          const vx = new BigInt64Array([2n, -3n, 4n, 1n]);
+          const vy = new BigInt64Array(4);
+          for (let r = 0; r < 4; r++) {
+            let s = 0n;
+            for (let c = 0; c < 4; c++) s += matA[r * 4 + c] * vx[c];
+            vy[r] = s;
+          }
+          const pY = ex.xl_wasm_alloc(4 * 8), pM = ex.xl_wasm_alloc(16 * 8), pX = ex.xl_wasm_alloc(4 * 8), pOk = ex.xl_wasm_alloc(4);
+          new BigInt64Array(ex.memory.buffer, pY, 4).set(vy);
+          new BigInt64Array(ex.memory.buffer, pM, 16).set(matA);
+          new BigInt64Array(ex.memory.buffer, pX, 4).set(vx);
+          ex.xl_jewels_m61_verify(pY, pM, pX, pOk);
+          const okClean = new Int32Array(ex.memory.buffer, pOk, 1)[0];
+          new BigInt64Array(ex.memory.buffer, pY, 4)[0] ^= 1n;
+          ex.xl_jewels_m61_verify(pY, pM, pX, pOk);
+          const okTamper = new Int32Array(ex.memory.buffer, pOk, 1)[0];
+
+          document.getElementById("out-jewels").textContent =
+            `Kulisch92: ${k92 === Math.PI ? "pi (EXACT)" : k92} vs JS ${naive}\n` +
+            `RBF tau=${tau}: kept=${kept}/64, pruned=${64 - kept}, FN=${fn} ${fn === 0 ? "0-FN PASS" : "FAIL"}\n` +
+            `M61 Freivalds: clean=${okClean}, 1-bit tamper=${okTamper} ${okClean === 1 && okTamper === 0 ? "CAUGHT" : "FAIL"}`;
         };
       } catch (err) {
         badge.textContent = "ERROR: " + err.message;

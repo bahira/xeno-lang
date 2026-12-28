@@ -15,6 +15,8 @@ on:
       - 'xlc_gpu.py'
       - 'xlc_core/**'
       - 'runtime/xl_runtime.h'
+      - 'lib/nn.xl'
+      - 'lib/quant.xl'
       - 'tests/unified_primitives.xl'
       - 'notebooks/t4_gpu_verify.py'
       - '.github/workflows/gpu-codegen.yml'
@@ -24,6 +26,8 @@ on:
       - 'xlc_gpu.py'
       - 'xlc_core/**'
       - 'runtime/xl_runtime.h'
+      - 'lib/nn.xl'
+      - 'lib/quant.xl'
       - 'tests/unified_primitives.xl'
       - 'notebooks/t4_gpu_verify.py'
   workflow_dispatch:
@@ -110,7 +114,35 @@ jobs:
               -gencode arch=compute_121,code=sm_121 \
               -gencode arch=compute_121,code=compute_121 \
               --ptxas-options=-v /tmp/v20_gpu.cu -o /tmp/v20_gpu.o 2>&1 | tee -a gpu_verify.log &&
+            cat > /tmp/v21_gpu.xl << 'EOF'
+          @export
+          fn v21_clamp_types(out_f64: f64[4], out_u64: u64[4], out_us: usize[4], a: f64[4], b: u64[4], c: usize[4]) -> void {
+            for i in 0..4 {
+              out_f64[i] = clamp(a[i], 0.0, 1.0)
+              out_u64[i] = clamp(b[i], u64(0), u64(10))
+              out_us[i] = clamp(c[i], usize(0), usize(10))
+            }
+          }
+          @export
+          fn v21_multi_red(out: f32[2], x: f32[128]) -> void {
+            let s: f32 = 0.0
+            for i in 0..128 { s += x[i] }
+            let m: f32 = -1e30
+            for i in 0..128 { if x[i] > m { m = x[i] } }
+            out[0] = s
+            out[1] = m
+          }
+          EOF
+            python3 xlc_gpu.py /tmp/v21_gpu.xl --target cuda --auto-2pass -o /tmp/v21_gpu.cu 2>&1 | tee -a gpu_verify.log &&
+            nvcc -c -O3 -std=c++17 \
+              -gencode arch=compute_75,code=sm_75 \
+              -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_90,code=sm_90 \
+              -gencode arch=compute_121,code=sm_121 \
+              -gencode arch=compute_121,code=compute_121 \
+              --ptxas-options=-v /tmp/v21_gpu.cu -o /tmp/v21_gpu.o 2>&1 | tee -a gpu_verify.log &&
             python3 xlc_gpu.py bench/kernels.xl --target cuda --skip-non-void -o /tmp/kernels_v20.cu 2>&1 | tee -a gpu_verify.log &&
+            python3 -c 's=open(\"/tmp/kernels_v20.cu\").read(); i=s.find(\"void xl_xeno_bf16_pack_unpack_f32(\"); assert i!=-1; assert \"single-thread fallback\" not in s[max(0,i-240):i+600]; print(\"xeno_bf16_pack_unpack_f32 CUDA parallel: PASS\")' 2>&1 | tee -a gpu_verify.log &&
             nvcc -c -O3 -std=c++17 \
               -gencode arch=compute_75,code=sm_75 \
               -gencode arch=compute_80,code=sm_80 \
@@ -118,7 +150,15 @@ jobs:
               -gencode arch=compute_121,code=sm_121 \
               -gencode arch=compute_121,code=compute_121 \
               --ptxas-options=-v /tmp/kernels_v20.cu -o /tmp/kernels_v20.o 2>&1 | tee -a gpu_verify.log &&
-            ls -lh /tmp/unified_primitives.o /tmp/xl_reduce2pass /tmp/fitq2_dp4a.o /tmp/v20_gpu.o /tmp/kernels_v20.o
+            python3 xlc_gpu.py lib/nn.xl --target cuda -o /tmp/lib_nn.cu 2>&1 | tee -a gpu_verify.log &&
+            nvcc -c -O3 -std=c++17 \
+              -gencode arch=compute_75,code=sm_75 \
+              -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_90,code=sm_90 \
+              -gencode arch=compute_121,code=sm_121 \
+              -gencode arch=compute_121,code=compute_121 \
+              --ptxas-options=-v /tmp/lib_nn.cu -o /tmp/lib_nn.o 2>&1 | tee -a gpu_verify.log &&
+            ls -lh /tmp/unified_primitives.o /tmp/xl_reduce2pass /tmp/fitq2_dp4a.o /tmp/v20_gpu.o /tmp/v21_gpu.o /tmp/kernels_v20.o /tmp/lib_nn.o
           "
       - name: Upload GPU codegen outputs
         if: always()
@@ -184,4 +224,20 @@ jobs:
           EOF
           python xlc_gpu.py /tmp/v20_wgsl.xl --target wgsl --auto-2pass -o /tmp/v20.wgsl
           naga /tmp/v20.wgsl
+          cat > /tmp/v21_wgsl_multired.xl << 'EOF'
+          @export
+          fn rsum(out: f32[1], x: f32[128]) -> void {
+            let s: f32 = 0.0
+            for i in 0..128 { s += x[i] }
+            out[0] = s
+          }
+          @export
+          fn rmax(out: f32[1], x: f32[128]) -> void {
+            let m: f32 = -1e30
+            for i in 0..128 { if x[i] > m { m = x[i] } }
+            out[0] = m
+          }
+          EOF
+          python xlc_gpu.py /tmp/v21_wgsl_multired.xl --target wgsl --auto-2pass -o /tmp/v21_multired.wgsl
+          naga /tmp/v21_multired.wgsl
           echo "WGSL naga validation: PASS"

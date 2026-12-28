@@ -1,25 +1,37 @@
-# Editor support (LSP)
+# Editor support (LSP & VS Code)
 
-`xl_lsp.py` is a Language Server Protocol server, also installed as the `xl-lsp` console command: editors get live
-diagnostics from the same parser and checker as a real build
-(`xlc.compile_source`). It speaks JSON-RPC over stdio, so it is
-editor-agnostic.
+`xl_lsp.py` is a Language Server Protocol server, also installed as the
+`xl-lsp` console command. It speaks JSON-RPC over stdio using the same parser
+and checker as `xlc` (`Parser.parse_all()` + `Checker.check_all()`), including
+multi-error syntax recovery (valid sibling functions retain `documentSymbol`
+and `hover` across syntax errors), transitive stdlib `lib/` import resolution
+with searched-paths diagnostics, unsaved buffer overlays, and per-version
+caching.
 
-What it does: full-text sync, diagnostics on open/change/save (one per
-compile error, with the span of the failing token), clears on close.
-Tested by `tests/test_lsp.py` (initialize -> clean file -> broken file ->
-close).
+## CLI flags
 
-## VS Code
+```bash
+xl-lsp --help
+xl-lsp --version
+```
 
-Without an extension, a `.vscode/settings.json` cannot start an LSP by
-itself; the two working options are:
+- Speaks LSP JSON-RPC over stdio (`positionEncoding: "utf-16"`, with full
+  codepoint <-> UTF-16 conversion for non-ASCII / emoji buffers).
+- Exits with code `1` if `exit` arrives before `shutdown` (LSP spec).
+- Returns JSON-RPC error `-32601` for unknown request methods with an `id`.
 
-1. Install the package with `pip install xl-lang`, then install a generic LSP
-   client extension (e.g. "LSP client" style extensions) and point it at:
-   - command: `xl-lsp`, args: `[]`, working dir: the project,
-   - language id `xl`, file extension `.xl`.
-2. Or use the diagnostics in the terminal: `python xlc.py file.xl -o file.c`.
+## VS Code (`editors/vscode/`)
+
+The repository ships a VS Code extension in
+[`editors/vscode/`](https://github.com/bahira/xeno-lang/blob/main/editors/vscode/README.md)
+with TextMate highlighting (`syntaxes/xl.tmLanguage.json` synced to `xlc.ATTRS`
+and `xlc.RESERVED_FNS`), `vscode-languageclient` lifecycle management, and
+packaging ignore rules (`.vscodeignore`).
+
+- **Commands**: `xl.check`, `xl.build`, `xl.run`, `xl.test`, `xl.facts`.
+- **Settings**: `xl.lsp.enabled`, `xl.compiler.command`, `xl.lsp.trace.server`.
+- **Generic fallback**: install `pip install xl-lang` and point any generic
+  LSP client at command `xl-lsp`, language id `xl`, extension `.xl`.
 
 ## Neovim (0.11+, built-in LSP)
 
@@ -33,15 +45,31 @@ vim.lsp.enable("xl")
 vim.filetype.add({ extension = { xl = "xl" } })
 ```
 
-## Protocol surface
+## Protocol surface (v2.0 + v2.1 + v2.2)
 
 | Method | Behaviour |
 |---|---|
-| `initialize` | capabilities: `textDocumentSync: 1` (full), serverInfo `xl_lsp` |
-| `textDocument/didOpen`, `didChange`, `didSave` | compile the buffer, publish diagnostics |
-| `textDocument/didClose` | clears the diagnostics |
-| `shutdown`, `exit` | clean stop |
+| `initialize` | stores `workspaceFolders`/`rootUri`, advertises `positionEncoding: "utf-16"`, `textDocumentSync: 1`, serverInfo `xl_lsp`, and all providers below |
+| `textDocument/didOpen`, `didChange`, `didSave` | overlays unsaved imports, runs `Parser.parse_all()` + `Checker.check_all()`, publishes diagnostics (UTF-16 ranges, imported-error line mapping, searched-paths import errors) |
+| `textDocument/didClose` | clears diagnostics and drops cached state |
+| `textDocument/hover` | docs for all 119 `xlc.RESERVED_FNS`, all 17 `xlc.ATTRS`, types, and user symbols (preserved across sibling syntax errors via `Parser.parse_all()`) |
+| `textDocument/completion` | keywords, builtins, in-scope enclosing-function params & locals, `@` attributes, and `.` fields on `struct`, generic `view1d`/`view2d`, and typed `view1d_*`/`view2d_*` |
+| `textDocument/definition` | identifier-token (`name_line`/`name_col`) jumps for top-level decls plus scoped params, locals, and struct fields |
+| `textDocument/documentSymbol` | outline entries pointing at identifier spans (preserved across sibling syntax errors) |
+| `textDocument/references` | finds declaration and references using scoped indexing |
+| `textDocument/prepareRename`, `rename` | validates identifier rename and emits workspace edits |
+| `textDocument/signatureHelp` | displays parameter signatures and active parameter index |
+| `textDocument/semanticTokens/full` | UTF-16 delta-encoded 5-tuples distinguishing decorators, params, locals, readonly consts, structs, fields, functions, and `defaultLibrary` builtins |
+| `textDocument/inlayHint` | inferred `: <type>` hints for unannotated `let` bindings and `param:` hints on calls with `>= 2` arguments |
+| `textDocument/foldingRange` | foldable `{ ... }` blocks (`region`), multiline `/* ... */` comments (`comment`), and contiguous `import` runs (`imports`) |
+| `workspace/symbol` | case-insensitive substring symbol lookup across open buffers and bounded workspace `.xl` files |
+| `textDocument/formatting` | delegates to `xlc_core.fmt.format_document` (same idempotent formatter as `xlc fmt`, preserving comments and strings) |
+| `textDocument/codeAction` | quick-fixes (e.g. `@no_alloc`, `@no_io`, `@pure` capability attribute suggestions) |
+| `shutdown`, `exit` | clean stop (`rc=0` after `shutdown`, `rc=1` without prior `shutdown`) |
 
-Not implemented yet: completion, hover, go-to-definition, formatting,
-incremental sync. The compiler already exposes the error spans they would
-need.
+Tested by `tests/test_lsp.py`, `tests/test_v21_lsp_vscode.py`, and
+`tests/test_v22_lsp_phase2.py` (protocol round-trips, UTF-16 emoji ranges and
+semantic token deltas, inlay hints, folding ranges, workspace symbols, local
+completion, `Parser.parse_all()` syntax-error resilience, `name_col` spans,
+unsaved imports, builtin and TextMate parity, and Node mock lifecycle checks
+for `extension.js`).

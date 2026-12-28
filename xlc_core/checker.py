@@ -99,8 +99,24 @@ def _propagate_num_type(e: Optional[Node], target: Type) -> None:
         return
     if isinstance(e, Cast):
         # Do not rewrite inside explicit f32(...) cast
-        if e.type.base == "f64" and e.expr.ty is not None and is_float(e.expr.ty) and isinstance(e.expr, (Num, Un, Bin, Ternary)):
+        if e.type.base == "f64" and e.expr.ty is not None and is_float(e.expr.ty) and isinstance(e.expr, (Num, Un, Bin, Ternary, Call)):
             _propagate_num_type(e.expr, target)
+        return
+    if isinstance(e, Call) and (e.name in MATH1 or e.name in MATH2 or e.name in MATH3 or e.name in SPEAR1 or e.name in SPEAR2):
+        if e.name == "clamp" and e.args:
+            if e.args[0].ty is None or is_float(e.args[0].ty):
+                _propagate_num_type(e.args[0], target)
+            if e.args[0].ty is not None and e.args[0].ty.base == "f64":
+                for a in e.args[1:]:
+                    if a.ty is None or is_float(a.ty):
+                        _propagate_num_type(a, target)
+                e.ty = Type("f64")
+            return
+        for a in e.args:
+            if a.ty is None or is_float(a.ty):
+                _propagate_num_type(a, target)
+        if any(a.ty is not None and a.ty.base == "f64" for a in e.args):
+            e.ty = Type("f64")
         return
 
 
@@ -133,6 +149,7 @@ class Checker:
         self.current_ret = Type("void")
         self.loop_depth = 0
         self.loop_vars: list[str] = []
+        self._pre_loop_envs: list[set[str]] = []
         self.dead: list[set[str]] = []
         self.ptr_alias: dict[str, str] = {}
         self.prov: dict[str, Any] = {}
@@ -184,15 +201,38 @@ class Checker:
             raise XLError(f"unknown constant {e.name!r}")
         if isinstance(e, Un):
             v = self.eval_const(e.expr, stack)
-            return {"-": lambda x: -x, "~": lambda x: ~x, "!": lambda x: not x}[e.op](v)
+            if e.op == "+":
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise XLError(f"operator {e.op!r} does not apply to this constant operand")
+                return +v
+            if e.op == "-":
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise XLError(f"operator {e.op!r} does not apply to this constant operand")
+                return -v
+            if e.op == "~":
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise XLError(f"operator {e.op!r} requires an integer constant operand")
+                return ~v
+            if e.op == "!":
+                return not v
+            raise XLError(f"operator {e.op!r} is not supported in a constant expression")
         if isinstance(e, Bin):
             a, b = self.eval_const(e.left, stack), self.eval_const(e.right, stack)
             if e.op in ("/", "%") and b == 0:
                 raise XLError("division by zero in a constant expression")
+            if e.op in ("<<", ">>"):
+                if isinstance(a, bool) or isinstance(b, bool) or not isinstance(a, int) or not isinstance(b, int):
+                    raise XLError(f"operator {e.op!r} requires integer constant operands")
+                if b < 0 or b >= 64:
+                    raise XLError(f"shift count {b} out of range (must be in 0..63)")
+                return a << b if e.op == "<<" else a >> b
+            if e.op in ("+", "-", "*", "/", "%", "&", "|", "^"):
+                if isinstance(a, bool) or isinstance(b, bool):
+                    raise XLError(f"operator {e.op!r} does not apply to bool constant operands")
             ops = {
                 "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
-                "/": lambda: a // b, "%": lambda: a % b,
-                "<<": lambda: a << b, ">>": lambda: a >> b,
+                "/": lambda: (a / b) if (isinstance(a, float) or isinstance(b, float)) else (a // b),
+                "%": lambda: a % b,
                 "&": lambda: a & b, "|": lambda: a | b, "^": lambda: a ^ b,
             }
             if e.op not in ops:
@@ -292,7 +332,30 @@ class Checker:
             if isinstance(d, ConstDecl):
                 self.cur_decl = d
                 try:
-                    self.const_types[d.name] = self.resolve(d.type_ref)
+                    ct = self.resolve(d.type_ref)
+                    self.const_types[d.name] = ct
+                    if d.name in self.consts:
+                        val = self.consts[d.name]
+                        if ct.is_array or ct.ptr or (not is_num(ct) and ct.base != "bool"):
+                            raise XLError(f"const {d.name}: unsupported constant type {ct}")
+                        if ct.base == "bool":
+                            if not isinstance(val, bool):
+                                raise XLError(f"const {d.name}: expected bool constant, got {val!r}")
+                        elif is_int(ct):
+                            if isinstance(val, bool) or not isinstance(val, int):
+                                raise XLError(f"const {d.name}: expected integer constant for {ct}, got {val!r}")
+                            if ct.base == "usize" or ct.base.startswith("u"):
+                                bits = {"u8": 8, "u16": 16, "u32": 32, "u64": 64, "usize": 64}[ct.base]
+                                if val < 0 or val >= (1 << bits):
+                                    raise XLError(f"const {d.name}: value {val} out of range for {ct}")
+                            else:
+                                bits = {"i8": 8, "i16": 16, "i32": 32, "i64": 64}[ct.base]
+                                lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+                                if val < lo or val > hi:
+                                    raise XLError(f"const {d.name}: value {val} out of range for {ct}")
+                        elif is_float(ct):
+                            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                                raise XLError(f"const {d.name}: expected numeric constant for {ct}, got {val!r}")
                 except XLError as ex:
                     self._handle_decl_error(ex, d)
 
@@ -597,10 +660,10 @@ class Checker:
                         d,
                     )
                 for pname, pt in params:
-                    if pt.is_array or pt.ptr or pt.base not in PROP_SCALAR_CTYPES:
+                    if pt.ptr or pt.base not in PROP_SCALAR_CTYPES:
                         self._handle_decl_error(
                             XLError(
-                                f"@prop function {d.name!r}: parameter {pname!r} must be a supported scalar, got {pt}",
+                                f"@prop function {d.name!r}: parameter {pname!r} must be a supported scalar or array, got {pt}",
                                 d.line, d.col, getattr(d, "file", None),
                             ),
                             d,
@@ -815,9 +878,11 @@ class Checker:
             inner[s.var] = Type("usize")
             self.loop_depth += 1
             self.loop_vars.append(s.var)
+            self._pre_loop_envs.append(set(env.keys()))
             try:
                 killed = self.check_block(s.body, inner, propagate_dead=True)
             finally:
+                self._pre_loop_envs.pop()
                 self.loop_vars.pop()
                 self.loop_depth -= 1
             if self.dead and killed:
@@ -828,9 +893,11 @@ class Checker:
             if c.is_array or is_str(c):
                 raise XLError("while condition must be a scalar")
             self.loop_depth += 1
+            self._pre_loop_envs.append(set(env.keys()))
             try:
                 killed = self.check_block(s.body, dict(env), propagate_dead=True)
             finally:
+                self._pre_loop_envs.pop()
                 self.loop_depth -= 1
             if self.dead and killed:
                 self.dead[-1].update(n for n in killed if n in env)
@@ -896,6 +963,8 @@ class Checker:
                 t = Type("f32")
             else:
                 val = int(e.raw, 0)
+                if val > 0xFFFFFFFFFFFFFFFF:
+                    raise XLError(f"integer literal {e.raw} exceeds u64 max (UINT64_MAX)")
                 if val > 0x7FFFFFFFFFFFFFFF:
                     t = Type("u64")
                 elif val > 0x7FFFFFFF or val < -0x80000000:
@@ -1064,10 +1133,10 @@ class Checker:
                 it = self.infer(ix, env)
                 if it.is_array or not is_int(it):
                     raise XLError("index must be an integer")
-                if isinstance(ix, Num) and isinstance(bt.dims[k], int):
-                    v = int(float(ix.raw)) if num_is_float(ix.raw) else int(ix.raw, 0)
-                    if v < 0 or v >= bt.dims[k]:
-                        raise XLError(f"index {v} out of bounds for dimension {bt.dims[k]}")
+                if isinstance(bt.dims[k], int):
+                    cv = self._try_const_int(ix)
+                    if cv is not None and (cv < 0 or cv >= bt.dims[k]):
+                        raise XLError(f"index {cv} out of bounds for dimension {bt.dims[k]}")
             t = Type(bt.base, bt.dims[len(e.indices):])
         elif isinstance(e, Slice):
             bt = self.infer(e.base, env)
@@ -1097,6 +1166,22 @@ class Checker:
             return v if isinstance(v, int) and not isinstance(v, bool) else None
         except XLError:
             return None
+
+    def _check_restrict_aliases(self, fn_name: str, arrays: list[tuple[str, Node]]) -> None:
+        for i in range(len(arrays)):
+            for j in range(i + 1, len(arrays)):
+                a, b = arrays[i][1], arrays[j][1]
+                sa, sb = slice_span(a, self.prov), slice_span(b, self.prov)
+                if sa is not None and sb is not None and sa[0] == sb[0]:
+                    aliasing = max(sa[1], sb[1]) < min(sa[2], sb[2])
+                else:
+                    ka, kb = lvalue_key(a), lvalue_key(b)
+                    aliasing = ka is not None and ka == kb
+                if aliasing:
+                    raise XLError(
+                        f"{fn_name}: {arrays[i][0]} and {arrays[j][0]} are "
+                        "restrict parameters but the same array is passed for both"
+                    )
 
     def infer_call(self, e: Call, env: dict[str, Type]) -> Type:
         n = len(e.args)
@@ -1138,20 +1223,7 @@ class Checker:
                 else:
                     if is_float(pt):
                         _propagate_num_type(arg, pt)
-            for i in range(len(arrays)):
-                for j in range(i + 1, len(arrays)):
-                    a, b = arrays[i][1], arrays[j][1]
-                    sa, sb = slice_span(a, self.prov), slice_span(b, self.prov)
-                    if sa is not None and sb is not None and sa[0] == sb[0]:
-                        aliasing = max(sa[1], sb[1]) < min(sa[2], sb[2])
-                    else:
-                        ka, kb = lvalue_key(a), lvalue_key(b)
-                        aliasing = ka is not None and ka == kb
-                    if aliasing:
-                        raise XLError(
-                            f"{e.name}: {arrays[i][0]} and {arrays[j][0]} are "
-                            "restrict parameters but the same array is passed for both"
-                        )
+            self._check_restrict_aliases(e.name, arrays)
             return ret
         if e.name in MATH1 or e.name in MATH2 or e.name in MATH3 or e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1 or e.name in FAST2:
             for a in e.args:
@@ -1565,7 +1637,13 @@ class Checker:
             if not is_heap_ptr(t):
                 raise XLError(f"free: expected a heap pointer from alloc, got {t}")
             if isinstance(e.args[0], Ident):
-                self._kill_var(e.args[0].name)
+                nm = e.args[0].name
+                if self._pre_loop_envs:
+                    root = self.ptr_alias.get(nm, nm)
+                    pre = self._pre_loop_envs[-1]
+                    if nm in pre or root in pre:
+                        raise XLError(f"free: cannot free pre-loop variable {nm!r} inside a loop (potential double-free)")
+                self._kill_var(nm)
             return Type("void")
         if e.name in STR_FNS:
             want = 2 if e.name in ("str_eq", "str_cmp", "str_concat") else 1
@@ -1583,7 +1661,13 @@ class Checker:
                 return Type("i32")
             if e.name == "str_free":
                 if isinstance(e.args[0], Ident):
-                    self._kill_var(e.args[0].name)
+                    nm = e.args[0].name
+                    if self._pre_loop_envs:
+                        root = self.ptr_alias.get(nm, nm)
+                        pre = self._pre_loop_envs[-1]
+                        if nm in pre or root in pre:
+                            raise XLError(f"str_free: cannot free pre-loop variable {nm!r} inside a loop (potential double-free)")
+                    self._kill_var(nm)
                 return Type("void")
             return Type("str")
         raise XLError(f"unknown function {e.name!r}")
@@ -1597,7 +1681,7 @@ class Checker:
         return s
 
     def _bind_generic(self, fn: Fn, pname: str, tr: TypeRef, at: Type, binds: dict[str, int]) -> None:
-        if tr.base != at.base or tr.ptr != at.ptr or len(tr.dims) != len(at.dims):
+        if tr.base != at.base or len(tr.dims) != len(at.dims) or (not tr.dims and tr.ptr != at.ptr) or (tr.dims and tr.ptr and not at.ptr):
             raise XLError(f"{fn.name}({pname}): expected {self._pattern_str(tr)}, got {at}")
         for k, dexpr in enumerate(tr.dims):
             d = at.dims[k]
@@ -1626,9 +1710,13 @@ class Checker:
         if len(e.args) != len(fn.params):
             raise XLError(f"{e.name}: expected {len(fn.params)} args, got {len(e.args)}")
         binds: dict[str, int] = {}
+        arrays: list[tuple[str, Node]] = []
         for arg, p in zip(e.args, fn.params):
             at = self.infer(arg, env)
             self._bind_generic(fn, p.name, p.type_ref, at, binds)
+            if p.type_ref.dims and at.is_array:
+                arrays.append((p.name, arg))
+        self._check_restrict_aliases(e.name, arrays)
         missing = [g for g in fn.generics if g not in binds]
         if missing:
             raise XLError(f"{e.name}: cannot infer shape parameter {missing[0]!r} from the arguments")
@@ -1674,18 +1762,25 @@ class Checker:
         if not force and key in self.checked_instances:
             return sig
         self.instantiating.append(key)
-        saved = (self.genv, self.current_ret, self.loop_depth, list(self.loop_vars), dict(self.ptr_alias))
+        saved = (
+            self.genv, self.current_ret, self.loop_depth,
+            list(self.loop_vars), list(self._pre_loop_envs), dict(self.ptr_alias),
+        )
         self.genv = dict(binds)
         self.current_ret = sig[1]
         self.loop_depth = 0
         self.loop_vars = []
+        self._pre_loop_envs = []
         self.ptr_alias = {}
         try:
             self.check_block(fn.body, {n: t for n, t in sig[0]})
             if sig[1].base != "void" and not self.returns(fn.body):
                 raise XLError(f"{fn.name}: missing return of {sig[1]}")
         finally:
-            self.genv, self.current_ret, self.loop_depth, self.loop_vars, self.ptr_alias = saved
+            (
+                self.genv, self.current_ret, self.loop_depth,
+                self.loop_vars, self._pre_loop_envs, self.ptr_alias,
+            ) = saved
             self.instantiating.pop()
         self.checked_instances.add(key)
         return sig

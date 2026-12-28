@@ -6,6 +6,8 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import os
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -13,63 +15,174 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .ast_nodes import Import, XLError
-from .bindings import build_artifacts
+from .bindings import _detect_cc, build_artifacts
 from .cli import VERSION
 from .lexer import lex
 from .parser import Parser
-from .paths import default_c_flags, find_lib_dir
+from .paths import default_c_flags, find_lib_dir, find_runtime_dir
 
 _MEM_CACHE: dict[str, Any] = {}
-_FN_CACHE: dict[tuple[str, str], Callable[..., Any]] = {}
+
+
+def _sha256_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _compiler_fingerprint(cc: Optional[str]) -> list[Any]:
+    compiler = _detect_cc(cc)
+    resolved = shutil.which(compiler) or compiler
+    real = os.path.realpath(resolved)
+    try:
+        st = os.stat(real)
+        return [real, st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [real, -1, -1]
+
+
+def _as_xl_path(source_or_fn: Any) -> Optional[Path]:
+    if isinstance(source_or_fn, os.PathLike):
+        return Path(source_or_fn)
+    if (
+        isinstance(source_or_fn, str)
+        and "\n" not in source_or_fn
+        and "\r" not in source_or_fn
+        and source_or_fn.endswith(".xl")
+        and Path(source_or_fn).is_file()
+    ):
+        return Path(source_or_fn)
+    return None
+
+
+def _resolve_program_and_imports(
+    source: str,
+    *,
+    include_dirs: Optional[list[str]],
+    xl_path: Optional[Path] = None,
+) -> tuple[Any, list[tuple[str, str]]]:
+    label = str(xl_path) if xl_path is not None else "<jit>"
+    try:
+        parsed = Parser(lex(source), file=label).parse()
+    except XLError as ex:
+        if ex.file is None:
+            ex.file = label
+        raise
+    if not any(isinstance(d, Import) for d in parsed.decls):
+        for d in parsed.decls:
+            d.file = label
+        return parsed, []
+    import xlc
+
+    sources: dict[str, str] = {}
+    inc = [str(d) for d in (include_dirs or [])]
+    lib_d = str(find_lib_dir())
+    if lib_d not in inc:
+        inc.append(lib_d)
+
+    if xl_path is not None:
+        prog = xlc.load_modules(str(xl_path), sources, include_dirs=inc)
+        root_abs = os.path.abspath(str(xl_path))
+    else:
+        with tempfile.TemporaryDirectory(prefix="xl_jit_resolve_") as resolve_tmp:
+            probe_xl = Path(resolve_tmp) / "_jit_probe.xl"
+            probe_xl.write_text(source, encoding="utf-8")
+            prog = xlc.load_modules(str(probe_xl), sources, include_dirs=inc)
+            root_abs = os.path.abspath(str(probe_xl))
+
+    dep_hashes = sorted(
+        (os.path.abspath(p), hashlib.sha256(s.encode("utf-8")).hexdigest())
+        for p, s in sources.items()
+        if os.path.abspath(p) != root_abs
+    )
+    return prog, dep_hashes
 
 
 def _cache_key(
     source: str,
     *,
+    dep_hashes: list[tuple[str, str]],
     certs: Optional[list[dict[str, Any]]],
+    expected_pubkey: Optional[str],
+    require_signature: bool,
     bounds_check: bool,
     line_directives: bool,
     cc: Optional[str],
     cflags: Optional[list[str]],
     include_dirs: Optional[list[str]],
+    source_path: Optional[str] = None,
 ) -> str:
     h = hashlib.sha256()
-    payload = {
+    rt_hash = _sha256_file(find_runtime_dir() / "xl_runtime.h")
+    cert_meta = sorted(
+        json.dumps(c, sort_keys=True, separators=(",", ":"))
+        for c in (certs or [])
+    )
+    payload: dict[str, Any] = {
         "version": VERSION,
         "source": source,
+        "deps": dep_hashes,
+        "runtime_h_sha256": rt_hash,
         "bounds_check": bool(bounds_check),
         "line_directives": bool(line_directives),
-        "cc": cc or "",
+        "cc": _compiler_fingerprint(cc),
         "cflags": list(cflags) if cflags is not None else default_c_flags(),
-        "include_dirs": [str(d) for d in (include_dirs or [])],
-        "certs": [c.get("sha256", "") for c in (certs or [])],
+        "include_dirs": [os.path.abspath(str(d)) for d in (include_dirs or [])],
+        "certs": cert_meta,
+        "expected_pubkey": expected_pubkey or "",
+        "require_signature": bool(require_signature),
     }
+    if source_path is not None and line_directives:
+        payload["source_path"] = source_path
     h.update(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     return h.hexdigest()[:16]
 
 
 def compile_and_load(
-    source: str,
+    source: str | os.PathLike[str],
     *,
     include_dirs: Optional[list[str]] = None,
     certs: Optional[list[dict[str, Any]]] = None,
+    expected_pubkey: Optional[str] = None,
+    require_signature: bool = False,
     bounds_check: bool = False,
     line_directives: bool = False,
     cc: Optional[str] = None,
     cflags: Optional[list[str]] = None,
     cache_dir: Optional[str | Path] = None,
 ) -> Any:
-    """Compile inline XL source to a shared library + ctypes wrapper and return the imported module."""
+    """Compile inline XL source or a .xl file to a shared library + ctypes wrapper and return the module."""
+    xl_file = _as_xl_path(source)
+    if xl_file is not None:
+        real_path = xl_file.resolve()
+        source_text = real_path.read_text(encoding="utf-8")
+        prog, dep_hashes = _resolve_program_and_imports(
+            source_text, include_dirs=include_dirs, xl_path=real_path
+        )
+        source_path_str: Optional[str] = str(real_path)
+    else:
+        source_text = str(source)
+        prog, dep_hashes = _resolve_program_and_imports(
+            source_text, include_dirs=include_dirs, xl_path=None
+        )
+        source_path_str = None
+
     key = _cache_key(
-        source,
+        source_text,
+        dep_hashes=dep_hashes,
         certs=certs,
+        expected_pubkey=expected_pubkey,
+        require_signature=require_signature,
         bounds_check=bounds_check,
         line_directives=line_directives,
         cc=cc,
         cflags=cflags,
         include_dirs=include_dirs,
+        source_path=source_path_str,
     )
     base_dir = Path(cache_dir) if cache_dir is not None else (Path(tempfile.gettempdir()) / "xl_jit_cache")
+    base_dir.mkdir(parents=True, exist_ok=True)
     mod_dir = base_dir / key
     mod_name = f"_xl_jit_{key}"
     py_path = mod_dir / f"{mod_name}.py"
@@ -79,35 +192,35 @@ def compile_and_load(
         return _MEM_CACHE[cache_id]
 
     if not py_path.is_file():
-        mod_dir.mkdir(parents=True, exist_ok=True)
-        xl_path = mod_dir / f"{mod_name}.xl"
-        xl_path.write_text(source, encoding="utf-8")
-        # Resolve imports via xlc.load_modules when imports are present
-        parsed = Parser(lex(source), file=str(xl_path)).parse()
-        if any(isinstance(d, Import) for d in parsed.decls):
-            import xlc
-            sources: dict[str, str] = {}
-            inc = [str(d) for d in (include_dirs or [])]
-            lib_d = str(find_lib_dir())
-            if lib_d not in inc:
-                inc.append(lib_d)
-            prog = xlc.load_modules(str(xl_path), sources, include_dirs=inc)
-        else:
-            for d in parsed.decls:
-                d.file = str(xl_path)
-            prog = parsed
-        build_artifacts(
-            prog,
-            str(xl_path),
-            "python",
-            str(mod_dir),
-            certs=certs,
-            require_certs=True,
-            bounds_check=bounds_check,
-            line_directives=line_directives,
-            cc=cc,
-            cflags=cflags,
-        )
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=str(base_dir)))
+        try:
+            artifact_xl = tmp_dir / f"{mod_name}.xl"
+            if source_path_str is None:
+                artifact_xl.write_text(source_text, encoding="utf-8")
+            build_artifacts(
+                prog,
+                str(artifact_xl),
+                "python",
+                str(tmp_dir),
+                certs=certs,
+                require_certs=True,
+                expected_pubkey=expected_pubkey,
+                require_signature=require_signature,
+                bounds_check=bounds_check,
+                line_directives=line_directives,
+                cc=cc,
+                cflags=cflags,
+            )
+            try:
+                os.replace(tmp_dir, mod_dir)
+            except OSError:
+                if py_path.is_file():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                else:
+                    raise
+        except BaseException:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
 
     spec = importlib.util.spec_from_file_location(mod_name, py_path)
     if spec is None or spec.loader is None:
@@ -125,16 +238,19 @@ def jit(
     fn: Optional[str] = None,
     include_dirs: Optional[list[str]] = None,
     certs: Optional[list[dict[str, Any]]] = None,
+    expected_pubkey: Optional[str] = None,
+    require_signature: bool = False,
     bounds_check: bool = False,
     line_directives: bool = False,
     cc: Optional[str] = None,
     cflags: Optional[list[str]] = None,
     cache_dir: Optional[str | Path] = None,
 ) -> Any:
-    """Compile inline XL source or decorate a Python function whose docstring holds XL source.
+    """Compile inline XL source, a .xl file path, or decorate a Python function whose docstring holds XL source.
 
     Usage:
       mod = xlc.jit(src)
+      mod = xlc.jit(Path("kernels.xl"))
       saxpy = xlc.jit(src, fn="saxpy")
 
       @xlc.jit
@@ -149,6 +265,8 @@ def jit(
     opts = dict(
         include_dirs=include_dirs,
         certs=certs,
+        expected_pubkey=expected_pubkey,
+        require_signature=require_signature,
         bounds_check=bounds_check,
         line_directives=line_directives,
         cc=cc,
@@ -156,7 +274,7 @@ def jit(
         cache_dir=cache_dir,
     )
 
-    if isinstance(source_or_fn, str):
+    if _as_xl_path(source_or_fn) is not None or isinstance(source_or_fn, str):
         mod = compile_and_load(source_or_fn, **opts)
         if fn is not None:
             if not hasattr(mod, fn):
@@ -189,4 +307,4 @@ def jit(
         return _decorate(source_or_fn)
     if source_or_fn is None:
         return _decorate
-    raise TypeError(f"xlc.jit expected XL source str or callable, got {type(source_or_fn).__name__}")
+    raise TypeError(f"xlc.jit expected XL source str, path, or callable, got {type(source_or_fn).__name__}")

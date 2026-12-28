@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import inspect
 import json
 import os
 import shlex
@@ -11,27 +13,27 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .ast_nodes import Import, Program, XLError
-from .bindings import build_artifacts, run_xl_program
+from .ast_nodes import Program, XLError
+from .bench import bench_xl_program, parse_dim_specs
+from .bindings import _detect_cc, build_artifacts, run_xl_program
 from .certs import cert_verification_mode, load_and_verify_cert, sign_cert_payload
 from .checker import Checker
 from .codegen_c import (
-    Codegen,
-    WasmCodegen,
     _checker_only_facts,
     compile_wasm_program,
     generate_with_facts,
-    manifest_entries,
     validate_program_certs,
 )
-from .ed25519 import keygen, public_key_from_seed
+from .ed25519 import keygen
+from .facts import attach_facts_metadata
+from .fmt import diff_document, format_document
 from .paths import default_c_flags, default_simd_flags, find_lib_dir, find_runtime_dir
 from .propcheck import check_xl_properties
 from .superspear import lower_superspear_to_xl
 from .wasm import has_wasm_toolchain
 
-VERSION = "2.0.0"
-SUBCOMMANDS = {"build", "run", "check", "cert", "info"}
+VERSION = "2.1.0"
+SUBCOMMANDS = {"build", "run", "check", "test", "cert", "info", "fmt", "bench"}
 
 
 def render_error(ex: XLError, src: Optional[str], name: Optional[str] = None) -> str:
@@ -45,12 +47,54 @@ def render_error(ex: XLError, src: Optional[str], name: Optional[str] = None) ->
     return f"xlc: error: {where}: {ex.msg}\n  {text}\n  {' ' * (col - 1)}^"
 
 
-def _format_exc(ex: XLError, sources: dict[str, str]) -> str:
+def _format_exc(ex: XLError, sources: dict[str, str], *, always_show_file: bool = False) -> str:
     src = sources.get(ex.file) if ex.file else None
     if src is None and sources:
         src = next(iter(sources.values()))
-    name = os.path.basename(ex.file) if ex.file and len(sources) > 1 else None
+    name = os.path.basename(ex.file) if ex.file and (always_show_file or len(sources) > 1) else None
     return render_error(ex, src, name)
+
+
+def _compile_gpu_source_compat(
+    xlc_gpu_mod: Any,
+    *,
+    include_dirs: list[str],
+    **kwargs: Any,
+) -> tuple[str, list[dict[str, Any]]]:
+    if "include_dirs" in inspect.signature(xlc_gpu_mod.compile_gpu_source).parameters:
+        kwargs["include_dirs"] = include_dirs
+    return xlc_gpu_mod.compile_gpu_source(**kwargs)
+
+
+def _enrich_facts(
+    report: dict[str, Any],
+    *,
+    input_path: str,
+    sources: dict[str, str],
+    bounds_check: bool,
+    cflags: list[str],
+    certs: Optional[list[dict[str, Any]]],
+) -> dict[str, Any]:
+    root_abs = os.path.abspath(input_path)
+    src_text = sources.get(input_path)
+    if src_text is None:
+        for p, s in sources.items():
+            if os.path.abspath(p) == root_abs:
+                src_text = s
+                break
+    src_sha = hashlib.sha256(src_text.encode("utf-8")).hexdigest() if src_text is not None else None
+    mod_shas = {
+        os.path.abspath(p): hashlib.sha256(s.encode("utf-8")).hexdigest()
+        for p, s in sources.items()
+    }
+    return attach_facts_metadata(
+        report,
+        source_sha256=src_sha,
+        module_sha256s=mod_shas or None,
+        bounds_check=bounds_check,
+        cflags=cflags,
+        certs=certs or [],
+    )
 
 
 def _load_certs(
@@ -148,29 +192,176 @@ def _cmd_cert(args: argparse.Namespace) -> int:
     raise XLError(f"unknown cert subcommand: {args.cert_cmd}")
 
 
-def _cmd_check(args: argparse.Namespace, load_modules: Callable[..., Program]) -> int:
-    sources: dict[str, str] = {}
+def _print_prop_report(prop_report: dict[str, Any]) -> int:
+    print(
+        f"xlc: propcheck {prop_report['status']} "
+        f"({prop_report['passed_props']}/{prop_report['total_props']} passed, "
+        f"runs={prop_report['runs']}, seed={prop_report['seed']})"
+    )
+    for r in prop_report["results"]:
+        if r["status"] != "PASS":
+            print(
+                f"  FAIL {r['name']}: minimal={r['minimal_counterexample']} "
+                f"(from {r['initial_counterexample']} in {r['shrink_steps']} shrink steps, "
+                f"replay={r['replay_reproduces']}, --prop-seed {r['seed']})",
+                file=sys.stderr,
+            )
+    return 0 if prop_report["status"] == "PASS" else 1
+
+
+def _cmd_fmt(args: argparse.Namespace) -> int:
+    if args.indent <= 0:
+        raise XLError(f"xlc fmt: --indent must be >= 1, got {args.indent}")
+    if args.check and args.write:
+        raise XLError("xlc fmt: --check and --write cannot be used together")
+    targets = list(args.files) if args.files else ["-"]
+    expanded: list[str] = []
+    for t in targets:
+        if t == "-":
+            expanded.append("-")
+            continue
+        p = Path(t)
+        if p.is_dir():
+            expanded.extend(str(f) for f in sorted(p.rglob("*.xl")))
+        else:
+            expanded.append(t)
+
+    any_diff = False
+    for target in expanded:
+        if target == "-":
+            orig = sys.stdin.read()
+            formatted = format_document(orig, indent_size=args.indent)
+            changed = formatted != orig
+            if changed:
+                any_diff = True
+            if args.diff:
+                d = diff_document(orig, formatted, path="<stdin>")
+                if d:
+                    sys.stdout.write(d)
+            if args.check:
+                if changed:
+                    print("xlc fmt: <stdin>: needs formatting", file=sys.stderr)
+            elif not args.diff:
+                sys.stdout.write(formatted)
+            continue
+
+        p = Path(target)
+        orig = p.read_text(encoding="utf-8")
+        formatted = format_document(orig, indent_size=args.indent)
+        changed = formatted != orig
+        if changed:
+            any_diff = True
+        if args.diff:
+            d = diff_document(orig, formatted, path=target)
+            if d:
+                sys.stdout.write(d)
+        if args.check:
+            if changed:
+                print(f"xlc fmt: {target}: needs formatting", file=sys.stderr)
+        elif args.write:
+            if changed:
+                p.write_text(formatted, encoding="utf-8")
+        elif not args.diff:
+            sys.stdout.write(formatted)
+
+    if args.check and any_diff:
+        return 1
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
     inc = _resolve_include_dirs(args.include_dir)
-    prog = load_modules(args.input, sources, include_dirs=inc)
+    pub = _read_pubkey_arg(args.cert_pubkey)
+    vcerts = _load_certs(
+        args.cert_json,
+        expected_pubkey=pub,
+        require_signature=args.require_cert_sig,
+    )
+    dims = parse_dim_specs(args.dim)
+    cflags = shlex.split(args.cflags) if args.cflags else None
+    rep = bench_xl_program(
+        args.input,
+        fn_name=args.fn,
+        dims=dims,
+        warmup=args.warmup,
+        iters=args.iters,
+        include_dirs=inc,
+        certs=vcerts or None,
+        expected_pubkey=pub,
+        require_signature=args.require_cert_sig,
+        bounds_check=args.bounds_check,
+        cc=args.cc,
+        cflags=cflags,
+        json_out=args.json_out,
+    )
+    dim_str = ", ".join(f"{k}={v}" for k, v in rep["dims"].items())
+    dim_part = f" ({dim_str})" if dim_str else ""
+    simd = rep["simd"]
+    print(
+        f"xlc bench: {rep['function']}{dim_part} "
+        f"min={rep['min_ns']:.1f}ns median={rep['median_ns']:.1f}ns p95={rep['p95_ns']:.1f}ns "
+        f"bw={rep['gb_per_s']:.2f}GB/s "
+        f"simd={simd['vectorized_loops']}/{simd['total_for_loops']} vectorized"
+    )
+    return 0
+
+
+def _cmd_check(
+    args: argparse.Namespace,
+    load_modules: Callable[..., Program],
+    sources: dict[str, str],
+) -> int:
+    inc = _resolve_include_dirs(args.include_dir)
+    parse_errs: list[XLError] = []
+    if "parse_errors" in inspect.signature(load_modules).parameters:
+        prog = load_modules(args.input, sources, include_dirs=inc, parse_errors=parse_errs)
+    else:
+        prog = load_modules(args.input, sources, include_dirs=inc)
     ck = Checker(prog)
-    errs = ck.check_all()
+    type_errs = ck.check_all()
+    errs = sorted(
+        [*parse_errs, *type_errs],
+        key=lambda e: (e.file or "", e.line or 0, e.col or 0),
+    )
     if errs:
         for ex in errs:
-            print(_format_exc(ex, sources), file=sys.stderr)
+            print(_format_exc(ex, sources, always_show_file=True), file=sys.stderr)
         return 1
-    if args.cert_json:
-        pub = _read_pubkey_arg(args.cert_pubkey)
-        vcerts = _load_certs(
-            args.cert_json,
-            expected_pubkey=pub,
-            require_signature=args.require_cert_sig,
-        )
+    pub = _read_pubkey_arg(args.cert_pubkey)
+    vcerts = _load_certs(
+        args.cert_json,
+        expected_pubkey=pub,
+        require_signature=args.require_cert_sig,
+    )
+    if args.cert_json or args.facts:
         validate_program_certs(
             ck, vcerts,
             require_if_used=True,
             expected_pubkey=pub,
             require_signature=args.require_cert_sig,
         )
+    if args.facts:
+        _, _, facts_report = generate_with_facts(
+            prog,
+            target="c",
+            certs=vcerts or None,
+            require_certs=True,
+            expected_pubkey=pub,
+            require_signature=args.require_cert_sig,
+            bounds_check=args.bounds_check,
+            source_name=os.path.basename(args.input),
+            compiler_version=VERSION,
+        )
+        facts_report = _enrich_facts(
+            facts_report,
+            input_path=args.input,
+            sources=sources,
+            bounds_check=args.bounds_check,
+            cflags=default_c_flags(),
+            certs=vcerts or None,
+        )
+        with open(args.facts, "w", encoding="utf-8") as ff:
+            json.dump(facts_report, ff, indent=2)
     print(f"xlc check: {args.input}: OK ({len(ck.fns)} functions)")
     return 0
 
@@ -183,8 +374,11 @@ def _read_pubkey_arg(val: Optional[str]) -> Optional[str]:
     return val.strip()
 
 
-def _cmd_build(args: argparse.Namespace, load_modules: Callable[..., Program]) -> int:
-    sources: dict[str, str] = {}
+def _cmd_build(
+    args: argparse.Namespace,
+    load_modules: Callable[..., Program],
+    sources: dict[str, str],
+) -> int:
     inc = _resolve_include_dirs(args.include_dir)
     prog = load_modules(args.input, sources, include_dirs=inc)
     pub = _read_pubkey_arg(args.cert_pubkey)
@@ -208,6 +402,30 @@ def _cmd_build(args: argparse.Namespace, load_modules: Callable[..., Program]) -
         cc=args.cc,
         cflags=cflags,
     )
+    if args.facts:
+        facts_target = "wasm" if args.target == "js" else "c"
+        _, _, facts_report = generate_with_facts(
+            prog,
+            target=facts_target,
+            certs=vcerts or None,
+            require_certs=True,
+            expected_pubkey=pub,
+            require_signature=args.require_cert_sig,
+            bounds_check=args.bounds_check,
+            line_directives=args.line_directives,
+            source_name=os.path.basename(args.input),
+            compiler_version=VERSION,
+        )
+        facts_report = _enrich_facts(
+            facts_report,
+            input_path=args.input,
+            sources=sources,
+            bounds_check=args.bounds_check,
+            cflags=list(cflags) if cflags is not None else default_c_flags(),
+            certs=vcerts or None,
+        )
+        with open(args.facts, "w", encoding="utf-8") as ff:
+            json.dump(facts_report, ff, indent=2)
     skipped = res.get("skipped_exports") or []
     if skipped:
         summary = ", ".join(f"{s['name']} ({s['reason']})" for s in skipped)
@@ -216,8 +434,11 @@ def _cmd_build(args: argparse.Namespace, load_modules: Callable[..., Program]) -
     return 0
 
 
-def _cmd_run(args: argparse.Namespace, load_modules: Callable[..., Program]) -> int:
-    sources: dict[str, str] = {}
+def _cmd_run(
+    args: argparse.Namespace,
+    load_modules: Callable[..., Program],
+    sources: dict[str, str],
+) -> int:
     inc = _resolve_include_dirs(args.include_dir)
     prog = load_modules(args.input, sources, include_dirs=inc)
     pub = _read_pubkey_arg(args.cert_pubkey)
@@ -243,6 +464,40 @@ def _cmd_run(args: argparse.Namespace, load_modules: Callable[..., Program]) -> 
         cc=args.cc,
         cflags=cflags,
     )
+
+
+def _cmd_test(args: argparse.Namespace, sources: dict[str, str]) -> int:
+    import xlc as xlc_mod
+
+    inc = _resolve_include_dirs(args.include_dir)
+    pub = _read_pubkey_arg(args.cert_pubkey)
+    vcerts = _load_certs(
+        args.cert_json,
+        expected_pubkey=pub,
+        require_signature=args.require_cert_sig,
+    )
+    cflags = shlex.split(args.cflags) if args.cflags else default_simd_flags()
+    prop_report = check_xl_properties(
+        xlc_mod,
+        args.input,
+        is_path=True,
+        runs=args.prop_runs,
+        seed=args.prop_seed,
+        include_dirs=inc,
+        certs=vcerts or None,
+        expected_pubkey=pub,
+        require_signature=args.require_cert_sig,
+        bounds_check=args.bounds_check,
+        cc=_detect_cc(args.cc),
+        cflags=cflags,
+        runtime_dir=str(find_runtime_dir()),
+        include_special_floats=args.prop_special_floats,
+        sources=sources,
+    )
+    if args.prop_json:
+        with open(args.prop_json, "w", encoding="utf-8") as pf:
+            json.dump(prop_report, pf, indent=2)
+    return _print_prop_report(prop_report)
 
 
 def _run_legacy(
@@ -284,9 +539,11 @@ def _run_legacy(
                     help="number of stratified random trials per @prop function (default: 200)")
     ap.add_argument("--prop-seed", type=int, default=20261228,
                     help="deterministic seed for --check-props (default: 20261228)")
+    ap.add_argument("--prop-special-floats", action="store_true",
+                    help="include inf, -inf, and NaN in @prop float boundary trials")
     ap.add_argument("--prop-json", help="write signed xlc.propcheck.v1 JSON receipt to this path")
     args = ap.parse_args(argv)
-    if not args.check_props and not args.output:
+    if not args.check_props and not args.facts and not args.output:
         ap.error("the following arguments are required: -o/--output")
     sources: dict[str, str] = {}
     tmp_dir_obj = None
@@ -395,7 +652,9 @@ def _run_legacy(
                     expected_pubkey=pub,
                     require_signature=args.require_cert_sig,
                 )
-                code, manifest = xlc_gpu.compile_gpu_source(
+                code, manifest = _compile_gpu_source_compat(
+                    xlc_gpu,
+                    include_dirs=inc,
                     target=args.target, host=args.host, cuda_graph=args.cuda_graph,
                     path=input_path, certs=certs_arg,
                 )
@@ -429,7 +688,9 @@ def _run_legacy(
                     expected_pubkey=pub, require_signature=args.require_cert_sig,
                     bounds_check=args.bounds_check,
                 )
-                cu_code, cu_man = xlc_gpu.compile_gpu_source(
+                cu_code, cu_man = _compile_gpu_source_compat(
+                    xlc_gpu,
+                    include_dirs=inc,
                     target="cuda", host=args.host, cuda_graph=args.cuda_graph,
                     path=input_path, certs=certs_arg,
                 )
@@ -441,7 +702,9 @@ def _run_legacy(
                     f.write(cu_code)
                 manifest = {"c": c_man, "wasm": w_man, "cuda": cu_man}
                 try:
-                    wgsl_code, wgsl_man = xlc_gpu.compile_gpu_source(
+                    wgsl_code, wgsl_man = _compile_gpu_source_compat(
+                        xlc_gpu,
+                        include_dirs=inc,
                         target="wgsl", path=input_path, certs=certs_arg,
                     )
                     with open(os.path.join(args.output, f"{stem}.wgsl"), "w", encoding="utf-8") as f:
@@ -449,22 +712,47 @@ def _run_legacy(
                     manifest["wgsl"] = wgsl_man
                 except (XLError, xlc_gpu.xlc.XLError) as wx:
                     manifest["wgsl_error"] = wx.msg
+                    print(f"xlc: warning: wgsl target skipped ({wx.msg})", file=sys.stderr)
             if args.manifest:
                 with open(args.manifest, "w", encoding="utf-8") as f:
                     json.dump(manifest, f, indent=2)
         elif args.facts or args.manifest:
-            _, manifest, facts_report = generate_with_facts(
-                prog, target=args.target if args.target in ("c", "wasm") else "c",
-                certs=certs_arg, require_certs=True,
-                expected_pubkey=pub, require_signature=args.require_cert_sig,
-                bounds_check=args.bounds_check, line_directives=args.line_directives,
-                source_name=src_label, compiler_version=VERSION,
-            )
-            if args.manifest:
-                with open(args.manifest, "w", encoding="utf-8") as f:
-                    json.dump(manifest, f, indent=2)
+            if args.target in ("cuda", "wgsl"):
+                if args.manifest:
+                    raise XLError(f"--manifest without -o is not supported for target={args.target}")
+                ck_tmp = Checker(prog)
+                ck_tmp.check()
+                validate_program_certs(
+                    ck_tmp, certs_arg,
+                    require_if_used=True,
+                    expected_pubkey=pub,
+                    require_signature=args.require_cert_sig,
+                )
+                facts_report = _checker_only_facts(
+                    prog, ck_tmp, target=args.target, source_name=src_label,
+                    compiler_version=VERSION,
+                )
+            else:
+                _, manifest, facts_report = generate_with_facts(
+                    prog, target=args.target if args.target in ("c", "wasm") else "c",
+                    certs=certs_arg, require_certs=True,
+                    expected_pubkey=pub, require_signature=args.require_cert_sig,
+                    bounds_check=args.bounds_check, line_directives=args.line_directives,
+                    source_name=src_label, compiler_version=VERSION,
+                )
+                if args.manifest:
+                    with open(args.manifest, "w", encoding="utf-8") as f:
+                        json.dump(manifest, f, indent=2)
 
         if args.facts and facts_report is not None:
+            facts_report = _enrich_facts(
+                facts_report,
+                input_path=input_path,
+                sources=sources,
+                bounds_check=args.bounds_check,
+                cflags=default_c_flags(),
+                certs=certs_arg,
+            )
             with open(args.facts, "w", encoding="utf-8") as ff:
                 json.dump(facts_report, ff, indent=2)
 
@@ -476,7 +764,16 @@ def _run_legacy(
                 is_path=True,
                 runs=args.prop_runs,
                 seed=args.prop_seed,
+                include_dirs=inc,
+                certs=certs_arg,
+                expected_pubkey=pub,
+                require_signature=args.require_cert_sig,
+                bounds_check=args.bounds_check,
+                cc=_detect_cc(),
+                cflags=default_simd_flags(),
                 runtime_dir=str(find_runtime_dir()),
+                include_special_floats=args.prop_special_floats,
+                sources=sources,
             )
             if args.prop_json:
                 with open(args.prop_json, "w", encoding="utf-8") as pf:
@@ -500,21 +797,7 @@ def _run_legacy(
         n_k = len(manifest) if isinstance(manifest, list) else len(manifest.get("c", []))
         print(f"xlc: {args.input} -> {args.output} [{args.target}] ({n_k} exported kernels)")
     if prop_report is not None:
-        print(
-            f"xlc: propcheck {prop_report['status']} "
-            f"({prop_report['passed_props']}/{prop_report['total_props']} passed, "
-            f"runs={prop_report['runs']}, seed={prop_report['seed']})"
-        )
-        for r in prop_report["results"]:
-            if r["status"] != "PASS":
-                print(
-                    f"  FAIL {r['name']}: minimal={r['minimal_counterexample']} "
-                    f"(from {r['initial_counterexample']} in {r['shrink_steps']} shrink steps, "
-                    f"replay={r['replay_reproduces']}, --prop-seed {r['seed']})",
-                    file=sys.stderr,
-                )
-        if prop_report["status"] != "PASS":
-            return 1
+        return _print_prop_report(prop_report)
     return 0
 
 
@@ -529,6 +812,7 @@ def main(
     if args_list and args_list[0] in SUBCOMMANDS:
         sub = args_list[0]
         ap = argparse.ArgumentParser(prog=f"xlc {sub}")
+        sources: dict[str, str] = {}
         try:
             if sub == "info":
                 parsed = ap.parse_args(args_list[1:])
@@ -536,11 +820,28 @@ def main(
             if sub == "check":
                 ap.add_argument("input")
                 ap.add_argument("-I", "--include-dir", action="append", default=[])
+                ap.add_argument("--bounds-check", action="store_true")
+                ap.add_argument("--facts", help="write signed xlc.facts.v1 JSON report to this path")
                 ap.add_argument("--cert-json", action="append", default=[])
                 ap.add_argument("--cert-pubkey")
                 ap.add_argument("--require-cert-sig", action="store_true")
                 parsed = ap.parse_args(args_list[1:])
-                return _cmd_check(parsed, load_modules)
+                return _cmd_check(parsed, load_modules, sources)
+            if sub == "test":
+                ap.add_argument("input")
+                ap.add_argument("-I", "--include-dir", action="append", default=[])
+                ap.add_argument("--prop-runs", type=int, default=200)
+                ap.add_argument("--prop-seed", type=int, default=20261228)
+                ap.add_argument("--prop-special-floats", action="store_true")
+                ap.add_argument("--prop-json")
+                ap.add_argument("--bounds-check", action="store_true")
+                ap.add_argument("--cert-json", action="append", default=[])
+                ap.add_argument("--cert-pubkey")
+                ap.add_argument("--require-cert-sig", action="store_true")
+                ap.add_argument("--cc")
+                ap.add_argument("--cflags")
+                parsed = ap.parse_args(args_list[1:])
+                return _cmd_test(parsed, sources)
             if sub == "build":
                 ap.add_argument("input")
                 ap.add_argument("--target", choices=["c", "python", "js"], default="python")
@@ -548,13 +849,14 @@ def main(
                 ap.add_argument("-I", "--include-dir", action="append", default=[])
                 ap.add_argument("--bounds-check", action="store_true")
                 ap.add_argument("--line-directives", action="store_true")
+                ap.add_argument("--facts", help="write signed xlc.facts.v1 JSON report to this path")
                 ap.add_argument("--cert-json", action="append", default=[])
                 ap.add_argument("--cert-pubkey")
                 ap.add_argument("--require-cert-sig", action="store_true")
                 ap.add_argument("--cc")
                 ap.add_argument("--cflags")
                 parsed = ap.parse_args(args_list[1:])
-                return _cmd_build(parsed, load_modules)
+                return _cmd_build(parsed, load_modules, sources)
             if sub == "run":
                 ap.add_argument("input")
                 ap.add_argument("--fn", default="main")
@@ -573,7 +875,31 @@ def main(
                     opt_part, fn_args = run_raw, []
                 parsed = ap.parse_args(opt_part)
                 parsed.args = fn_args
-                return _cmd_run(parsed, load_modules)
+                return _cmd_run(parsed, load_modules, sources)
+            if sub == "fmt":
+                ap.add_argument("files", nargs="*", help="files to format (or '-' for stdin)")
+                ap.add_argument("--check", action="store_true", help="exit 1 if any file would be reformatted")
+                ap.add_argument("--diff", action="store_true", help="print unified diff of formatting changes")
+                ap.add_argument("-w", "--write", action="store_true", help="write formatted output back in place")
+                ap.add_argument("--indent", type=int, default=4, help="indentation width in spaces (default: 4)")
+                parsed = ap.parse_args(args_list[1:])
+                return _cmd_fmt(parsed)
+            if sub == "bench":
+                ap.add_argument("input")
+                ap.add_argument("--fn", default=None, help="function name to benchmark (default: first @export)")
+                ap.add_argument("--dim", action="append", default=[], help="dynamic dimension binding NAME=INT (repeatable)")
+                ap.add_argument("--warmup", type=int, default=20, help="warmup iterations (default: 20)")
+                ap.add_argument("--iters", type=int, default=200, help="measured iterations (default: 200)")
+                ap.add_argument("--bounds-check", action="store_true")
+                ap.add_argument("--cc")
+                ap.add_argument("--cflags")
+                ap.add_argument("-I", "--include-dir", action="append", default=[])
+                ap.add_argument("--cert", "--cert-json", dest="cert_json", action="append", default=[])
+                ap.add_argument("--cert-pubkey")
+                ap.add_argument("--require-cert-sig", action="store_true")
+                ap.add_argument("--json", dest="json_out", help="write signed xlc.bench.v1 JSON receipt to this path")
+                parsed = ap.parse_args(args_list[1:])
+                return _cmd_bench(parsed)
             if sub == "cert":
                 sp = ap.add_subparsers(dest="cert_cmd", required=True)
                 kg = sp.add_parser("keygen")
@@ -590,7 +916,7 @@ def main(
                 parsed = ap.parse_args(args_list[1:])
                 return _cmd_cert(parsed)
         except XLError as ex:
-            print(f"xlc: error: {ex.msg}", file=sys.stderr)
+            print(_format_exc(ex, sources), file=sys.stderr)
             return 1
         except OSError as ex:
             print(f"xlc: error: {ex}", file=sys.stderr)

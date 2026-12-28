@@ -207,8 +207,15 @@ fn xpv4_topk_bb(idx: i32[K], score: f32[K], visited: i32[1], db: f32[ROWS][D], q
 @export
 fn xpv4_reorder(db_out: f32[ROWS][D], order: i32[ROWS], db_in: f32[ROWS][D]) -> void {
   for i in 0..ROWS {
-    for d in 0..D {
-      db_out[i, d] = db_in[usize(order[i]), d]
+    let src: i32 = order[i]
+    if src < 0 || usize(src) >= ROWS {
+      for d in 0..D {
+        db_out[i, d] = 0.0
+      }
+    } else {
+      for d in 0..D {
+        db_out[i, d] = db_in[usize(src), d]
+      }
     }
   }
 }
@@ -219,6 +226,178 @@ fn xpv4_reorder(db_out: f32[ROWS][D], order: i32[ROWS], db_in: f32[ROWS][D]) -> 
 fn xpv4_topk_bb_mapped(idx: i32[K], score: f32[K], visited: i32[1], db: f32[ROWS][D], query: f32[D], order: i32[ROWS]) -> void {
   xpv4_topk_bb(idx, score, visited, db, query)
   for j in 0..K {
-    if idx[j] >= 0 { idx[j] = order[usize(idx[j])] }
+    if idx[j] >= 0 && usize(idx[j]) < ROWS { idx[j] = order[usize(idx[j])] }
   }
+}
+
+// ------------------------------------------------------- dynamic-shape exports
+
+@export
+@no_alloc
+fn hamming64_sketch_dyn(out: u64[hw], x: f32[n], hw: usize, n: usize) -> u32 {
+  if (n % 64) != 0 || hw != n / 64 { return 0 }
+  let total: u32 = 0
+  for w in 0..hw {
+    let word: u64 = 0
+    for b in 0..64 {
+      word |= u64(bits_f32(x[w * 64 + b]) >> 31) << b
+    }
+    out[w] = word
+    total += u32(popcount(word))
+  }
+  return total
+}
+
+@export
+@no_alloc
+fn hamming_dist64_dyn(a: u64[hw], b: u64[hw], hw: usize) -> u32 {
+  let total: u32 = 0
+  for w in 0..hw { total += u32(popcount(a[w] ^ b[w])) }
+  return total
+}
+
+fn topk_insert_dyn(bv: f32[k], bi: i32[k], k: usize, v: f32, ix: i32) -> void {
+  if !(v > bv[k - 1]) { return }
+  let pos: usize = 0
+  while pos < k && bv[pos] >= v { pos += 1 }
+  for jj in 0..(k - 1 - pos) {
+    let j: usize = k - 1 - jj
+    bv[j] = bv[j - 1]
+    bi[j] = bi[j - 1]
+  }
+  bv[pos] = v
+  bi[pos] = ix
+}
+
+fn page_ub_dyn(p: usize, lo: f32[pages][d], hi: f32[pages][d], q: f32[d], pages: usize, d: usize) -> f64 {
+  if p >= pages { return 0.0 }
+  let s: f64 = 0.0
+  let mag: f64 = 0.0
+  for j in 0..d {
+    let qd: f64 = f64(q[j])
+    let l: f64 = f64(lo[p, j])
+    let h: f64 = f64(hi[p, j])
+    let a: f64 = qd * l
+    let b: f64 = qd * h
+    s += a > b ? a : b
+    let al: f64 = fabs(l)
+    let ah: f64 = fabs(h)
+    let aq: f64 = fabs(qd)
+    mag += aq * (al > ah ? al : ah)
+  }
+  let n: f64 = f64(d)
+  let u: f64 = 1.0 / 16777216.0             // 2^-24: f32 unit roundoff
+  let v: f64 = 1.0 / 9007199254740992.0     // 2^-53: f64 unit roundoff
+  let g: f64 = n * u / (1.0 - n * u) + n * v / (1.0 - n * v)
+  return s + g * mag
+}
+
+@export
+@no_alloc
+fn xpv4_page_bounds_dyn(
+  lo: f32[pages][d],
+  hi: f32[pages][d],
+  db: f32[rows][d],
+  rows: usize,
+  pages: usize,
+  d: usize
+) -> bool {
+  if rows == 0 || pages == 0 || d == 0 { return false }
+  if (rows % pages) != 0 { return false }
+  let ppr: usize = rows / pages
+  for p in 0..pages {
+    for j in 0..d {
+      let mn: f32 = db[p * ppr, j]
+      let mx: f32 = mn
+      for r in 1..ppr {
+        let v: f32 = db[p * ppr + r, j]
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+      }
+      lo[p, j] = mn
+      hi[p, j] = mx
+    }
+  }
+  return true
+}
+
+@export
+@no_alloc
+fn xpv4_reorder_dyn(
+  db_out: f32[rows][d],
+  order: i32[rows],
+  db_in: f32[rows][d],
+  rows: usize,
+  d: usize
+) -> bool {
+  if rows == 0 || d == 0 { return false }
+  for i in 0..rows {
+    let src: i32 = order[i]
+    if src < 0 || usize(src) >= rows {
+      for j in 0..d {
+        db_out[i, j] = 0.0
+      }
+    } else {
+      for j in 0..d {
+        db_out[i, j] = db_in[usize(src), j]
+      }
+    }
+  }
+  return true
+}
+
+@export
+@no_alloc
+fn xpv4_topk_prepared_dyn(
+  idx: i32[k],
+  score: f32[k],
+  visited: i32[1],
+  db: f32[rows][d],
+  query: f32[d],
+  lo: f32[pages][d],
+  hi: f32[pages][d],
+  ub_work: f64[pages],
+  done_work: u8[pages],
+  rows: usize,
+  pages: usize,
+  d: usize,
+  k: usize
+) -> bool {
+  visited[0] = 0
+  if rows == 0 || pages == 0 || d == 0 || k == 0 { return false }
+  if (rows % pages) != 0 { return false }
+  if d >= 16777216 { return false }
+  if rows > 2147483647 { return false }
+  let ppr: usize = rows / pages
+  for j in 0..k {
+    score[j] = -3.4028235e38
+    idx[j] = -1
+  }
+  for p in 0..pages {
+    ub_work[p] = page_ub_dyn(p, lo, hi, query, pages, d)
+    done_work[p] = u8(0)
+  }
+  let n: i32 = 0
+  for it in 0..pages {
+    let best: usize = pages
+    let bub: f64 = 0.0
+    for p in 0..pages {
+      if done_work[p] == u8(0) && (best == pages || ub_work[p] > bub) {
+        best = p
+        bub = ub_work[p]
+      }
+    }
+    if best == pages { break }
+    if bub < f64(score[k - 1]) { break }
+    done_work[best] = u8(1)
+    n += 1
+    for r in 0..ppr {
+      let row: usize = best * ppr + r
+      let s: f32 = 0.0
+      for j in 0..d { s += db[row, j] * query[j] }
+      topk_insert_dyn(score, idx, k, s, i32(row))
+    }
+  }
+  visited[0] = n
+  return true
 }

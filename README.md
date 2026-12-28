@@ -3,7 +3,7 @@
 [![CI](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25120894-blue.svg)](https://doi.org/10.5281/zenodo.25120894)
 [![GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-Live%20Site-1f6feb?logo=github)](https://bahira.github.io/xeno-lang/)
-[![Tests](https://img.shields.io/badge/pytest-275%20passed%20%7C%201%20skipped-3fb950.svg)](#v200-upgrade)
+[![Tests](https://img.shields.io/badge/pytest-408%20passed%20%7C%201%20skipped-3fb950.svg)](#v200-upgrade)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/bahira/xeno-lang/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyPI](https://img.shields.io/pypi/v/xl-lang.svg)](https://pypi.org/project/xl-lang/)
@@ -18,13 +18,13 @@
 </p>
 
 A small, statically & dynamically shaped, AI-native language that compiles to C99.
-This is **v2.0.0**: modular `xlc_core/` architecture with thin `xlc.py` façade, dynamic shapes (`f32[n]`, `f32[m][n]`) across C99/WASM32/CUDA, 1-command `xlc build --target python|js|c` (browser-safe dynamic `node:fs/promises` + `skipped_exports` warning) plus `xlc run|check|info|cert`, `--facts` signed `xlc.facts.v1` receipts, `@no_alloc`/`@no_io` capability checks, `@prop` shrinking (`--check-props`, PR #60), `--line-directives`, and `xlc.jit` ([`docs/CLI.md`](https://github.com/bahira/xeno-lang/blob/main/docs/CLI.md), [`docs/API.md`](https://github.com/bahira/xeno-lang/blob/main/docs/API.md)), GPU backend v2.0 (flattened 2D grid-stride, `52/63` `bench/kernels.xl` parallelism, `--auto-2pass`, `--skip-non-void`, CUDA `xl_popcount` + forward declarations, WGSL flattened chained ND indexing, monomorphized generics, WGSL structs & runtime-sized storage), clean-room Algebraic Jewels (Parts 1 & 2) from [`bahira/xeno-algebraic-jewels`](https://github.com/bahira/xeno-algebraic-jewels) across C99, freestanding 0-import WASM32, CUDA, and WGSL (Mersenne-61 Freivalds incl. `freivalds_bf16_matvec_m61` / `freivalds_conv1d_m61` / `freivalds_dist2_m61`, zero-malloc `kulisch92_dot_f64` / `kulisch32_dot_f32` / `welford_mean_f32` / `welford_var_f32`, 0-mul `valuation_rbf_ucut` / `valuation_rbf_keep_f32`, `up_signsafe` / `down_signsafe` / `box_dot_ub` / `box_abs_lb`, `hist_logsumexp_u8`), RFC 8032 Ed25519 + exact-rational Bernstein `@certified("name")` proofs, `xl_lsp` v3 + [`editors/vscode/`](https://github.com/bahira/xeno-lang/blob/main/editors/vscode/README.md) scaffold, and the zero-CDN interactive [XL v2.0 Studio Playground](https://bahira.github.io/xeno-lang/playground.html) (`xl_unified.wasm` `8,638 B`, `0` imports). All v1.8 capabilities remain intact: AVX-512F/DQ/VL/BW + explicit FMA/FMSUB/FNMADD/sqrt/min/max SIMD, 4-way reductions, pure-XL batch loops, `view1d`/`view2d`, `--from-superspear`, `@packed("fitq2"|"exl3")`, `@spear_fast`, `@parallel_det`, `@verify_freivalds`, `@pure`, `@soa`, `@kulisch`, `@warp_reduce`, `@persistent`, CUDA 13.0 (`sm_75/80/90/121` + Graphs), 79-kernel parity/benchmark suite, and tiny decoder-only Transformer with incremental K/V-cache inference.
+This is **v2.1.0**: modular `xlc_core/` architecture with thin `xlc.py` façade, dynamic shapes (`f32[n]`, `f32[m][n]`) across C99/WASM32/CUDA, 1-command `xlc build --target python|js|c` (browser-safe dynamic `node:fs/promises` + `skipped_exports` warning) plus `xlc run|check|test|fmt|bench|info|cert`, `--facts` signed `xlc.facts.v1` receipts, `@no_alloc`/`@no_io` capability checks, `@prop` shrinking (`--check-props`, PR #60), `--line-directives`, and `xlc.jit` ([`docs/CLI.md`](https://github.com/bahira/xeno-lang/blob/main/docs/CLI.md), [`docs/API.md`](https://github.com/bahira/xeno-lang/blob/main/docs/API.md)), GPU backend v2.0 (flattened 2D grid-stride, `52/63` `bench/kernels.xl` parallelism, `--auto-2pass`, `--skip-non-void`, CUDA `xl_popcount` + forward declarations, WGSL flattened chained ND indexing, monomorphized generics, WGSL structs & runtime-sized storage), clean-room Algebraic Jewels (Parts 1 & 2) from [`bahira/xeno-algebraic-jewels`](https://github.com/bahira/xeno-algebraic-jewels) across C99, freestanding 0-import WASM32, CUDA, and WGSL (Mersenne-61 Freivalds incl. `freivalds_bf16_matvec_m61` / `freivalds_conv1d_m61` / `freivalds_dist2_m61`, zero-malloc `kulisch92_dot_f64` / `kulisch32_dot_f32` / `welford_mean_f32` / `welford_var_f32`, 0-mul `valuation_rbf_ucut` / `valuation_rbf_keep_f32`, `up_signsafe` / `down_signsafe` / `box_dot_ub` / `box_abs_lb`, `hist_logsumexp_u8`), RFC 8032 Ed25519 + exact-rational Bernstein `@certified("name")` proofs, `xl_lsp` v3 + [`editors/vscode/`](https://github.com/bahira/xeno-lang/blob/main/editors/vscode/README.md) scaffold, and the zero-CDN interactive [XL v2.1 Studio Playground](https://bahira.github.io/xeno-lang/playground.html) (`xl_unified.wasm` `16,822 B`, `0` imports, live Algebraic Jewels). All v1.8 capabilities remain intact: AVX-512F/DQ/VL/BW + explicit FMA/FMSUB/FNMADD/sqrt/min/max SIMD, 4-way reductions, pure-XL batch loops, `view1d`/`view2d`, `--from-superspear`, `@packed("fitq2"|"exl3")`, `@spear_fast`, `@parallel_det`, `@verify_freivalds`, `@pure`, `@soa`, `@kulisch`, `@warp_reduce`, `@persistent`, CUDA 13.0 (`sm_75/80/90/121` + Graphs), 79-kernel parity/benchmark suite, and tiny decoder-only Transformer with incremental K/V-cache inference.
 
 ## Quick start
 
 ```
 pip install xl-lang                                       # or `pip install -e .` from a checkout
-xlc --version                                             # xlc 2.0.0
+xlc --version                                             # xlc 2.1.0
 xlc info                                                  # host SIMD flags, compilers, wasm-ld, node
 xlc check myops.xl                                        # type & shape check only
 xlc build myops.xl --target python -o out_py/             # .so + .h + zero-dep ctypes .py wrapper
@@ -65,7 +65,7 @@ Every number below comes from GitHub Actions runs (`ubuntu-latest`, 4 vCPUs, `gc
 | Benchmark kernels | **79** (77 archived + `online_evict_step` + `decode_hist_softmax_f64`) |
 | Parity failures (XL vs the C reference) | **0** (79/79 rows, run `50812888165`) |
 | Special-value parity failures | **0** (over 50 float kernels, run `50812888165`) |
-| Compiler tests | **65**, all green |
+| Compiler & library tests (pytest) | **408 passed, 1 skipped** (`tests/test_xlc.py` **65/65**, `verify_codex` **31/31**) |
 | Speedup vs C `-O2` (geomean) | **4.98x** (76/79 win — baseline omits `-O3 -mavx2 -mfma -ffast-math`) |
 | Speedup vs C at the *same* flags (geomean) | **1.59x** (54/79 win — includes algorithmic/layout diffs in `cref.c`) |
 | Speedup vs C++ (same source, g++) (geomean) | **1.59x** (49/79 win) |
@@ -154,7 +154,7 @@ The generated WGSL has a runnable WebGPU demo in `tools/webgpu_demo.html` (bind 
 ## Language and libraries
 
 - [`docs/LANGUAGE.md`](https://github.com/bahira/xeno-lang/blob/main/docs/LANGUAGE.md): the reference - static & dynamic shapes, structs, heap and strings, shape generics, modules, SIMD codegen, GPU codegen, Algebraic Jewels.
-- [`docs/CLI.md`](https://github.com/bahira/xeno-lang/blob/main/docs/CLI.md): v2.0 CLI reference (`xlc build`, `xlc run`, `xlc check`, `xlc info`, `xlc cert`, and legacy compile flags).
+- [`docs/CLI.md`](https://github.com/bahira/xeno-lang/blob/main/docs/CLI.md): v2.0+ CLI reference (`xlc build`, `xlc run`, `xlc check`, `xlc test`, `xlc fmt`, `xlc bench`, `xlc info`, `xlc cert`, and legacy compile flags).
 - [`docs/API.md`](https://github.com/bahira/xeno-lang/blob/main/docs/API.md): every function of every library, with real signatures.
 - `lib/xeno.xl` (XENO codec, binding `lib/xenopy.py`), `lib/xpv4.xl` (exact top-k retrieval, binding `lib/xpv4py.py`), `lib/tensor.xl`, `lib/autodiff.xl`, `lib/spear.xl`, and `libxl` (`lib/xl.h` + `libxl.a`).
 - [`examples/`](https://github.com/bahira/xeno-lang/blob/main/examples/README.md): runnable programs (`python examples/build.py hello`), including SPEAR zero-transcendental autodiff training (`examples/train_spear_fast.xl`: `1.7667 -> 0.0435` loss on 16 samples) and a two-layer decoder-only Transformer with learned positions and incremental K/V-cache decoding checked against NumPy ([`docs/INFERENCE.md`](https://github.com/bahira/xeno-lang/blob/main/docs/INFERENCE.md)).
@@ -182,7 +182,7 @@ Merged in [PR #48](https://github.com/bahira/xeno-lang/pull/48) (`f58e013`, 6/6 
 
 ```mermaid
 flowchart LR
-  Src["XL Source (.xl)<br/>ternlog.xl / kan.xl"] --> XLC["xlc Compiler v1.6.0"]
+  Src["XL Source (.xl)<br/>ternlog.xl / kan.xl"] --> XLC["xlc Compiler v2.1.0"]
   XLC --> C99["C99 + Runtime Dispatch<br/>AVX-512 vpternlogd / AVX2"]
   XLC --> CUDA["CUDA PTX lop3.b32<br/>(__CUDA_ARCH__ >= 500)"]
   XLC --> WGSL["WGSL Compute Helper"]
@@ -195,7 +195,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **`M3` `XL-TERNLOG`** | **`116.43 GSamples/s`** (`22.51 ms`, **`1.74×`** vs scalar `66.87 GS/s`, **`1.14×`** vs AVX2 `102.25 GS/s`) | Runtime-dispatched AVX-512 `vpternlogd` (`256/256 imm8` PASS, `0 B` weights), CUDA PTX `lop3.b32` (`nvcc sm_75` CI), WGSL helper |
 | **`M10` `XPv4-ADAPTIVE`** | Needles **`20.5×–43.0×`** (`SOA3`, `98.4–99.7%` pruned); Gaussian/uniform **`0.84×–0.96×`** (`FLAT`) | ABI `0x00040101u`, MD5 `10b5527a...` identical across `xeno`, `xeno-lang`, `SpearVM`; `100%` exact + Freivalds PASS |
-| **Wheel (`1.4.2` → `1.6.0`) & Tools** | `xl_gsub_compiler.py`: **`888 B .otf`**, **`103 551 inputs/s`** | Includes `xl_v04_bucket_xpv4.h`, `ternlog.xl`, `kan.xl`, `xenopy.py`, `xpv4py.py`, `build_libxl.py`, `tools/xl_to_pdf_type4.py` |
+| **Wheel (PR #48 baseline; now `v2.1.0`) & Tools** | `xl_gsub_compiler.py`: **`888 B .otf`**, **`103 551 inputs/s`** | Includes `xl_v04_bucket_xpv4.h`, `ternlog.xl`, `kan.xl`, `xenopy.py`, `xpv4py.py`, `build_libxl.py`, `tools/xl_to_pdf_type4.py` |
 
 ### Fair Same-Algorithm Benchmark (11 Kernels, 3 Rounds, GCC 13.3 — Geomean `1.36×`)
 
@@ -240,7 +240,7 @@ Single `.xl` source compiled simultaneously to **CPU C99** (AVX-512/AVX2/NEON/sc
 - **`@warp_reduce([16|32])`**: CUDA `__shfl_down_sync` (full-warp `0xffffffffu` or half-warp masks) + compact cross-warp shared-memory reduction; deterministic chunked tree reduction on CPU/WASM.
 - **`@kulisch`**: compiler-automated Ogita-Rump-Oishi TwoSum + TwoProd (`fma`/Veltkamp split on WASM32, `__dadd_rn`/`__fadd_rn` on CUDA, `volatile`-hardened under `-ffast-math`). Composes with `@warp_reduce` via `(sum, comp)` pair shuffles.
 - **`--cuda-graph` (`xlc_gpu.py` / `xlc.py --target cuda --cuda-graph`)**: emits `xl_graph_<name>_{t,capture,replay,destroy}` + module `xl_graph_pipeline_{begin,end,replay,destroy}` with `CUDART_VERSION >= 12000` guard.
-- **Freestanding `wasm32 -msimd128` (`--target wasm` / `--target all`)**: zero-stdlib C99 + `<wasm_simd128.h>` (`wasm_f32x4_*`), bump allocator (`xl_wasm_alloc`/`xl_wasm_reset`), and built-in binary check asserting **`imports == 0`** (`tests/unified_primitives.xl` -> `6,533 B`, `imports=0`, `has_simd128=True`).
+- **Freestanding `wasm32 -msimd128` (`--target wasm` / `--target all`)**: zero-stdlib C99 + `<wasm_simd128.h>` (`wasm_f32x4_*`), bump allocator (`xl_wasm_alloc`/`xl_wasm_reset`), and built-in binary check asserting **`imports == 0`** (`tests/unified_primitives.xl` -> `16,822 B`, `imports=0`, `has_simd128=True`).
 
 ```bash
 python xlc.py tests/unified_primitives.xl --target all --host --cuda-graph -o out/ --manifest out/manifest.json
@@ -257,19 +257,19 @@ python tests/test_unified_targets.py -v
 
 ## `v2.0.0` Upgrade
 
-Modular `xlc_core/` refactor + thin `xlc.py` façade, dynamic shapes (`f32[n]`, `f32[m][n]`), 1-command `xlc build` (`python`/`js`/`c` with browser-safe dynamic `node:fs/promises` + `skipped_exports` warning), `xlc run|check|info|cert`, `--facts` signed `xlc.facts.v1` receipts, `@no_alloc`/`@no_io` capability checks, `@prop` shrinking (`--check-props`, PR #60), `--line-directives`, `xlc.jit`, GPU backend v2.0 (`LoopAnalyzer` 2D grid-stride, `--auto-2pass`, `--skip-non-void`, CUDA `xl_popcount` + forward declarations, WGSL structs/helpers + flattened chained ND indexing), clean-room Algebraic Jewels Parts 1 & 2 (`bahira/xeno-algebraic-jewels`) across C99/WASM32/CUDA/WGSL, RFC 8032 Ed25519 + exact-rational Bernstein certs, `xl_lsp` v3 + `editors/vscode/`, CI `nvcc`/`naga`/`v2.0` gates, and zero-CDN XL v2.0 Studio playground (verified 2026-12-28, Linux x86_64, GCC 13.3 / Clang 18.1.3 / `wasm-ld` 18.1.3 / Node 22.23.5):
+Modular `xlc_core/` refactor + thin `xlc.py` façade, dynamic shapes (`f32[n]`, `f32[m][n]`), 1-command `xlc build` (`python`/`js`/`c` with browser-safe dynamic `node:fs/promises` + `skipped_exports` warning), `xlc run|check|test|fmt|bench|info|cert`, `--facts` signed `xlc.facts.v1` receipts, `@no_alloc`/`@no_io` capability checks, `@prop` shrinking (`--check-props`, PR #60), `--line-directives`, `xlc.jit`, GPU backend v2.0 (`LoopAnalyzer` 2D grid-stride, `--auto-2pass`, `--skip-non-void`, CUDA `xl_popcount` + forward declarations, WGSL structs/helpers + flattened chained ND indexing), clean-room Algebraic Jewels Parts 1 & 2 (`bahira/xeno-algebraic-jewels`) across C99/WASM32/CUDA/WGSL, RFC 8032 Ed25519 + exact-rational Bernstein certs, `xl_lsp` v3 + `editors/vscode/`, CI `nvcc`/`naga`/`v2.0` gates, and zero-CDN XL v2.0 Studio playground (verified 2026-12-28, Linux x86_64, GCC 13.3 / Clang 18.1.3 / `wasm-ld` 18.1.3 / Node 22.23.5):
 
 | Check / Metric | Measured Result |
 | :--- | :--- |
-| `XL_REQUIRE_WASM=1 pytest -q` | **`275 passed, 1 skipped, 30 subtests passed`** (`78.02s`) |
+| `XL_REQUIRE_WASM=1 pytest -q` | **`408 passed, 1 skipped, 30 subtests passed`** (`137.71s`) |
 | `tests/test_xlc.py` / `bench/verify_codex.py` / `tests/test_facts_and_capabilities.py` | **`65/65 OK`** (`11.945s`) / **`31/31 PASS`** / **`7/7 OK`** |
 | `bench/run_bench.py --trials 3 --rounds 1 --no-native` | **`0/79` parity fails, `0/50` special fails**; `74/79` (`5.47x`) vs `-O2`, `54/79` (`2.31x`) vs equal-flags, `64/79` (`2.50x`) vs C++, `1/3` (`1.15x`) vs asm |
 | `bench/kernels.xl` GPU void parallelism | **`21/63` → `52/63`** (`5` inherently serial kernels kept safely serial; `--skip-non-void` emits `63` CUDA kernels; CUDA `xl_popcount` + forward decls mock `g++17` clean; WGSL chained ND flattened with zero `][`) |
-| `examples/bench_certified_risk.py` (exact Bernstein `tanh`, `[-1.5, 1.5]`, deg 15) | **`PASS`**, `sup_bound = 1.5341400000000005e-06`, `1024/1024` parity, `xl_kulisch = 126.0` (`err = 0.0`), **`76.1x`** vs Python (`20.63 us` vs `1570.67 us`, `49,645,115 rows/s`) |
-| `docs/assets/xl_unified.wasm` | **`8,638 B`**, **`imports: 0`**, `has_simd128: true` |
+| `examples/bench_certified_risk.py` (exact Bernstein `tanh`, `[-1.5, 1.5]`, deg 15) | **`PASS`**, `sup_bound = 1.5341400000000005e-06`, `1024/1024` parity, `xl_kulisch = 126.0` (`err = 0.0`), **`72.9x`** vs Python (`21.58 us` vs `1573.49 us`, `47,454,895 rows/s`) |
+| `docs/assets/xl_unified.wasm` | **`16,822 B`**, **`imports: 0`**, `has_simd128: true` (12 kernels incl. Algebraic Jewels) |
 | C sanitizers (`-std=c11 -O2 -Wall -Wextra -Werror`) | `test_runtime.c`, `test_v04_bucket_xpv4.c`, `test_plato.c` PASS (GCC ASan+UBSan & Clang, **no `-Wno-parentheses-equality`**) |
 | Header macro-hygiene (`xl_runtime.h`) | PASS GCC (`-DA,-DB,-DC,-DD,-DK,-DQ,-DU,-DW`) & Clang (`-DC,-DD,-DK,-DQ,-DU,-DW`) |
-| Wheel (`xl_lang-2.0.0-py3-none-any.whl`) + isolated venv | `xlc info` (`2.0.0`), `xlc build --target python`, `--target js` (`imports: 0`, Node `loadModule`), `xlc run`, `xlc.jit` |
+| Wheel (`xl_lang-2.1.0-py3-none-any.whl`) + isolated venv | `xlc info` (`2.1.0`), `xlc build --target python`, `--target js` (`imports: 0`, Node `loadModule`), `xlc run`, `xlc fmt`, `xlc bench`, `xlc.jit` |
 
 ## `v1.8.0` Max-Perf Activation & Pure-XL Batch Loops
 
@@ -293,7 +293,7 @@ Honest trade-off: `-fno-finite-math-only` preserves `0/79` parity under AVX-512F
 | :--- | :--- | :--- |
 | **[`bahira/bahira.github.io`](https://github.com/bahira/bahira.github.io)** | Ecosystem Observatory Hub & Top 10 `M1`–`M10` Portal | **[bahira.github.io](https://bahira.github.io/)** |
 | **[`bahira/xeno`](https://github.com/bahira/xeno)** | Lossless `BF16` codec, `XPv4-ADAPTIVE`, `XENO-PTE`, `XENO-LAZARUS`, CUDA `sm_75+`, Lean 4 | **[bahira.github.io/xeno](https://bahira.github.io/xeno/)** |
-| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v2.0.0 AI-native language → C99 / AVX-512F+FMA / WASM32 / CUDA 2D / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
+| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v2.1.0 AI-native language → C99 / AVX-512F+FMA / WASM32 / CUDA 2D / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
 | **[`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs)** | Transparent compressed VFS (`LD_PRELOAD` / Win32 IAT), `XENO-PTE`, `XENO-LAZARUS`, `XVM` | **[bahira.github.io/xeno-osfs](https://bahira.github.io/xeno-osfs/)** |
 | **[`bahira/SpearVM`](https://github.com/bahira/SpearVM)** | CPU SIMD math, `SPUR-64` & `SPUR-TERNLOG` W^X JIT, `SPUR-KAN`, `XPv4` | **[bahira.github.io/SpearVM](https://bahira.github.io/SpearVM/)** |
 | **[`bahira/xeno-browser`](https://github.com/bahira/xeno-browser)** | Auto-hybrid browser, `PDF-SHIELD`, `GSUB-SHIELD`, `XMVP`, `H264-BIPRED-CNN` | **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)** |

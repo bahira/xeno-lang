@@ -45,14 +45,32 @@ from .ast_nodes import (
 )
 
 
+_TOPLEVEL_KEYWORDS = frozenset({"fn", "struct", "const", "extern", "import"})
+_BLOCK_BREAK_KEYWORDS = frozenset({"fn", "struct", "const", "extern"})
+_STMT_STARTERS = frozenset({"let", "for", "while", "if", "return", "break", "continue"})
+_EXPR_FORBIDDEN_KEYWORDS = frozenset({
+    "fn", "let", "for", "if", "else", "while", "return", "break", "continue",
+    "const", "struct", "extern",
+})
+
+
 class Parser:
     def __init__(self, toks: list[Tok], file: Optional[str] = None):
         self.t = toks
         self.i = 0
         self.file = file
+        self._errors: Optional[list[XLError]] = None
 
     def peek(self, k: int = 0) -> Tok:
-        return self.t[self.i + k]
+        if not self.t:
+            return Tok("eof", "", 1, 1)
+        idx = self.i + k
+        if idx < 0:
+            return self.t[0]
+        if idx >= len(self.t):
+            last = self.t[-1]
+            return last if last.kind == "eof" else Tok("eof", "", last.line, last.col)
+        return self.t[idx]
 
     def at(self, val: str) -> bool:
         tok = self.peek()
@@ -85,26 +103,124 @@ class Parser:
         self.i += 1
         return tok.val
 
+    def _at_toplevel_starter(self) -> bool:
+        tok = self.peek()
+        if tok.kind == "punct" and tok.val == "@":
+            return True
+        return tok.kind == "id" and tok.val in _TOPLEVEL_KEYWORDS
+
+    def _at_block_toplevel_boundary(self) -> bool:
+        tok = self.peek()
+        if tok.kind == "punct" and tok.val == "@":
+            return True
+        if tok.kind == "id" and tok.val in _BLOCK_BREAK_KEYWORDS:
+            return True
+        if tok.kind == "id" and tok.val == "import" and self.peek(1).kind == "id":
+            return True
+        return False
+
+    def _at_stmt_starter(self) -> bool:
+        tok = self.peek()
+        return tok.kind == "id" and tok.val in _STMT_STARTERS
+
+    def _sync_toplevel(self, start_i: int) -> None:
+        """Advance past a top-level syntax error, tracking brace depth to the next decl."""
+        if self.peek().kind == "eof":
+            return
+        if self.i <= start_i:
+            self.i = start_i + 1
+        brace_depth = 0
+        while self.peek().kind != "eof":
+            tok = self.peek()
+            if brace_depth == 0 and self._at_toplevel_starter():
+                return
+            if tok.kind == "punct" and tok.val == "{":
+                brace_depth += 1
+            elif tok.kind == "punct" and tok.val == "}":
+                if brace_depth > 0:
+                    brace_depth -= 1
+                    self.i += 1
+                    if brace_depth == 0:
+                        return
+                    continue
+            elif brace_depth > 0 and self._at_block_toplevel_boundary():
+                return
+            self.i += 1
+
+    def _sync_stmt(self, start_i: int) -> None:
+        """Advance past a statement syntax error to `;`, `}`, or the next statement."""
+        if self.peek().kind == "eof":
+            return
+        err_line = self.peek().line
+        brace_depth = 0
+        while self.peek().kind != "eof":
+            tok = self.peek()
+            if brace_depth == 0:
+                if tok.kind == "punct" and tok.val == ";":
+                    self.i += 1
+                    return
+                if self.i > start_i and (
+                    (tok.kind == "punct" and tok.val == "}")
+                    or self._at_block_toplevel_boundary()
+                    or self._at_stmt_starter()
+                    or tok.line > err_line
+                ):
+                    return
+            if tok.kind == "punct" and tok.val == "{":
+                brace_depth += 1
+            elif tok.kind == "punct" and tok.val == "}":
+                if brace_depth > 0:
+                    brace_depth -= 1
+                    self.i += 1
+                    if brace_depth == 0:
+                        return
+                    continue
+                return
+            self.i += 1
+
+    def _parse_decl(self) -> Node:
+        if self.at("@"):
+            attrs = self.parse_attrs()
+            if self.at("struct"):
+                return self.parse_struct(attrs)
+            return self.parse_fn(attrs)
+        if self.at("import"):
+            return self.parse_import()
+        if self.at("const"):
+            return self.parse_const()
+        if self.at("extern"):
+            return self.parse_extern()
+        if self.at("struct"):
+            return self.parse_struct()
+        return self.parse_fn()
+
     def parse(self) -> Program:
         decls = []
         while self.peek().kind != "eof":
-            if self.at("@"):
-                attrs = self.parse_attrs()
-                if self.at("struct"):
-                    decls.append(self.parse_struct(attrs))
-                else:
-                    decls.append(self.parse_fn(attrs))
-            elif self.at("import"):
-                decls.append(self.parse_import())
-            elif self.at("const"):
-                decls.append(self.parse_const())
-            elif self.at("extern"):
-                decls.append(self.parse_extern())
-            elif self.at("struct"):
-                decls.append(self.parse_struct())
-            else:
-                decls.append(self.parse_fn())
+            decls.append(self._parse_decl())
         return Program(decls)
+
+    def parse_all(self) -> tuple[Program, list[XLError]]:
+        """Parse all declarations, recovering from syntax errors and collecting them."""
+        decls: list[Node] = []
+        errors: list[XLError] = []
+        prev_errors = self._errors
+        self._errors = errors
+        try:
+            while self.peek().kind != "eof":
+                start_i = self.i
+                try:
+                    decls.append(self._parse_decl())
+                except XLError as ex:
+                    if ex.file is None:
+                        ex.file = self.file
+                    errors.append(ex)
+                    self._sync_toplevel(start_i)
+                    if self.i <= start_i and self.peek().kind != "eof":
+                        self.i = start_i + 1
+        finally:
+            self._errors = prev_errors
+        return Program(decls), errors
 
     def parse_import(self) -> Import:
         tok = self.expect("import")
@@ -115,6 +231,7 @@ class Parser:
     def parse_extern(self) -> Fn:
         tok = self.expect("extern")
         self.expect("fn")
+        name_tok = self.peek()
         name = self.expect_id()
         self.expect("(")
         params: list[Param] = []
@@ -128,24 +245,26 @@ class Parser:
         ret = None
         if self.eat("->"):
             ret = self.parse_type()
-        fn = Fn(name, {}, params, ret, Block([]), extern=True)
+        fn = Fn(name, {}, params, ret, Block([]), extern=True, name_line=name_tok.line, name_col=name_tok.col)
         fn.line, fn.col, fn.file = tok.line, tok.col, self.file
         return fn
 
     def parse_const(self) -> ConstDecl:
         tok = self.peek()
         self.expect("const")
+        name_tok = self.peek()
         name = self.expect_id()
         self.expect(":")
         tr = self.parse_type()
         self.expect("=")
         expr = self.parse_expr()
-        d = ConstDecl(name, tr, expr)
+        d = ConstDecl(name, tr, expr, name_line=name_tok.line, name_col=name_tok.col)
         d.line, d.col, d.file = tok.line, tok.col, self.file
         return d
 
     def parse_struct(self, attrs: Optional[dict[str, Any]] = None) -> StructDecl:
         tok = self.expect("struct")
+        name_tok = self.peek()
         name = self.expect_id()
         self.expect("{")
         fields: list[tuple[str, TypeRef]] = []
@@ -156,7 +275,7 @@ class Parser:
             if not self.eat(","):
                 self.eat(";")
         self.expect("}")
-        d = StructDecl(name, fields, attrs or {})
+        d = StructDecl(name, fields, attrs or {}, name_line=name_tok.line, name_col=name_tok.col)
         d.line, d.col, d.file = tok.line, tok.col, self.file
         return d
 
@@ -164,10 +283,15 @@ class Parser:
         attrs: dict[str, Any] = {}
         while self.at("@"):
             self.expect("@")
-            line = self.peek().line
-            name = self.expect_id()
+            name_tok = self.peek()
+            if name_tok.kind != "id":
+                raise XLError(f"expected identifier, got {name_tok.val!r}", name_tok.line, name_tok.col, self.file)
+            self.i += 1
+            name = name_tok.val
             if name not in ATTRS:
-                raise XLError(f"unknown attribute @{name}", line, 1, self.file)
+                raise XLError(f"unknown attribute @{name}", name_tok.line, name_tok.col, self.file)
+            if name in attrs:
+                raise XLError(f"duplicate attribute @{name}", name_tok.line, name_tok.col, self.file)
             args: list[Any] = []
             if self.eat("("):
                 while not self.at(")"):
@@ -183,6 +307,10 @@ class Parser:
         attrs = self.parse_attrs() if attrs is None else attrs
         if "align" in attrs:
             raise XLError("@align applies to struct declarations, not functions", tok.line, tok.col, self.file)
+        if attrs.get("export"):
+            raise XLError("@export takes no arguments", tok.line, tok.col, self.file)
+        if attrs.get("inline"):
+            raise XLError("@inline takes no arguments", tok.line, tok.col, self.file)
         if attrs.get("stream"):
             raise XLError("@stream takes no arguments", tok.line, tok.col, self.file)
         if attrs.get("spear_fast"):
@@ -212,6 +340,7 @@ class Parser:
         if attrs.get("prop"):
             raise XLError("@prop takes no arguments", tok.line, tok.col, self.file)
         self.expect("fn")
+        name_tok = self.peek()
         name = self.expect_id()
         generics = self.parse_generics()
         self.expect("(")
@@ -227,7 +356,7 @@ class Parser:
         if self.eat("->"):
             ret = self.parse_type()
         body = self.parse_block()
-        fn = Fn(name, attrs, params, ret, body, generics=generics)
+        fn = Fn(name, attrs, params, ret, body, generics=generics, name_line=name_tok.line, name_col=name_tok.col)
         fn.line, fn.col, fn.file = tok.line, tok.col, self.file
         return fn
 
@@ -280,9 +409,40 @@ class Parser:
         self.expect("{")
         stmts = []
         while not self.at("}"):
+            if self.peek().kind == "eof":
+                if self._errors is not None:
+                    tok = self.peek()
+                    self._errors.append(
+                        XLError(f"expected '}}', got {tok.val!r}", tok.line, tok.col, self.file)
+                    )
+                    return Block(stmts)
+                break
             if self.eat(";"):
                 continue
-            stmts.append(self.parse_stmt())
+            if self._errors is None:
+                stmts.append(self.parse_stmt())
+                continue
+            if self._at_block_toplevel_boundary():
+                tok = self.peek()
+                self._errors.append(
+                    XLError(f"expected '}}', got {tok.val!r}", tok.line, tok.col, self.file)
+                )
+                return Block(stmts)
+            start_i = self.i
+            try:
+                stmts.append(self.parse_stmt())
+            except XLError as ex:
+                if ex.file is None:
+                    ex.file = self.file
+                self._errors.append(ex)
+                self._sync_stmt(start_i)
+                if (
+                    self.i <= start_i
+                    and self.peek().kind != "eof"
+                    and not self.at("}")
+                    and not self._at_block_toplevel_boundary()
+                ):
+                    self.i = start_i + 1
         self.expect("}")
         return Block(stmts)
 
@@ -322,7 +482,12 @@ class Parser:
         if self.at("return"):
             tok = self.expect("return")
             expr = None
-            if not self.at("}") and self.peek().line == tok.line:
+            if (
+                not self.at("}")
+                and not self.at(";")
+                and self.peek().kind != "eof"
+                and self.peek().line == tok.line
+            ):
                 expr = self.parse_expr()
             return Return(expr)
         if self.at("break"):
@@ -352,21 +517,32 @@ class Parser:
     def parse_expr(self) -> Node:
         return self.parse_ternary()
 
+    def _stamp(self, node: Node, line: int, col: int) -> Node:
+        if not getattr(node, "line", 0):
+            node.line, node.col = line, col
+        if node.file is None:
+            node.file = self.file
+        return node
+
     def parse_ternary(self) -> Node:
         cond = self.parse_or()
         if self.eat("?"):
             a = self.parse_expr()
             self.expect(":")
             b = self.parse_ternary()
-            return Ternary(cond, a, b)
+            return self._stamp(Ternary(cond, a, b), getattr(cond, "line", 0), getattr(cond, "col", 0))
         return cond
 
     def _binary(self, sub, ops) -> Node:
         left = sub()
         while self.peek().kind == "punct" and self.peek().val in ops:
-            op = self.peek().val
+            op_tok = self.peek()
+            op = op_tok.val
             self.i += 1
-            left = Bin(op, left, sub())
+            right = sub()
+            ln = getattr(left, "line", 0) or op_tok.line
+            cl = getattr(left, "col", 0) or op_tok.col
+            left = self._stamp(Bin(op, left, right), ln, cl)
         return left
 
     def parse_or(self) -> Node:
@@ -401,16 +577,18 @@ class Parser:
 
     def parse_unary(self) -> Node:
         if self.peek().kind == "punct" and self.peek().val in ("-", "+", "!", "~", "&"):
-            op = self.peek().val
+            op_tok = self.peek()
+            op = op_tok.val
             self.i += 1
             if op == "&":
-                return AddrOf(self.parse_unary())
-            return Un(op, self.parse_unary())
+                return self._stamp(AddrOf(self.parse_unary()), op_tok.line, op_tok.col)
+            return self._stamp(Un(op, self.parse_unary()), op_tok.line, op_tok.col)
         return self.parse_postfix()
 
     def parse_postfix(self) -> Node:
         e = self.parse_primary()
         while True:
+            tok = self.peek()
             if self.eat("("):
                 args = []
                 while not self.at(")"):
@@ -420,21 +598,27 @@ class Parser:
                 self.expect(")")
                 if not isinstance(e, Ident):
                     raise XLError("call target must be a name", self.peek().line, self.peek().col, self.file)
-                e = Call(e.name, args)
+                ln = getattr(e, "line", 0) or tok.line
+                cl = getattr(e, "col", 0) or tok.col
+                e = self._stamp(Call(e.name, args), ln, cl)
             elif self.eat("["):
                 first = self.parse_expr()
+                ln = getattr(e, "line", 0) or tok.line
+                cl = getattr(e, "col", 0) or tok.col
                 if self.eat(".."):
                     hi = self.parse_expr()
                     self.expect("]")
-                    e = Slice(e, first, hi)
+                    e = self._stamp(Slice(e, first, hi), ln, cl)
                     continue
                 idx = [first]
                 while self.eat(","):
                     idx.append(self.parse_expr())
                 self.expect("]")
-                e = Index(e, idx)
+                e = self._stamp(Index(e, idx), ln, cl)
             elif self.eat("."):
-                e = Field(e, self.expect_id())
+                ln = getattr(e, "line", 0) or tok.line
+                cl = getattr(e, "col", 0) or tok.col
+                e = self._stamp(Field(e, self.expect_id()), ln, cl)
             else:
                 return e
 
@@ -458,6 +642,8 @@ class Parser:
             if tok.val in ("true", "false"):
                 self.i += 1
                 return BoolLit(tok.val == "true")
+            if tok.val in _EXPR_FORBIDDEN_KEYWORDS:
+                raise XLError(f"unexpected keyword {tok.val!r}", tok.line, tok.col, self.file)
             if tok.val in BASE_TYPES and self.peek(1).val == "(":
                 self.i += 1
                 self.expect("(")
@@ -481,3 +667,8 @@ class Parser:
             self.expect("]")
             return ArrayLit(elems)
         raise XLError(f"unexpected token {tok.val!r}", tok.line, tok.col, self.file)
+
+
+def parse_all(toks: list[Tok], file: Optional[str] = None) -> tuple[Program, list[XLError]]:
+    """Parse token list with multi-error recovery, returning ``(Program, errors)``."""
+    return Parser(toks, file=file).parse_all()

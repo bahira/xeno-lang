@@ -19,7 +19,7 @@ import sys
 from typing import Any, Optional
 
 import xlc
-from xlc_core.ir import LoopAnalyzer
+from xlc_core.ir import LoopAnalyzer, _reads_of_excluding_write_targets
 
 WGSL_TYPE = {
     "f32": "f32",
@@ -59,25 +59,34 @@ _CUDA_JEWELS_EXT_SYMS = (
     "xl_welford_var_f32",
     "xl_hist_logsumexp_u8",
     "xl_freivalds_matmul_m61",
+    "xl_freivalds_matmul_m61_ws",
     "xl_freivalds_matvec_m61",
+    "xl_freivalds_matvec_m61_ws",
     "xl_freivalds_bf16_matvec_m61",
+    "xl_freivalds_bf16_matvec_m61_ws",
     "xl_freivalds_conv1d_m61",
     "xl_freivalds_dist2_m61",
+    "xl_freivalds_dist2_m61_ws",
 )
 
 _CUDA_JEWELS_EXTENDED: list[str] = [
     "#ifndef XL_CUDA_JEWELS_EXTENDED",
     "#define XL_CUDA_JEWELS_EXTENDED",
+    "/* Workspace variants (*_ws) support arbitrary dims with caller-supplied global scratch (returns 1=pass, 0=mismatch, -1=invalid args/insufficient ws).",
+    " * Legacy wrappers keep original signatures with stack bound dim <= 512 and return 0 (never -1) when exceeded. */",
     "static __device__ __forceinline__ uint64_t xl_d_splitmix64(uint64_t *st) { uint64_t z = (*st += 0x9e3779b97f4a7c15ULL); z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; return z ^ (z >> 31); }",
     "static __device__ __forceinline__ uint64_t xl_d_rand_m61(uint64_t *rng) { uint64_t v = xl_d_splitmix64(rng) & XL_MERSENNE61; return v == XL_MERSENNE61 ? 0ULL : v; }",
-    "static __device__ __forceinline__ void xl_d_mul64_128(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) { uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32, b0 = b & 0xFFFFFFFFULL, b1 = b >> 32; uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1; uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL); *lo = (p00 & 0xFFFFFFFFULL) | (mid << 32); *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32); }",
     "static __device__ __forceinline__ uint64_t xl_d_i64_to_m61(int64_t v) { if (v >= 0) return (uint64_t)v % XL_MERSENNE61; uint64_t mag = (uint64_t)(-(v + 1)) + 1ULL; uint64_t r = mag % XL_MERSENNE61; return r == 0ULL ? 0ULL : (XL_MERSENNE61 - r); }",
     "static __device__ __forceinline__ uint64_t xl_d_bf16_dyadic_to_m61(uint16_t bits) { uint64_t sign = (uint64_t)(bits >> 15); int exp = (int)((bits >> 7) & 0xFFu); uint64_t frac = (uint64_t)(bits & 0x7Fu); if (exp == 0xFF) return 0ULL; uint64_t mant = exp ? (128ULL + frac) : frac; if (!mant) return 0ULL; int e = exp ? (exp - 134) : -133; int emod = ((e % 61) + 61) % 61; uint64_t v = xl_mul_m61(mant, 1ULL << (unsigned)emod); return (sign && v != 0ULL) ? (XL_MERSENNE61 - v) : v; }",
-    "static __device__ __forceinline__ int xl_freivalds_matmul_m61(const int64_t *mat_c, const int64_t *mat_a, const int64_t *mat_b, size_t m, size_t k, size_t n, uint64_t seed) { if (m == 0 || k == 0 || n == 0) return 1; if (!mat_c || !mat_a || !mat_b || n > 512 || k > 512) return 0; uint64_t r[512], u[512]; uint64_t rng = seed ? seed : (0x9e3779b97f4a7c15ULL ^ ((uint64_t)m * 1315423911ULL) ^ ((uint64_t)k * 2654435761ULL) ^ ((uint64_t)n * 2246822519ULL)); for (int probe = 0; probe < 2; ++probe) { for (size_t j = 0; j < n; ++j) r[j] = xl_d_rand_m61(&rng); for (size_t t = 0; t < k; ++t) { const int64_t *bt = mat_b + t * n; uint64_t acc = 0ULL; for (size_t j = 0; j < n; ++j) acc = xl_add_m61(acc, xl_mul_m61(xl_d_i64_to_m61(bt[j]), r[j])); u[t] = acc; } for (size_t i = 0; i < m; ++i) { const int64_t *ai = mat_a + i * k; const int64_t *ci = mat_c + i * n; uint64_t lhs = 0ULL, rhs = 0ULL; for (size_t t = 0; t < k; ++t) lhs = xl_add_m61(lhs, xl_mul_m61(xl_d_i64_to_m61(ai[t]), u[t])); for (size_t j = 0; j < n; ++j) rhs = xl_add_m61(rhs, xl_mul_m61(xl_d_i64_to_m61(ci[j]), r[j])); if (lhs != rhs) return 0; } } return 1; }",
-    "static __device__ __forceinline__ int xl_freivalds_matvec_m61(const int64_t *y, const int64_t *mat_a, const int64_t *x, size_t m, size_t n, uint64_t seed) { if (m == 0 || n == 0) return 1; if (!y || !mat_a || !x || m > 512) return 0; uint64_t r[512]; uint64_t rng = seed ? seed : (0x517cc1b727220a95ULL ^ ((uint64_t)m * 1315423911ULL) ^ ((uint64_t)n * 2654435761ULL)); for (int probe = 0; probe < 2; ++probe) { uint64_t ry = 0ULL; for (size_t i = 0; i < m; ++i) { r[i] = xl_d_rand_m61(&rng); ry = xl_add_m61(ry, xl_mul_m61(r[i], xl_d_i64_to_m61(y[i]))); } uint64_t rAx = 0ULL; for (size_t j = 0; j < n; ++j) { uint64_t col = 0ULL; for (size_t i = 0; i < m; ++i) col = xl_add_m61(col, xl_mul_m61(r[i], xl_d_i64_to_m61(mat_a[i * n + j]))); rAx = xl_add_m61(rAx, xl_mul_m61(col, xl_d_i64_to_m61(x[j]))); } if (ry != rAx) return 0; } return 1; }",
-    "static __device__ __forceinline__ int xl_freivalds_bf16_matvec_m61(const uint16_t *w_bf16, const uint16_t *x, const uint64_t *y, size_t rows, size_t cols, uint64_t seed) { if (rows == 0 || cols == 0) return 1; if (!w_bf16 || !x || !y || rows > 512) return 0; uint64_t r[512]; uint64_t rng = seed ? seed : (0x728f2f5c31e9a4d7ULL ^ ((uint64_t)rows * 1315423911ULL) ^ ((uint64_t)cols * 2654435761ULL)); for (int probe = 0; probe < 2; ++probe) { uint64_t ry = 0ULL; for (size_t i = 0; i < rows; ++i) { r[i] = xl_d_rand_m61(&rng); ry = xl_add_m61(ry, xl_mul_m61(r[i], y[i] % XL_MERSENNE61)); } uint64_t rWx = 0ULL; for (size_t j = 0; j < cols; ++j) { uint64_t col = 0ULL; for (size_t i = 0; i < rows; ++i) col = xl_add_m61(col, xl_mul_m61(r[i], xl_d_bf16_dyadic_to_m61(w_bf16[i * cols + j]))); rWx = xl_add_m61(rWx, xl_mul_m61(col, xl_d_bf16_dyadic_to_m61(x[j]))); } if (ry != rWx) return 0; } return 1; }",
+    "static __device__ __forceinline__ int xl_freivalds_matmul_m61_ws(const int64_t *mat_c, const int64_t *mat_a, const int64_t *mat_b, size_t m, size_t k, size_t n, uint64_t seed, uint64_t *ws, size_t ws_len) { if (m == 0 || k == 0 || n == 0) return 1; if (!mat_c || !mat_a || !mat_b || !ws || n > ws_len || k > ws_len - n) return -1; uint64_t *r = ws, *u = ws + n; uint64_t rng = seed ? seed : (0x9e3779b97f4a7c15ULL ^ ((uint64_t)m * 1315423911ULL) ^ ((uint64_t)k * 2654435761ULL) ^ ((uint64_t)n * 2246822519ULL)); for (int probe = 0; probe < 2; ++probe) { for (size_t j = 0; j < n; ++j) r[j] = xl_d_rand_m61(&rng); for (size_t t = 0; t < k; ++t) { const int64_t *bt = mat_b + t * n; uint64_t acc = 0ULL; for (size_t j = 0; j < n; ++j) acc = xl_add_m61(acc, xl_mul_m61(xl_d_i64_to_m61(bt[j]), r[j])); u[t] = acc; } for (size_t i = 0; i < m; ++i) { const int64_t *ai = mat_a + i * k; const int64_t *ci = mat_c + i * n; uint64_t lhs = 0ULL, rhs = 0ULL; for (size_t t = 0; t < k; ++t) lhs = xl_add_m61(lhs, xl_mul_m61(xl_d_i64_to_m61(ai[t]), u[t])); for (size_t j = 0; j < n; ++j) rhs = xl_add_m61(rhs, xl_mul_m61(xl_d_i64_to_m61(ci[j]), r[j])); if (lhs != rhs) return 0; } } return 1; }",
+    "static __device__ __forceinline__ int xl_freivalds_matmul_m61(const int64_t *mat_c, const int64_t *mat_a, const int64_t *mat_b, size_t m, size_t k, size_t n, uint64_t seed) { if (m == 0 || k == 0 || n == 0) return 1; if (!mat_c || !mat_a || !mat_b || n > 512 || k > 512) return 0; uint64_t ws[1024]; return xl_freivalds_matmul_m61_ws(mat_c, mat_a, mat_b, m, k, n, seed, ws, n + k) == 1 ? 1 : 0; }",
+    "static __device__ __forceinline__ int xl_freivalds_matvec_m61_ws(const int64_t *y, const int64_t *mat_a, const int64_t *x, size_t m, size_t n, uint64_t seed, uint64_t *ws, size_t ws_len) { if (m == 0 || n == 0) return 1; if (!y || !mat_a || !x || !ws || ws_len < m) return -1; uint64_t *r = ws; uint64_t rng = seed ? seed : (0x517cc1b727220a95ULL ^ ((uint64_t)m * 1315423911ULL) ^ ((uint64_t)n * 2654435761ULL)); for (int probe = 0; probe < 2; ++probe) { uint64_t ry = 0ULL; for (size_t i = 0; i < m; ++i) { r[i] = xl_d_rand_m61(&rng); ry = xl_add_m61(ry, xl_mul_m61(r[i], xl_d_i64_to_m61(y[i]))); } uint64_t rAx = 0ULL; for (size_t j = 0; j < n; ++j) { uint64_t col = 0ULL; for (size_t i = 0; i < m; ++i) col = xl_add_m61(col, xl_mul_m61(r[i], xl_d_i64_to_m61(mat_a[i * n + j]))); rAx = xl_add_m61(rAx, xl_mul_m61(col, xl_d_i64_to_m61(x[j]))); } if (ry != rAx) return 0; } return 1; }",
+    "static __device__ __forceinline__ int xl_freivalds_matvec_m61(const int64_t *y, const int64_t *mat_a, const int64_t *x, size_t m, size_t n, uint64_t seed) { if (m == 0 || n == 0) return 1; if (!y || !mat_a || !x || m > 512) return 0; uint64_t ws[512]; return xl_freivalds_matvec_m61_ws(y, mat_a, x, m, n, seed, ws, m) == 1 ? 1 : 0; }",
+    "static __device__ __forceinline__ int xl_freivalds_bf16_matvec_m61_ws(const uint16_t *w_bf16, const uint16_t *x, const uint64_t *y, size_t rows, size_t cols, uint64_t seed, uint64_t *ws, size_t ws_len) { if (rows == 0 || cols == 0) return 1; if (!w_bf16 || !x || !y || !ws || ws_len < rows) return -1; uint64_t *r = ws; uint64_t rng = seed ? seed : (0x728f2f5c31e9a4d7ULL ^ ((uint64_t)rows * 1315423911ULL) ^ ((uint64_t)cols * 2654435761ULL)); for (int probe = 0; probe < 2; ++probe) { uint64_t ry = 0ULL; for (size_t i = 0; i < rows; ++i) { r[i] = xl_d_rand_m61(&rng); ry = xl_add_m61(ry, xl_mul_m61(r[i], y[i] % XL_MERSENNE61)); } uint64_t rWx = 0ULL; for (size_t j = 0; j < cols; ++j) { uint64_t col = 0ULL; for (size_t i = 0; i < rows; ++i) col = xl_add_m61(col, xl_mul_m61(r[i], xl_d_bf16_dyadic_to_m61(w_bf16[i * cols + j]))); rWx = xl_add_m61(rWx, xl_mul_m61(col, xl_d_bf16_dyadic_to_m61(x[j]))); } if (ry != rWx) return 0; } return 1; }",
+    "static __device__ __forceinline__ int xl_freivalds_bf16_matvec_m61(const uint16_t *w_bf16, const uint16_t *x, const uint64_t *y, size_t rows, size_t cols, uint64_t seed) { if (rows == 0 || cols == 0) return 1; if (!w_bf16 || !x || !y || rows > 512) return 0; uint64_t ws[512]; return xl_freivalds_bf16_matvec_m61_ws(w_bf16, x, y, rows, cols, seed, ws, rows) == 1 ? 1 : 0; }",
     "static __device__ __forceinline__ int xl_freivalds_conv1d_m61(const int64_t *x, size_t nx, const int64_t *w, size_t nw, const int64_t *y, uint64_t seed) { if (nw == 0) return 1; if (!x || !w || !y || nx < nw) return 0; size_t ny = nx - nw + 1; uint64_t rng = seed ? seed : (0x3c6ef372fe94f82aULL ^ ((uint64_t)nx * 1315423911ULL) ^ ((uint64_t)nw * 2654435761ULL)); for (int probe = 0; probe < 2; ++probe) { uint64_t r = xl_d_rand_m61(&rng); if (!r) r = 1ULL; uint64_t rpow = 1ULL, py = 0ULL; for (size_t t = 0; t < ny; ++t) { py = xl_add_m61(py, xl_mul_m61(xl_d_i64_to_m61(y[t]), rpow)); rpow = xl_mul_m61(rpow, r); } uint64_t r_ny = rpow, s = 0ULL, pxw = 0ULL; for (size_t i = 0; i < nx; ++i) { s = xl_mul_m61(s, r); if (i < nw) s = xl_add_m61(s, xl_d_i64_to_m61(w[i])); if (i >= ny) s = xl_sub_m61(s, xl_mul_m61(xl_d_i64_to_m61(w[i - ny]), r_ny)); pxw = xl_add_m61(pxw, xl_mul_m61(xl_d_i64_to_m61(x[i]), s)); } if (py != pxw) return 0; } return 1; }",
-    "static __device__ __forceinline__ int xl_freivalds_dist2_m61(const int64_t *q_mat, const int64_t *k_mat, const int64_t *d_mat, size_t nq, size_t nk, size_t dim, uint64_t seed) { if (nq == 0 || nk == 0 || dim == 0) return 1; if (!q_mat || !k_mat || !d_mat || dim > 512) return 0; uint64_t u[512]; uint64_t rng = seed ? seed : (0xa54ff53a5f1d36f1ULL ^ ((uint64_t)nq * 1315423911ULL) ^ ((uint64_t)nk * 2654435761ULL) ^ ((uint64_t)dim * 2246822519ULL)); for (int probe = 0; probe < 2; ++probe) { uint64_t ps = xl_d_splitmix64(&rng), r1 = ps, sum_r = 0ULL, s_kn = 0ULL; for (size_t d = 0; d < dim; ++d) u[d] = 0ULL; for (size_t j = 0; j < nk; ++j) { uint64_t rj = xl_d_rand_m61(&r1); sum_r = xl_add_m61(sum_r, rj); const int64_t *kj = k_mat + j * dim; uint64_t kn = 0ULL; for (size_t d = 0; d < dim; ++d) { uint64_t kv = xl_d_i64_to_m61(kj[d]); kn = xl_add_m61(kn, xl_mul_m61(kv, kv)); u[d] = xl_add_m61(u[d], xl_mul_m61(rj, kv)); } s_kn = xl_add_m61(s_kn, xl_mul_m61(rj, kn)); } for (size_t i = 0; i < nq; ++i) { uint64_t r2 = ps; const int64_t *qi = q_mat + i * dim; const int64_t *di = d_mat + i * nk; uint64_t qn = 0ULL, qu = 0ULL; for (size_t d = 0; d < dim; ++d) { uint64_t qv = xl_d_i64_to_m61(qi[d]); qn = xl_add_m61(qn, xl_mul_m61(qv, qv)); qu = xl_add_m61(qu, xl_mul_m61(qv, u[d])); } uint64_t rhs = xl_sub_m61(xl_add_m61(xl_mul_m61(qn, sum_r), s_kn), xl_add_m61(qu, qu)); uint64_t lhs = 0ULL; for (size_t j = 0; j < nk; ++j) lhs = xl_add_m61(lhs, xl_mul_m61(xl_d_i64_to_m61(di[j]), xl_d_rand_m61(&r2))); if (lhs != rhs) return 0; } } return 1; }",
+    "static __device__ __forceinline__ int xl_freivalds_dist2_m61_ws(const int64_t *q_mat, const int64_t *k_mat, const int64_t *d_mat, size_t nq, size_t nk, size_t dim, uint64_t seed, uint64_t *ws, size_t ws_len) { if (nq == 0 || nk == 0 || dim == 0) return 1; if (!q_mat || !k_mat || !d_mat || !ws || ws_len < dim) return -1; uint64_t *u = ws; uint64_t rng = seed ? seed : (0xa54ff53a5f1d36f1ULL ^ ((uint64_t)nq * 1315423911ULL) ^ ((uint64_t)nk * 2654435761ULL) ^ ((uint64_t)dim * 2246822519ULL)); for (int probe = 0; probe < 2; ++probe) { uint64_t ps = xl_d_splitmix64(&rng), r1 = ps, sum_r = 0ULL, s_kn = 0ULL; for (size_t d = 0; d < dim; ++d) u[d] = 0ULL; for (size_t j = 0; j < nk; ++j) { uint64_t rj = xl_d_rand_m61(&r1); sum_r = xl_add_m61(sum_r, rj); const int64_t *kj = k_mat + j * dim; uint64_t kn = 0ULL; for (size_t d = 0; d < dim; ++d) { uint64_t kv = xl_d_i64_to_m61(kj[d]); kn = xl_add_m61(kn, xl_mul_m61(kv, kv)); u[d] = xl_add_m61(u[d], xl_mul_m61(rj, kv)); } s_kn = xl_add_m61(s_kn, xl_mul_m61(rj, kn)); } for (size_t i = 0; i < nq; ++i) { uint64_t r2 = ps; const int64_t *qi = q_mat + i * dim; const int64_t *di = d_mat + i * nk; uint64_t qn = 0ULL, qu = 0ULL; for (size_t d = 0; d < dim; ++d) { uint64_t qv = xl_d_i64_to_m61(qi[d]); qn = xl_add_m61(qn, xl_mul_m61(qv, qv)); qu = xl_add_m61(qu, xl_mul_m61(qv, u[d])); } uint64_t rhs = xl_sub_m61(xl_add_m61(xl_mul_m61(qn, sum_r), s_kn), xl_add_m61(qu, qu)); uint64_t lhs = 0ULL; for (size_t j = 0; j < nk; ++j) lhs = xl_add_m61(lhs, xl_mul_m61(xl_d_i64_to_m61(di[j]), xl_d_rand_m61(&r2))); if (lhs != rhs) return 0; } } return 1; }",
+    "static __device__ __forceinline__ int xl_freivalds_dist2_m61(const int64_t *q_mat, const int64_t *k_mat, const int64_t *d_mat, size_t nq, size_t nk, size_t dim, uint64_t seed) { if (nq == 0 || nk == 0 || dim == 0) return 1; if (!q_mat || !k_mat || !d_mat || dim > 512) return 0; uint64_t ws[512]; return xl_freivalds_dist2_m61_ws(q_mat, k_mat, d_mat, nq, nk, dim, seed, ws, dim) == 1 ? 1 : 0; }",
     "#define XL_DK92_LIMBS 92",
     "#define XL_DK92_BIAS 2160",
     "#define XL_DK16_LIMBS 16",
@@ -90,12 +99,40 @@ _CUDA_JEWELS_EXTENDED: list[str] = [
     "static __device__ __forceinline__ int xl_dk_cmp(const uint64_t *a, const uint64_t *b, size_t n) { for (size_t j = n; j-- > 0; ) if (a[j] != b[j]) return a[j] > b[j] ? 1 : -1; return 0; }",
     "static __device__ __forceinline__ void xl_dk_sub(uint64_t *dst, const uint64_t *a, const uint64_t *b, size_t n) { uint64_t br = 0ULL; for (size_t i = 0; i < n; ++i) { uint64_t bi = b[i] + br; if (a[i] >= bi) { dst[i] = a[i] - bi; br = 0ULL; } else { dst[i] = (a[i] + (1ULL << 48)) - bi; br = 1ULL; } } }",
     "static __device__ __forceinline__ int xl_dk_msb(const uint64_t *m, size_t n) { for (size_t j = n; j-- > 0; ) if (m[j]) { int b = 47; while (b > 0 && !((m[j] >> (unsigned)b) & 1ULL)) --b; return (int)(j * 48) + b; } return -1; }",
+    "static __device__ __forceinline__ uint64_t xl_d_bits_f64(double x) {",
+    "#if defined(__CUDA_ARCH__)",
+    "  return (uint64_t)__double_as_longlong(x);",
+    "#else",
+    "  uint64_t u; memcpy(&u, &x, 8); return u;",
+    "#endif",
+    "}",
+    "static __device__ __forceinline__ double xl_d_from_bits_f64(uint64_t u) {",
+    "#if defined(__CUDA_ARCH__)",
+    "  return __longlong_as_double((long long)u);",
+    "#else",
+    "  double x; memcpy(&x, &u, 8); return x;",
+    "#endif",
+    "}",
+    "static __device__ __forceinline__ double xl_d_add_rn(double a, double b) {",
+    "#if defined(__CUDA_ARCH__)",
+    "  return __dadd_rn(a, b);",
+    "#else",
+    "  return a + b;",
+    "#endif",
+    "}",
+    "static __device__ __forceinline__ double xl_d_sub_rn(double a, double b) {",
+    "#if defined(__CUDA_ARCH__)",
+    "  return __dsub_rn(a, b);",
+    "#else",
+    "  return a - b;",
+    "#endif",
+    "}",
     "static __device__ __forceinline__ int xl_dk_sticky(const uint64_t *m, int top) { if (top <= 0) return 0; int full = top / 48, rem = top % 48; for (int i = 0; i < full; ++i) if (m[i]) return 1; if (rem > 0 && (m[full] & ((1ULL << (unsigned)rem) - 1ULL))) return 1; return 0; }",
-    "static __device__ __forceinline__ double xl_dk_round_f64(const uint64_t *pos, const uint64_t *neg, size_t nl, int bias) { int cmp = xl_dk_cmp(pos, neg, nl); if (!cmp) return 0.0; uint64_t mag[XL_DK92_LIMBS]; uint64_t sbit = 0ULL; if (cmp > 0) xl_dk_sub(mag, pos, neg, nl); else { xl_dk_sub(mag, neg, pos, nl); sbit = 1ULL << 63; } int msb_bit = xl_dk_msb(mag, nl); if (msb_bit < 0) return 0.0; int exp_val = msb_bit - bias; if (exp_val > 1023) return __longlong_as_double((long long)(0x7FF0000000000000ULL | sbit)); if (exp_val >= -1022) { uint64_t mant = 0ULL; for (int k = 0; k < 53; ++k) mant = (mant << 1) | (uint64_t)xl_dk_bit(mag, msb_bit - k); if (xl_dk_bit(mag, msb_bit - 53) && (xl_dk_sticky(mag, msb_bit - 53) || (mant & 1ULL))) ++mant; if (mant == (1ULL << 53)) { mant = 1ULL << 52; if (++exp_val > 1023) return __longlong_as_double((long long)(0x7FF0000000000000ULL | sbit)); } return __longlong_as_double((long long)(sbit | ((uint64_t)(exp_val + 1023) << 52) | (mant & 0x000FFFFFFFFFFFFFULL))); } int lsb = bias - 1074; if (msb_bit < lsb - 1) return __longlong_as_double((long long)sbit); uint64_t frac = 0ULL; for (int i = lsb + 51; i >= lsb; --i) frac = (frac << 1) | (uint64_t)xl_dk_bit(mag, i); if (xl_dk_bit(mag, lsb - 1) && (xl_dk_sticky(mag, lsb - 1) || (frac & 1ULL))) ++frac; return __longlong_as_double((long long)(sbit | frac)); }",
-    "static __device__ __forceinline__ void xl_dk92_add_prod(xl_dk92_acc *acc, double a, double b) { uint64_t ua = (uint64_t)__double_as_longlong(a), ub = (uint64_t)__double_as_longlong(b); uint64_t ea = (ua >> 52) & 0x7FFULL, eb = (ub >> 52) & 0x7FFULL, fa = ua & 0x000FFFFFFFFFFFFFULL, fb = ub & 0x000FFFFFFFFFFFFFULL, sgn = (ua ^ ub) >> 63; int an = (ea == 0x7FFULL && fa), bn = (eb == 0x7FFULL && fb), ai = (ea == 0x7FFULL && !fa), bi = (eb == 0x7FFULL && !fb), az = (!ea && !fa), bz = (!eb && !fb); if (an || bn || (ai && bz) || (bi && az)) { acc->has_nan = 1; return; } if (ai || bi) { if (sgn) acc->neg_inf = 1; else acc->pos_inf = 1; return; } if (az || bz) return; uint64_t ma = ea ? ((1ULL << 52) | fa) : fa, mb = eb ? ((1ULL << 52) | fb) : fb; uint64_t hi = 0ULL, lo = 0ULL; xl_d_mul64_128(ma, mb, &hi, &lo); xl_dk_add_u128(sgn ? acc->neg : acc->pos, XL_DK92_LIMBS, hi, lo, (ea ? ((int)ea - 1075) : -1074) + (eb ? ((int)eb - 1075) : -1074) + XL_DK92_BIAS); }",
+    "static __device__ __forceinline__ double xl_dk_round_f64(const uint64_t *pos, const uint64_t *neg, size_t nl, int bias) { int cmp = xl_dk_cmp(pos, neg, nl); if (!cmp) return 0.0; uint64_t mag[XL_DK92_LIMBS]; uint64_t sbit = 0ULL; if (cmp > 0) xl_dk_sub(mag, pos, neg, nl); else { xl_dk_sub(mag, neg, pos, nl); sbit = 1ULL << 63; } int msb_bit = xl_dk_msb(mag, nl); if (msb_bit < 0) return 0.0; int exp_val = msb_bit - bias; if (exp_val > 1023) return xl_d_from_bits_f64(0x7FF0000000000000ULL | sbit); if (exp_val >= -1022) { uint64_t mant = 0ULL; for (int k = 0; k < 53; ++k) mant = (mant << 1) | (uint64_t)xl_dk_bit(mag, msb_bit - k); if (xl_dk_bit(mag, msb_bit - 53) && (xl_dk_sticky(mag, msb_bit - 53) || (mant & 1ULL))) ++mant; if (mant == (1ULL << 53)) { mant = 1ULL << 52; if (++exp_val > 1023) return xl_d_from_bits_f64(0x7FF0000000000000ULL | sbit); } return xl_d_from_bits_f64(sbit | ((uint64_t)(exp_val + 1023) << 52) | (mant & 0x000FFFFFFFFFFFFFULL)); } int lsb = bias - 1074; if (msb_bit < lsb - 1) return xl_d_from_bits_f64(sbit); uint64_t frac = 0ULL; for (int i = lsb + 51; i >= lsb; --i) frac = (frac << 1) | (uint64_t)xl_dk_bit(mag, i); if (xl_dk_bit(mag, lsb - 1) && (xl_dk_sticky(mag, lsb - 1) || (frac & 1ULL))) ++frac; return xl_d_from_bits_f64(sbit | frac); }",
+    "static __device__ __forceinline__ void xl_dk92_add_prod(xl_dk92_acc *acc, double a, double b) { uint64_t ua = xl_d_bits_f64(a), ub = xl_d_bits_f64(b); uint64_t ea = (ua >> 52) & 0x7FFULL, eb = (ub >> 52) & 0x7FFULL, fa = ua & 0x000FFFFFFFFFFFFFULL, fb = ub & 0x000FFFFFFFFFFFFFULL, sgn = (ua ^ ub) >> 63; int an = (ea == 0x7FFULL && fa), bn = (eb == 0x7FFULL && fb), ai = (ea == 0x7FFULL && !fa), bi = (eb == 0x7FFULL && !fb), az = (!ea && !fa), bz = (!eb && !fb); if (an || bn || (ai && bz) || (bi && az)) { acc->has_nan = 1; return; } if (ai || bi) { if (sgn) acc->neg_inf = 1; else acc->pos_inf = 1; return; } if (az || bz) return; uint64_t ma = ea ? ((1ULL << 52) | fa) : fa, mb = eb ? ((1ULL << 52) | fb) : fb; uint64_t hi = 0ULL, lo = 0ULL; xl_d_mul64_128(ma, mb, &hi, &lo); xl_dk_add_u128(sgn ? acc->neg : acc->pos, XL_DK92_LIMBS, hi, lo, (ea ? ((int)ea - 1075) : -1074) + (eb ? ((int)eb - 1075) : -1074) + XL_DK92_BIAS); }",
     "static __device__ __forceinline__ double xl_kulisch92_dot_f64(const double *a, const double *b, size_t n) { xl_dk92_acc acc; memset(&acc, 0, sizeof acc); for (size_t i = 0; i < n; ++i) xl_dk92_add_prod(&acc, a[i], b[i]); if (acc.has_nan || (acc.pos_inf && acc.neg_inf)) return (double)NAN; if (acc.pos_inf) return (double)INFINITY; if (acc.neg_inf) return -(double)INFINITY; return xl_dk_round_f64(acc.pos, acc.neg, XL_DK92_LIMBS, XL_DK92_BIAS); }",
     "static __device__ __forceinline__ float xl_kulisch32_dot_f32(const float *a, const float *b, size_t n) { xl_dk16_acc acc; memset(&acc, 0, sizeof acc); for (size_t i = 0; i < n; ++i) { uint32_t ua = xl_bits_f32(a[i]), ub = xl_bits_f32(b[i]); uint32_t ea = (ua >> 23) & 0xFFu, eb = (ub >> 23) & 0xFFu, fa = ua & 0x007FFFFFu, fb = ub & 0x007FFFFFu, sgn = (ua ^ ub) >> 31; int an = (ea == 0xFFu && fa), bn = (eb == 0xFFu && fb), ai = (ea == 0xFFu && !fa), bi = (eb == 0xFFu && !fb), az = (!ea && !fa), bz = (!eb && !fb); if (an || bn || (ai && bz) || (bi && az)) { acc.has_nan = 1; continue; } if (ai || bi) { if (sgn) acc.neg_inf = 1; else acc.pos_inf = 1; continue; } if (az || bz) continue; uint64_t ma = ea ? ((1ULL << 23) | (uint64_t)fa) : (uint64_t)fa, mb = eb ? ((1ULL << 23) | (uint64_t)fb) : (uint64_t)fb; xl_dk_add_u128(sgn ? acc.neg : acc.pos, XL_DK16_LIMBS, 0ULL, ma * mb, (ea ? ((int)ea - 150) : -149) + (eb ? ((int)eb - 150) : -149) + XL_DK16_BIAS); } if (acc.has_nan || (acc.pos_inf && acc.neg_inf)) return (float)NAN; if (acc.pos_inf) return (float)INFINITY; if (acc.neg_inf) return -(float)INFINITY; int cmp = xl_dk_cmp(acc.pos, acc.neg, XL_DK16_LIMBS); if (!cmp) return 0.0f; uint64_t mag[XL_DK16_LIMBS]; uint32_t sbit = 0u; if (cmp > 0) xl_dk_sub(mag, acc.pos, acc.neg, XL_DK16_LIMBS); else { xl_dk_sub(mag, acc.neg, acc.pos, XL_DK16_LIMBS); sbit = 0x80000000u; } int msb_bit = xl_dk_msb(mag, XL_DK16_LIMBS); if (msb_bit < 0) return 0.0f; int exp_val = msb_bit - XL_DK16_BIAS; if (exp_val > 127) return xl_from_bits_f32(0x7F800000u | sbit); if (exp_val >= -126) { uint32_t mant = 0u; for (int k = 0; k < 24; ++k) mant = (mant << 1) | xl_dk_bit(mag, msb_bit - k); if (xl_dk_bit(mag, msb_bit - 24) && (xl_dk_sticky(mag, msb_bit - 24) || (mant & 1u))) ++mant; if (mant == 0x01000000u) { mant = 0x00800000u; if (++exp_val > 127) return xl_from_bits_f32(0x7F800000u | sbit); } return xl_from_bits_f32(sbit | ((uint32_t)(exp_val + 127) << 23) | (mant & 0x007FFFFFu)); } int lsb = XL_DK16_BIAS - 149; if (msb_bit < lsb - 1) return xl_from_bits_f32(sbit); uint32_t frac = 0u; for (int i = lsb + 22; i >= lsb; --i) frac = (frac << 1) | xl_dk_bit(mag, i); if (xl_dk_bit(mag, lsb - 1) && (xl_dk_sticky(mag, lsb - 1) || (frac & 1u))) ++frac; return xl_from_bits_f32(sbit | frac); }",
-    "static __device__ __forceinline__ void xl_d_welford_bucket_f32(const float *x, size_t n, double *out_mean, double *out_var) { if (!x || n == 0) { if (out_mean) *out_mean = 0.0; if (out_var) *out_var = 0.0; return; } xl_dk16_acc s1; memset(&s1, 0, sizeof s1); for (size_t i = 0; i < n; ++i) { uint32_t u = xl_bits_f32(x[i]), e = (u >> 23) & 0xFFu, f = u & 0x007FFFFFu, sgn = u >> 31; if (e == 0xFFu) { if (f) s1.has_nan = 1; else if (sgn) s1.neg_inf = 1; else s1.pos_inf = 1; continue; } if (!e && !f) continue; xl_dk_add_u128(sgn ? s1.neg : s1.pos, XL_DK16_LIMBS, 0ULL, e ? ((1ULL << 23) | (uint64_t)f) : (uint64_t)f, (e ? ((int)e - 150) : -149) + XL_DK16_BIAS); } if (s1.has_nan || (s1.pos_inf && s1.neg_inf)) { if (out_mean) *out_mean = (double)NAN; if (out_var) *out_var = (double)NAN; return; } if (s1.pos_inf || s1.neg_inf) { if (out_mean) *out_mean = s1.pos_inf ? (double)INFINITY : -(double)INFINITY; if (out_var) *out_var = (double)NAN; return; } double mean = xl_dk_round_f64(s1.pos, s1.neg, XL_DK16_LIMBS, XL_DK16_BIAS) / (double)n; xl_dk92_acc s2; memset(&s2, 0, sizeof s2); for (size_t i = 0; i < n; ++i) { double a = (double)x[i], b = -mean, dh = __dadd_rn(a, b), v = __dsub_rn(dh, a), dl = __dadd_rn(__dsub_rn(a, __dsub_rn(dh, v)), __dsub_rn(b, v)); xl_dk92_add_prod(&s2, dh, dh); if (dl != 0.0) { xl_dk92_add_prod(&s2, dh, dl); xl_dk92_add_prod(&s2, dh, dl); xl_dk92_add_prod(&s2, dl, dl); } } double var = xl_dk_round_f64(s2.pos, s2.neg, XL_DK92_LIMBS, XL_DK92_BIAS) / (double)n; if (var < 0.0) var = 0.0; if (out_mean) *out_mean = mean; if (out_var) *out_var = var; }",
+    "static __device__ __forceinline__ void xl_d_welford_bucket_f32(const float *x, size_t n, double *out_mean, double *out_var) { if (!x || n == 0) { if (out_mean) *out_mean = 0.0; if (out_var) *out_var = 0.0; return; } xl_dk16_acc s1; memset(&s1, 0, sizeof s1); for (size_t i = 0; i < n; ++i) { uint32_t u = xl_bits_f32(x[i]), e = (u >> 23) & 0xFFu, f = u & 0x007FFFFFu, sgn = u >> 31; if (e == 0xFFu) { if (f) s1.has_nan = 1; else if (sgn) s1.neg_inf = 1; else s1.pos_inf = 1; continue; } if (!e && !f) continue; xl_dk_add_u128(sgn ? s1.neg : s1.pos, XL_DK16_LIMBS, 0ULL, e ? ((1ULL << 23) | (uint64_t)f) : (uint64_t)f, (e ? ((int)e - 150) : -149) + XL_DK16_BIAS); } if (s1.has_nan || (s1.pos_inf && s1.neg_inf)) { if (out_mean) *out_mean = (double)NAN; if (out_var) *out_var = (double)NAN; return; } if (s1.pos_inf || s1.neg_inf) { if (out_mean) *out_mean = s1.pos_inf ? (double)INFINITY : -(double)INFINITY; if (out_var) *out_var = (double)NAN; return; } double mean = xl_dk_round_f64(s1.pos, s1.neg, XL_DK16_LIMBS, XL_DK16_BIAS) / (double)n; xl_dk92_acc s2; memset(&s2, 0, sizeof s2); for (size_t i = 0; i < n; ++i) { double a = (double)x[i], b = -mean, dh = xl_d_add_rn(a, b), v = xl_d_sub_rn(dh, a), dl = xl_d_add_rn(xl_d_sub_rn(a, xl_d_sub_rn(dh, v)), xl_d_sub_rn(b, v)); xl_dk92_add_prod(&s2, dh, dh); if (dl != 0.0) { xl_dk92_add_prod(&s2, dh, dl); xl_dk92_add_prod(&s2, dh, dl); xl_dk92_add_prod(&s2, dl, dl); } } double var = xl_dk_round_f64(s2.pos, s2.neg, XL_DK92_LIMBS, XL_DK92_BIAS) / (double)n; if (var < 0.0) var = 0.0; if (out_mean) *out_mean = mean; if (out_var) *out_var = var; }",
     "static __device__ __forceinline__ double xl_welford_mean_f32(const float *x, size_t n) { double m = 0.0; xl_d_welford_bucket_f32(x, n, &m, NULL); return m; }",
     "static __device__ __forceinline__ double xl_welford_var_f32(const float *x, size_t n) { double v = 0.0; xl_d_welford_bucket_f32(x, n, NULL, &v); return v; }",
     "static __device__ __forceinline__ double xl_hist_logsumexp_u8(const uint8_t *codes, size_t n, const float *lut256, double beta) { if (!codes || !lut256 || n == 0) return -(double)INFINITY; uint32_t hist[256]; memset(hist, 0, sizeof hist); for (size_t i = 0; i < n; ++i) hist[codes[i]]++; double m = -(double)INFINITY; int seen = 0; for (int b = 0; b < 256; ++b) { if (!hist[b]) continue; double v = beta * (double)lut256[b]; if (isnan(v)) return (double)NAN; if (!seen || v > m) { m = v; seen = 1; } } if (!seen || isinf(m)) return m; double s = 0.0; for (int b = 0; b < 256; ++b) if (hist[b]) s += (double)hist[b] * exp(beta * (double)lut256[b] - m); return m + log(s); }",
@@ -104,8 +141,7 @@ _CUDA_JEWELS_EXTENDED: list[str] = [
 ]
 
 _WGSL_MISSING_BUILTINS = {
-    "log_fast", "erf_fast", "softplus", "softplus_fast",
-    "normcdf", "normcdf_fast", "sinh", "cosh", "erff", "log1pf",
+    "erff", "log1pf",
 }
 
 WGSL_WG = 64  # @workgroup_size
@@ -274,6 +310,55 @@ class ParMapper:
                     stack.extend(_stmts(n.otherwise))
         return False
 
+    def _acc_used_outside_updates(
+        self,
+        body: xlc.Block,
+        acc: str,
+        updates: list[tuple[xlc.Assign, Optional[xlc.If]]],
+    ) -> bool:
+        """True if reduction accumulator `acc` is referenced outside its reduction updates."""
+        upd_assigns = {id(a) for a, _ in updates}
+        upd_guards = {id(g) for _, g in updates if g is not None}
+
+        def walk(stmts: Any) -> bool:
+            for s in _stmts(stmts):
+                if isinstance(s, xlc.Let):
+                    if acc in _names_in(s.expr):
+                        return True
+                elif isinstance(s, xlc.Assign):
+                    if id(s) not in upd_assigns:
+                        if acc in _names_in(s.target) or acc in _names_in(s.expr):
+                            return True
+                elif isinstance(s, xlc.If):
+                    if id(s) not in upd_guards and acc in _names_in(s.cond):
+                        return True
+                    if walk(s.then):
+                        return True
+                    if isinstance(s.otherwise, xlc.If):
+                        if walk([s.otherwise]):
+                            return True
+                    elif s.otherwise is not None and walk(s.otherwise):
+                        return True
+                elif isinstance(s, xlc.For):
+                    if acc in _names_in(s.start) or acc in _names_in(s.end):
+                        return True
+                    if walk(s.body):
+                        return True
+                elif isinstance(s, xlc.While):
+                    if acc in _names_in(s.cond):
+                        return True
+                    if walk(s.body):
+                        return True
+                elif isinstance(s, xlc.ExprStmt):
+                    if acc in _names_in(s.expr):
+                        return True
+                elif isinstance(s, xlc.Return):
+                    if acc in _names_in(s.expr):
+                        return True
+            return False
+
+        return walk(body)
+
     def _classify_1d_strict(self, loop: "xlc.For", types: dict[str, "xlc.Type"]) -> Optional[ParInfo]:
         lv = loop.var
         local: set[str] = set()
@@ -345,6 +430,8 @@ class ParMapper:
                 return None
 
         for name, wkeys in writes.items():
+            if len(set(wkeys)) > 1:
+                return None
             for ix, key in _reads_of(loop.body, name):
                 if ix is None or key not in wkeys:
                     return None
@@ -352,12 +439,20 @@ class ParMapper:
         kparams = getattr(self, "_kernel_params", set())
         if not acc_updates and writes:
             return ParInfo("elementwise", loop)
-        if len(acc_updates) == 1 and not writes:
+        if len(acc_updates) == 1:
             acc, updates = next(iter(acc_updates.items()))
             if acc in kparams:
                 return None
             op = self._reduction_op(acc, updates)
-            if op is not None:
+            if op is None:
+                return None
+            if self._acc_used_outside_updates(loop.body, acc, updates):
+                return None
+            if not writes:
+                return ParInfo("reduction", loop, acc, op, types.get(acc))
+            # Fused store + reduction (e.g. `out[i] = e; s += e`):
+            # safe when every written array is injective in `lv` and NOT read in the loop body
+            if all(not _reads_of_excluding_write_targets(loop.body, wname) for wname in writes):
                 return ParInfo("reduction", loop, acc, op, types.get(acc))
         return None
 
@@ -412,18 +507,28 @@ class ParMapper:
         op: Optional[str] = None
         for a, guard in updates:
             if a.op in ("+=", "*="):
+                if acc in _names_in(a.expr):
+                    return None
                 cur = {"+=": "+", "*=": "*"}[a.op]
             elif a.op == "=":
                 e = a.expr
                 if isinstance(e, xlc.Bin) and e.op in ("+", "*") and (
-                        (isinstance(e.left, xlc.Ident) and e.left.name == acc)
-                        or (isinstance(e.right, xlc.Ident) and e.right.name == acc)):
+                        (isinstance(e.left, xlc.Ident) and e.left.name == acc and acc not in _names_in(e.right))
+                        or (isinstance(e.right, xlc.Ident) and e.right.name == acc and acc not in _names_in(e.left))):
                     cur = e.op
+                elif (isinstance(e, xlc.Call) and e.name in ("max", "fmax", "min", "fmin")
+                        and len(e.args) == 2 and (
+                            (isinstance(e.args[0], xlc.Ident) and e.args[0].name == acc and acc not in _names_in(e.args[1]))
+                            or (isinstance(e.args[1], xlc.Ident) and e.args[1].name == acc and acc not in _names_in(e.args[0]))
+                        )):
+                    cur = "max" if e.name in ("max", "fmax") else "min"
                 elif guard is not None and isinstance(guard.cond, xlc.Bin) and guard.cond.op in (">", "<"):
                     c = guard.cond
-                    if isinstance(c.right, xlc.Ident) and c.right.name == acc:
+                    if acc in _names_in(a.expr):
+                        return None
+                    if isinstance(c.right, xlc.Ident) and c.right.name == acc and acc not in _names_in(c.left):
                         cur = "max" if c.op == ">" else "min"
-                    elif isinstance(c.left, xlc.Ident) and c.left.name == acc:
+                    elif isinstance(c.left, xlc.Ident) and c.left.name == acc and acc not in _names_in(c.right):
                         cur = "max" if c.op == "<" else "min"
                     else:
                         return None
@@ -436,6 +541,65 @@ class ParMapper:
             elif op != cur:
                 return None
         return op
+
+    def _is_uniform_expr(self, e: Optional[xlc.Node], uniform_vars: set[str]) -> bool:
+        """True iff `e` depends only on uniform scalar/dim params/consts (no array reads/writes/calls)."""
+        if e is None:
+            return False
+        if isinstance(e, (xlc.Num, xlc.BoolLit)):
+            return True
+        if isinstance(e, xlc.Ident):
+            return (
+                e.name in uniform_vars
+                or e.name in getattr(self.ck, "consts", {})
+                or e.name in getattr(self.ck, "genv", {})
+            )
+        if isinstance(e, xlc.Un):
+            return self._is_uniform_expr(e.expr, uniform_vars)
+        if isinstance(e, xlc.Bin):
+            return self._is_uniform_expr(e.left, uniform_vars) and self._is_uniform_expr(e.right, uniform_vars)
+        if isinstance(e, xlc.Cast):
+            return self._is_uniform_expr(e.expr, uniform_vars)
+        if isinstance(e, xlc.Ternary):
+            return (
+                self._is_uniform_expr(e.cond, uniform_vars)
+                and self._is_uniform_expr(e.a, uniform_vars)
+                and self._is_uniform_expr(e.b, uniform_vars)
+            )
+        if isinstance(e, xlc.Call) and e.name in ("bits_f32", "from_bits_f32"):
+            return all(self._is_uniform_expr(a, uniform_vars) for a in e.args)
+        return False
+
+    def _is_uniform_early_return_guard(
+        self, s: xlc.If, uniform_vars: set[str], cur_env: dict[str, "xlc.Type"]
+    ) -> bool:
+        """True for uniform top-level early-return guard `if cond_uniform { [par_for...;] return }`."""
+        if s.otherwise is not None:
+            return False
+        if not self._is_uniform_expr(s.cond, uniform_vars):
+            return False
+        then_stmts = _stmts(s.then)
+        if not then_stmts:
+            return False
+        last = then_stmts[-1]
+        if not (isinstance(last, xlc.Return) and last.expr is None):
+            return False
+        branch_env = dict(cur_env)
+        for ts in then_stmts[:-1]:
+            if isinstance(ts, xlc.For):
+                info = self.classify_loop(ts, branch_env, private_arrays=set())
+                if info is None or info.kind not in ("elementwise", "elementwise_2d"):
+                    return False
+            elif isinstance(ts, xlc.Let):
+                t = self.ck.resolve(ts.type_ref) if ts.type_ref is not None else getattr(ts.expr, "ty", None)
+                if t is None or t.is_array or t.ptr:
+                    return False
+                if ts.expr is not None and not self._is_uniform_expr(ts.expr, uniform_vars):
+                    return False
+                branch_env[ts.name] = t
+            else:
+                return False
+        return True
 
     def _kernel_plan(self, body, env: dict[str, "xlc.Type"]) -> tuple[bool, str]:
         """(parallelizable, reason) for a whole @export kernel body."""
@@ -468,6 +632,7 @@ class ParMapper:
 
         saw_reduction = False
         cur_env = dict(env)
+        uniform_vars = {n for n, t in env.items() if not t.is_array and not t.ptr}
         for s in stmts:
             if isinstance(s, xlc.For):
                 info = self.classify_loop(s, cur_env, private_arrays=set())
@@ -479,6 +644,10 @@ class ParMapper:
                 t = self.ck.resolve(s.type_ref) if s.type_ref is not None else getattr(s.expr, "ty", None)
                 if t is not None:
                     cur_env[s.name] = t
+                    if not t.is_array and not t.ptr and (s.expr is None or self._is_uniform_expr(s.expr, uniform_vars)):
+                        uniform_vars.add(s.name)
+                continue
+            elif isinstance(s, xlc.If) and self._is_uniform_early_return_guard(s, uniform_vars, cur_env):
                 continue
             elif isinstance(s, xlc.Assign) and saw_reduction and s.op == "=":
                 if (isinstance(s.target, xlc.Index) and isinstance(s.target.base, xlc.Ident)
@@ -567,21 +736,229 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             queue.extend(_children(node))
         return needed
 
-    def _gen_wgsl_helper(self, fn: xlc.Fn, params: list[tuple[str, xlc.Type]], ret: xlc.Type) -> list[str]:
+    def _wgsl_helper_is_recursive(self, hname: str) -> bool:
+        visited: set[str] = set()
+        hfn = self._user_fn(hname)
+        if hfn is None:
+            return False
+        stack = [hfn.body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, xlc.Call):
+                if node.name == hname:
+                    return True
+                callee = self._user_fn(node.name)
+                if callee is not None and node.name not in visited:
+                    visited.add(node.name)
+                    stack.append(callee.body)
+            stack.extend(_children(node))
+        return False
+
+    def _wgsl_helper_return_info(self, body: xlc.Block) -> tuple[bool, bool, int]:
+        """Return (has_any_return, has_loop_return, stmt_count) for helper body."""
+        has_ret = [False]
+        loop_ret = [False]
+        count = [0]
+
+        def walk(stmts: Any, in_loop: bool) -> None:
+            for s in _stmts(stmts):
+                count[0] += 1
+                if isinstance(s, xlc.Return):
+                    has_ret[0] = True
+                    if in_loop:
+                        loop_ret[0] = True
+                elif isinstance(s, (xlc.For, xlc.While)):
+                    walk(s.body, True)
+                elif isinstance(s, xlc.If):
+                    walk(s.then, in_loop)
+                    if isinstance(s.otherwise, xlc.If):
+                        walk([s.otherwise], in_loop)
+                    elif s.otherwise is not None:
+                        walk(s.otherwise, in_loop)
+
+        walk(body, False)
+        return has_ret[0], loop_ret[0], count[0]
+
+    def _can_inline_wgsl_helper(
+        self, hfn: xlc.Fn, params: list[tuple[str, xlc.Type]], ret: xlc.Type
+    ) -> bool:
+        if ret.base != "void":
+            return False
+        if any(pt.ptr for _, pt in params):
+            return False
+        if self._wgsl_helper_is_recursive(hfn.name):
+            return False
+        _, loop_ret, scnt = self._wgsl_helper_return_info(hfn.body)
+        if loop_ret or scnt > 128:
+            return False
+        return True
+
+    def _classify_wgsl_helpers(
+        self,
+        roots: list[tuple[str, xlc.Fn, list[tuple[str, xlc.Type]], xlc.Type]],
+        helper_names: list[str],
+    ) -> dict[str, str]:
+        """Classify each called helper as 'scalar' | 'local_ptr' | 'inline' | 'unsupported'."""
+        modes: dict[str, str] = {}
+        for hname in helper_names:
+            hfn = self._user_fn(hname)
+            if hfn is None:
+                continue
+            hp, hr = self.ck.fns[hname]
+            if any(pt.ptr for _, pt in hp):
+                modes[hname] = "unsupported"
+            elif any(pt.is_array for _, pt in hp):
+                if all((not pt.is_array) or pt.is_static_shape for _, pt in hp):
+                    modes[hname] = "local_ptr"
+                elif self._can_inline_wgsl_helper(hfn, hp, hr):
+                    modes[hname] = "inline"
+                else:
+                    modes[hname] = "unsupported"
+            else:
+                modes[hname] = "scalar"
+
+        # Collect all call sites `(caller_name_or_None, is_expr_stmt, call_node, local_let_arrs)`
+        call_sites: list[tuple[Optional[str], bool, xlc.Call, dict[str, int]]] = []
+
+        def collect_from(caller_name: Optional[str], body: xlc.Block) -> None:
+            def walk_expr(e: Optional[xlc.Node], local_arrs: dict[str, int], stmt_call: Optional[xlc.Call] = None) -> None:
+                if e is None:
+                    return
+                if isinstance(e, xlc.Call):
+                    if e.name in modes:
+                        call_sites.append((caller_name, e is stmt_call, e, dict(local_arrs)))
+                for ch in _children(e):
+                    walk_expr(ch, local_arrs)
+
+            def walk_stmts(stmts: Any, local_arrs: dict[str, int]) -> None:
+                cur = dict(local_arrs)
+                for s in _stmts(stmts):
+                    if isinstance(s, xlc.Let):
+                        walk_expr(s.expr, cur)
+                        t = self.ck.resolve(s.type_ref) if s.type_ref is not None else getattr(s.expr, "ty", None)
+                        if t is not None and t.is_array and t.is_static_shape and not t.ptr:
+                            cur[s.name] = t.flat
+                    elif isinstance(s, xlc.Assign):
+                        walk_expr(s.target, cur)
+                        walk_expr(s.expr, cur)
+                    elif isinstance(s, xlc.ExprStmt):
+                        walk_expr(s.expr, cur, stmt_call=s.expr if isinstance(s.expr, xlc.Call) else None)
+                    elif isinstance(s, xlc.Return):
+                        walk_expr(s.expr, cur)
+                    elif isinstance(s, xlc.For):
+                        walk_expr(s.start, cur)
+                        walk_expr(s.end, cur)
+                        walk_stmts(s.body, cur)
+                    elif isinstance(s, xlc.While):
+                        walk_expr(s.cond, cur)
+                        walk_stmts(s.body, cur)
+                    elif isinstance(s, xlc.If):
+                        walk_expr(s.cond, cur)
+                        walk_stmts(s.then, cur)
+                        if isinstance(s.otherwise, xlc.If):
+                            walk_stmts([s.otherwise], cur)
+                        elif s.otherwise is not None:
+                            walk_stmts(s.otherwise, cur)
+
+            walk_stmts(body, {})
+
+        for _, rfn, _, _ in roots:
+            collect_from(None, rfn.body)
+        for hname in helper_names:
+            hfn = self._user_fn(hname)
+            if hfn is not None:
+                collect_from(hname, hfn.body)
+
+        # Fixed-point demotion: local_ptr -> inline -> unsupported
+        changed = True
+        while changed:
+            changed = False
+            for hname in helper_names:
+                mode = modes.get(hname)
+                if mode not in ("local_ptr", "inline"):
+                    continue
+                hfn = self._user_fn(hname)
+                assert hfn is not None
+                hp, hr = self.ck.fns[hname]
+                sites = [cs for cs in call_sites if cs[2].name == hname]
+                if mode == "local_ptr":
+                    ok_local = True
+                    for caller_name, _is_es, call_node, local_arrs in sites:
+                        caller_ptr_arrs: dict[str, int] = {}
+                        if caller_name is not None and modes.get(caller_name) == "local_ptr":
+                            chp, _ = self.ck.fns[caller_name]
+                            caller_ptr_arrs = {
+                                pn: pt.flat for pn, pt in chp
+                                if pt.is_array and pt.is_static_shape and not pt.ptr
+                            }
+                        avail = dict(caller_ptr_arrs)
+                        avail.update(local_arrs)
+                        for (_, pt), arg in zip(hp, call_node.args):
+                            if pt.is_array:
+                                if not (isinstance(arg, xlc.Ident) and avail.get(arg.name) == pt.flat):
+                                    ok_local = False
+                                    break
+                        if not ok_local:
+                            break
+                    if not ok_local:
+                        modes[hname] = "inline" if self._can_inline_wgsl_helper(hfn, hp, hr) else "unsupported"
+                        changed = True
+                        continue
+                if modes[hname] == "inline":
+                    ok_inline = self._can_inline_wgsl_helper(hfn, hp, hr)
+                    if ok_inline:
+                        for _caller_name, is_es, call_node, _local_arrs in sites:
+                            if not is_es:
+                                ok_inline = False
+                                break
+                            for (_, pt), arg in zip(hp, call_node.args):
+                                if pt.is_array and not isinstance(arg, (xlc.Ident, xlc.Index)):
+                                    ok_inline = False
+                                    break
+                            if not ok_inline:
+                                break
+                    if not ok_inline:
+                        modes[hname] = "unsupported"
+                        changed = True
+        return modes
+
+    def _gen_wgsl_helper(
+        self,
+        fn: xlc.Fn,
+        params: list[tuple[str, xlc.Type]],
+        ret: xlc.Type,
+        allow_local_ptr: bool = False,
+    ) -> list[str]:
+        param_parts: list[str] = []
+        ptr_params: set[str] = set()
         for pn, pt in params:
-            if pt.is_array or pt.ptr:
+            if pt.ptr:
                 raise xlc.XLError(
-                    f"wgsl target: helper {fn.name!r} parameter {pn}: {pt} uses array/pointer "
-                    "(only scalar/struct-value helpers are supported in WGSL)"
+                    f"wgsl target: helper {fn.name!r} parameter {pn}: {pt} uses pointer "
+                    "(only scalar/struct-value or local static array helpers are supported in WGSL)"
                 )
-        ps = ", ".join(f"{n}: {self.wtype(t)}" for n, t in params)
+            if pt.is_array:
+                if allow_local_ptr and pt.is_static_shape:
+                    param_parts.append(f"{pn}: ptr<function, array<{self.wtype(pt)}, {pt.flat}>>")
+                    ptr_params.add(pn)
+                else:
+                    raise xlc.XLError(
+                        f"wgsl target: helper {fn.name!r} parameter {pn}: {pt} uses array/pointer "
+                        "(only scalar/struct-value, local static array, or inlined void helpers are supported in WGSL)"
+                    )
+            else:
+                param_parts.append(f"{pn}: {self.wtype(pt)}")
+        ps = ", ".join(param_parts)
         r_ann = "" if ret.base == "void" else f" -> {self.wtype(ret)}"
         self.lines = []
         self.ind = 0
         self._base_ren = {}
         self._ren = {}
+        self._wgsl_ptr_params = ptr_params
+        self._wgsl_array_slices = {}
+        self._wgsl_inline_return_is_break = False
         self._parallel = False
-        self._red = 0
+        self._kernel_saw_red = False
         self._private_arrays = set()
         self._private_array_nodes = []
         self.emit(f"fn xl_{fn.name}({ps}){r_ann} {{")
@@ -590,6 +967,67 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
         self.ind -= 1
         self.emit("}")
         return list(self.lines)
+
+    def _emit_wgsl_inlined_call(self, call: xlc.Call) -> None:
+        hfn = self._user_fn(call.name)
+        assert hfn is not None
+        hp, _ = self.ck.fns[call.name]
+        has_ret, _, _ = self._wgsl_helper_return_info(hfn.body)
+
+        old_ren = dict(getattr(self, "_ren", {}))
+        old_slices = dict(getattr(self, "_wgsl_array_slices", {}))
+        old_ptrs = set(getattr(self, "_wgsl_ptr_params", set()))
+        old_ret_brk = getattr(self, "_wgsl_inline_return_is_break", False)
+
+        self.emit("{")
+        self.ind += 1
+        new_ren: dict[str, str] = {}
+        new_slices: dict[str, tuple[str, Optional[str]]] = {}
+        for (pname, pt), arg in zip(hp, call.args):
+            if pt.is_array:
+                if isinstance(arg, xlc.Index):
+                    ptr, off = self._wgsl_index_parts(arg)
+                    if off != "0u":
+                        off_var = self.fresh("_inl_off")
+                        self.emit(f"let {off_var}: u32 = {off};")
+                        new_slices[pname] = (ptr, off_var)
+                    else:
+                        new_slices[pname] = (ptr, None)
+                elif isinstance(arg, xlc.Ident):
+                    if arg.name in old_slices:
+                        new_slices[pname] = old_slices[arg.name]
+                    elif arg.name in old_ptrs:
+                        new_slices[pname] = (f"(*{old_ren.get(arg.name, arg.name)})", None)
+                    else:
+                        new_slices[pname] = (old_ren.get(arg.name, arg.name), None)
+                else:
+                    raise xlc.XLError(f"wgsl target: cannot inline array argument to helper {call.name!r}")
+            else:
+                pvar = self.fresh(f"_inl_{pname}")
+                self.emit(f"var {pvar}: {self.wtype(pt)} = {self.expr(arg)};")
+                new_ren[pname] = pvar
+
+        self._ren = new_ren
+        self._wgsl_array_slices = new_slices
+        self._wgsl_ptr_params = set()
+        self._wgsl_inline_return_is_break = has_ret
+        try:
+            if has_ret:
+                self.emit("loop {")
+                self.ind += 1
+                self.gen_block(hfn.body, {n: t for n, t in hp}, top=False)
+                self.emit("break;")
+                self.ind -= 1
+                self.emit("}")
+            else:
+                self.gen_block(hfn.body, {n: t for n, t in hp}, top=False)
+        finally:
+            self._ren = old_ren
+            self._wgsl_array_slices = old_slices
+            self._wgsl_ptr_params = old_ptrs
+            self._wgsl_inline_return_is_break = old_ret_brk
+        self.ind -= 1
+        self.emit("}")
 
     def _gen_wgsl_kernel(
         self,
@@ -604,7 +1042,10 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
         self._kernel_no = k + 1
         self._base_ren = {pname: f"{pname}_{k}" for pname, _ in params}
         self._ren = self._base_ren
-        self._red = 0
+        self._wgsl_ptr_params = set()
+        self._wgsl_array_slices = {}
+        self._wgsl_inline_return_is_break = False
+        self._kernel_saw_red = False
         binds = []
         for idx, (pname, pt) in enumerate(params):
             gname = self._base_ren[pname]
@@ -647,7 +1088,12 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             "// generated by xlc_gpu v2.0 --target wgsl - do not edit",
             "fn xl_silu(x: f32) -> f32 { return x / (1.0 + exp(-clamp(x, -87.0, 88.0))); }",
             "fn xl_gelu(x: f32) -> f32 { let u = 0.7978845608 * (x + 0.044715 * x * x * x); return 0.5 * x * (1.0 + tanh(clamp(u, -15.0, 15.0))); }",
-            "fn xl_mish(x: f32) -> f32 { let sp = select(log(1.0 + exp(x)), x, x > 30.0); return x * tanh(sp); }",
+            "fn xl_softplus(x: f32) -> f32 { if (x != x) { return x; } let ax = abs(x); return max(x, 0.0) + log(1.0 + exp(-clamp(ax, 0.0, 88.0))); }",
+            "fn xl_mish(x: f32) -> f32 { return x * tanh(xl_softplus(x)); }",
+            "fn xl_log_fast(x: f32) -> f32 { if (x != x) { return x; } return log(max(x, 1e-30)); }",
+            "fn xl_erf_fast(x: f32) -> f32 { let ax = abs(x); let t = 1.0 / (1.0 + 0.3275911 * ax); let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-min(ax * ax, 88.0)); return select(y, -y, x < 0.0); }",
+            "fn xl_normcdf(x: f32) -> f32 { return 0.5 * (1.0 + xl_erf_fast(x * 0.7071067811865476)); }",
+            "fn xl_lcg_next(s: u32) -> u32 { return s * 1664525u + 1013904223u; }",
             "fn xl_ternlog_u32(a: u32, b: u32, c: u32, imm8: u32) -> u32 { let na = ~a; let nb = ~b; let nc = ~c; var r = 0u; r |= (na & nb & nc) & (0u - ((imm8 >> 0u) & 1u)); r |= (na & nb & c) & (0u - ((imm8 >> 1u) & 1u)); r |= (na & b & nc) & (0u - ((imm8 >> 2u) & 1u)); r |= (na & b & c) & (0u - ((imm8 >> 3u) & 1u)); r |= (a & nb & nc) & (0u - ((imm8 >> 4u) & 1u)); r |= (a & nb & c) & (0u - ((imm8 >> 5u) & 1u)); r |= (a & b & nc) & (0u - ((imm8 >> 6u) & 1u)); r |= (a & b & c) & (0u - ((imm8 >> 7u) & 1u)); return r; }",
             "fn xl_spear_fast_silu(x: f32) -> f32 { return 1.016356 * max(0.0, x) - 0.1584898; }",
             "fn xl_spear_fast_gelu(x: f32) -> f32 { return 1.0107188 * max(0.0, x) - 0.0576841; }",
@@ -703,13 +1149,19 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             raise xlc.XLError("wgsl target: requires at least one @export fn")
 
         helper_names = self._called_user_fns([(fn, p, r) for _, fn, p, r in roots])
-        self._wgsl_helpers = set(helper_names)
+        helper_modes = self._classify_wgsl_helpers(roots, helper_names)
+        self._wgsl_helpers = {h for h, m in helper_modes.items() if m in ("scalar", "local_ptr")}
+        self._wgsl_local_ptr_helpers = {h for h, m in helper_modes.items() if m == "local_ptr"}
+        self._wgsl_inlined_helpers = {h for h, m in helper_modes.items() if m == "inline"}
         helpers: list[str] = []
         for hname in helper_names:
             hfn = self._user_fn(hname)
             if hfn is not None:
+                mode = helper_modes.get(hname, "scalar")
+                if mode == "inline":
+                    continue
                 hp, hr = self.ck.fns[hname]
-                helpers.extend(self._gen_wgsl_helper(hfn, hp, hr))
+                helpers.extend(self._gen_wgsl_helper(hfn, hp, hr, allow_local_ptr=(mode == "local_ptr")))
                 helpers.append("")
 
         fns: list[str] = []
@@ -753,10 +1205,25 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
                     self.emit(f"var {s.name}: array<{self.wtype(t)}, {t.flat}>;")
                     if s.expr is not None and not self.is_zero(s.expr):
                         k = self.fresh("_i")
-                        val = self.expr(s.expr)
-                        self.emit(
-                            f"for (var {k}: u32 = 0u; {k} < {t.flat}u; {k} = {k} + 1u) {{ {s.name}[{k}] = {val}; }}"
-                        )
+                        if getattr(s.expr, "ty", None) is not None and s.expr.ty.is_array:
+                            if isinstance(s.expr, xlc.Index):
+                                ptr, base_off = self._wgsl_index_parts(s.expr)
+                                src_elem = f"{ptr}[{k}]" if base_off == "0u" else f"{ptr}[({base_off}) + {k}]"
+                            elif isinstance(s.expr, xlc.Ident) and s.expr.name in getattr(self, "_wgsl_array_slices", {}):
+                                ptr, base_off = self._wgsl_array_slices[s.expr.name]
+                                src_elem = f"{ptr}[{k}]" if base_off is None else f"{ptr}[({base_off}) + {k}]"
+                            elif isinstance(s.expr, xlc.Ident) and s.expr.name in getattr(self, "_wgsl_ptr_params", set()):
+                                src_elem = f"(*{self.expr(s.expr)})[{k}]"
+                            else:
+                                src_elem = f"{self.expr(s.expr)}[{k}]"
+                            self.emit(
+                                f"for (var {k}: u32 = 0u; {k} < {t.flat}u; {k} = {k} + 1u) {{ {s.name}[{k}] = {src_elem}; }}"
+                            )
+                        else:
+                            val = self.expr(s.expr)
+                            self.emit(
+                                f"for (var {k}: u32 = 0u; {k} < {t.flat}u; {k} = {k} + 1u) {{ {s.name}[{k}] = {val}; }}"
+                            )
             else:
                 init = (
                     self.expr(s.expr)
@@ -767,7 +1234,7 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             return
         if isinstance(s, xlc.Assign):
             if (getattr(self, "_top_level", False) and getattr(self, "_parallel", False)
-                    and getattr(self, "_red", 0) > 0 and isinstance(s.target, xlc.Index)):
+                    and getattr(self, "_kernel_saw_red", False) and isinstance(s.target, xlc.Index)):
                 self.emit(f"if (_gid.x == 0u) {{ {self.expr(s.target)} {s.op} {self.expr(s.expr)}; }}")
                 return
             self.emit(f"{self.expr(s.target)} {s.op} {self.expr(s.expr)};")
@@ -792,9 +1259,14 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             self.emit("}")
             return
         if isinstance(s, xlc.If):
+            keep_top = (
+                getattr(self, "_top_level", False)
+                and getattr(self, "_parallel", False)
+                and s.otherwise is None
+            )
             self.emit(f"if ({self.expr(s.cond)}) {{")
             self.ind += 1
-            self.gen_block(s.then, dict(env))
+            self.gen_block(s.then, dict(env), top=keep_top)
             self.ind -= 1
             if s.otherwise is not None:
                 self.emit("} else {")
@@ -807,6 +1279,9 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             self.emit("}")
             return
         if isinstance(s, xlc.Return):
+            if getattr(self, "_wgsl_inline_return_is_break", False):
+                self.emit("break;")
+                return
             self.emit("return" + (f" {self.expr(s.expr)}" if s.expr else "") + ";")
             return
         if isinstance(s, xlc.Break):
@@ -816,6 +1291,9 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             self.emit("continue;")
             return
         if isinstance(s, xlc.ExprStmt):
+            if isinstance(s.expr, xlc.Call) and s.expr.name in getattr(self, "_wgsl_inlined_helpers", set()):
+                self._emit_wgsl_inlined_call(s.expr)
+                return
             self.emit(f"{self.expr(s.expr)};")
             return
         raise xlc.XLError(f"wgsl target: unhandled {type(s).__name__}")
@@ -840,16 +1318,22 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
         if info.kind == "elementwise_2d" and info.inner_loop is not None:
             inner_l = info.inner_loop
             s0 = self.fresh("_s0")
+            e0 = self.fresh("_e0")
             s1 = self.fresh("_s1")
+            e1 = self.fresh("_e1")
             nr = self.fresh("_nr")
             nc = self.fresh("_nc")
             tot = self.fresh("_tot")
             g = self.fresh("_g2d")
             self.emit(f"let {s0}: u32 = u32({self.expr(loop.start)});")
-            self.emit(f"let {nr}: u32 = u32({self.expr(loop.end)}) - {s0};")
+            self.emit(f"let {e0}: u32 = u32({self.expr(loop.end)});")
             self.emit(f"let {s1}: u32 = u32({self.expr(inner_l.start)});")
-            self.emit(f"let {nc}: u32 = u32({self.expr(inner_l.end)}) - {s1};")
-            self.emit(f"if ({nc} > 0u) {{")
+            self.emit(f"let {e1}: u32 = u32({self.expr(inner_l.end)});")
+            self.emit(f"if ({e0} > {s0} && {e1} > {s1}) {{")
+            self.ind += 1
+            self.emit(f"let {nr}: u32 = {e0} - {s0};")
+            self.emit(f"let {nc}: u32 = {e1} - {s1};")
+            self.emit(f"if ({nc} > 0u && {nr} <= 0xFFFFFFFFu / {nc}) {{")
             self.ind += 1
             self.emit(f"let {tot}: u32 = {nr} * {nc};")
             self.emit(f"for (var {g}: u32 = _gid.x; {g} < {tot}; {g} = {g} + {stride}) {{")
@@ -861,6 +1345,8 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
             inner[inner_l.var] = xlc.Type("usize")
             self._emit_hoisted_priv_wgsl(inner)
             self.gen_block(inner_l.body, inner)
+            self.ind -= 1
+            self.emit("}")
             self.ind -= 1
             self.emit("}")
             self.ind -= 1
@@ -885,6 +1371,7 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
         # reduction: per-thread partial, workgroup tree, broadcast
         k = self._red
         self._red += 1
+        self._kernel_saw_red = True
         acc = info.acc
         at = info.acc_type or xlc.Type("f32")
         ct = self.wtype(at)
@@ -934,7 +1421,13 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
         ren = getattr(self, "_ren", {})
         base_off: Optional[str] = None
         if isinstance(e.base, xlc.Ident):
-            ptr = ren.get(e.base.name, e.base.name)
+            slices = getattr(self, "_wgsl_array_slices", {})
+            if e.base.name in slices:
+                ptr, base_off = slices[e.base.name]
+            else:
+                ptr = ren.get(e.base.name, e.base.name)
+                if e.base.name in getattr(self, "_wgsl_ptr_params", set()):
+                    ptr = f"(*{ptr})"
         elif isinstance(e.base, xlc.Index):
             ptr, base_off = self._wgsl_index_parts(e.base)
         else:
@@ -1062,11 +1555,40 @@ class WGSLCodegen(ParMapper, xlc.Codegen):
                 return f"xl_valuation_rbf_keep_f32(f32({args[0]}), u32({args[1]}))"
             if n in ("up_signsafe", "down_signsafe"):
                 return f"xl_{n}(f32({args[0]}), f32({args[1]}), f32({args[2]}))"
-            if n in ("warp_reduce_sum_f32", "warp_reduce_max_f32"):
-                return f"({args[0]})"
+            if n == "bits_f32":
+                return f"bitcast<u32>(f32({args[0]}))"
+            if n == "from_bits_f32":
+                return f"bitcast<f32>(u32({args[0]}))"
+            if n == "popcount":
+                return f"countOneBits(u32({args[0]}))"
+            if n == "lcg_next":
+                return f"xl_lcg_next(u32({args[0]}))"
+            if n in ("softplus", "softplus_fast"):
+                return f"xl_softplus(f32({args[0]}))"
+            if n == "log_fast":
+                return f"xl_log_fast(f32({args[0]}))"
+            if n == "erf_fast":
+                return f"xl_erf_fast(f32({args[0]}))"
+            if n in ("normcdf", "normcdf_fast"):
+                return f"xl_normcdf(f32({args[0]}))"
+            if n in ("warp_reduce_sum_f32", "warp_reduce_max_f32", "warp_reduce_sum_f64"):
+                raise xlc.XLError(f"wgsl target: {n!r} requires subgroup/warp shuffle (not supported in WGSL)")
             if n in _WGSL_MISSING_BUILTINS:
                 raise xlc.XLError(f"wgsl target: builtin {n!r} is not implemented for WGSL")
             if n in getattr(self, "_wgsl_helpers", set()):
+                if n in getattr(self, "_wgsl_local_ptr_helpers", set()):
+                    hp, _ = self.ck.fns[n]
+                    ptr_params = getattr(self, "_wgsl_ptr_params", set())
+                    call_args: list[str] = []
+                    for (_pn, pt), arg_node, arg_str in zip(hp, e.args, args):
+                        if pt.is_array:
+                            if isinstance(arg_node, xlc.Ident) and arg_node.name in ptr_params:
+                                call_args.append(arg_str)
+                            else:
+                                call_args.append(f"&{arg_str}")
+                        else:
+                            call_args.append(arg_str)
+                    return f"xl_{n}({', '.join(call_args)})"
                 return f"xl_{n}({', '.join(args)})"
             if self._user_fn(n) is not None:
                 raise xlc.XLError(f"wgsl target: call to non-@export helper {n!r} is not supported (helpers are not emitted)")
@@ -1139,7 +1661,7 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         self.ind -= 1
         self.emit("}")
         if self._is_export and self.host:
-            launchers.extend(self.host_launcher(cname, params, par, self._red > 0))
+            launchers.extend(self.host_launcher(cname, params, par, self._red > 0, fn=fn))
         if self._is_export and self.cuda_graph:
             graphs.extend(self.cuda_graph_launcher(cname, params, par, self._red > 0))
         return list(self.lines)
@@ -1183,7 +1705,11 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "#ifndef XL_GPU_FAST_MATH",
             "#define XL_GPU_FAST_MATH",
             "static __device__ __forceinline__ float xl_clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }",
+            "static __device__ __forceinline__ double xl_clamp(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }",
             "static __device__ __forceinline__ int xl_clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }",
+            "static __device__ __forceinline__ int64_t xl_clamp(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : (v > hi ? hi : v); }",
+            "static __device__ __forceinline__ uint32_t xl_clamp(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : (v > hi ? hi : v); }",
+            "static __device__ __forceinline__ uint64_t xl_clamp(uint64_t v, uint64_t lo, uint64_t hi) { return v < lo ? lo : (v > hi ? hi : v); }",
             "#if defined(__CUDA_ARCH__)",
             "static __device__ __forceinline__ float xl_exp_fast(float x) { return __expf(x); }",
             "static __device__ __forceinline__ float xl_tanh_fast(float x) { return tanhf(x); }",
@@ -1418,12 +1944,16 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "#define XL_MERSENNE61 ((1ULL << 61) - 1ULL)",
             "static __device__ __forceinline__ uint64_t xl_add_m61(uint64_t a, uint64_t b) { uint64_t s = a + b; return s >= XL_MERSENNE61 ? s - XL_MERSENNE61 : s; }",
             "static __device__ __forceinline__ uint64_t xl_sub_m61(uint64_t a, uint64_t b) { return a >= b ? a - b : a + XL_MERSENNE61 - b; }",
-            "static __device__ __forceinline__ uint64_t xl_mul_m61(uint64_t a, uint64_t b) {",
+            "static __device__ __forceinline__ void xl_d_mul64_128(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {",
             "  uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32, b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;",
             "  uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;",
             "  uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);",
-            "  uint64_t lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);",
-            "  uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);",
+            "  *lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);",
+            "  *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);",
+            "}",
+            "static __device__ __forceinline__ uint64_t xl_mul_m61(uint64_t a, uint64_t b) {",
+            "  uint64_t hi = 0ULL, lo = 0ULL;",
+            "  xl_d_mul64_128(a, b, &hi, &lo);",
             "  uint64_t s = (lo & XL_MERSENNE61) + ((hi << 3) | (lo >> 61));",
             "  if (s >= XL_MERSENNE61) s -= XL_MERSENNE61;",
             "  if (s >= XL_MERSENNE61) s -= XL_MERSENNE61;",
@@ -1503,9 +2033,9 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "static inline int xl_graph_pipeline_end(xl_graph_pipeline_t *p) {",
             "  if (cudaStreamEndCapture(p->stream, &p->graph) != cudaSuccess) return 1;",
             "#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000",
-            "  if (cudaGraphInstantiate(&p->exec, p->graph, 0) != cudaSuccess) return 1;",
+            "  if (cudaGraphInstantiate(&p->exec, p->graph, 0) != cudaSuccess) { cudaGraphDestroy(p->graph); p->graph = nullptr; return 1; }",
             "#else",
-            "  if (cudaGraphInstantiate(&p->exec, p->graph, nullptr, nullptr, 0) != cudaSuccess) return 1;",
+            "  if (cudaGraphInstantiate(&p->exec, p->graph, nullptr, nullptr, 0) != cudaSuccess) { cudaGraphDestroy(p->graph); p->graph = nullptr; return 1; }",
             "#endif",
             "  p->captured = 1;",
             "  return 0;",
@@ -1522,6 +2052,68 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "",
         ]
 
+    def _write_only_param_indices(
+        self,
+        fn: Optional[xlc.Fn],
+        params: list[tuple[str, xlc.Type]],
+        written_idxs: Optional[set[int]],
+    ) -> set[int]:
+        """Indices of array params written in `fn` and never read before full initialization."""
+        if fn is None or written_idxs is None:
+            return set()
+        arr_params = {n: (idx, t) for idx, (n, t) in enumerate(params) if t.is_array}
+        if not arr_params:
+            return set()
+        read_before_write: set[str] = set()
+        fully_written: set[str] = set()
+
+        def _dim_matches_end(dim: Any, end_e: xlc.Node) -> bool:
+            if isinstance(dim, int):
+                if isinstance(end_e, xlc.Num) and not xlc.num_is_float(end_e.raw):
+                    return int(end_e.raw, 0) == dim
+                if isinstance(end_e, xlc.Ident) and end_e.name in getattr(self.ck, "consts", {}):
+                    return self.ck.consts[end_e.name] == dim
+                return False
+            return isinstance(end_e, xlc.Ident) and end_e.name == str(dim)
+
+        def _full_1d_overwrites(st: xlc.Node) -> set[str]:
+            out_names: set[str] = set()
+            if not isinstance(st, xlc.For):
+                return out_names
+            if not (isinstance(st.start, xlc.Num) and not xlc.num_is_float(st.start.raw) and int(st.start.raw, 0) == 0):
+                return out_names
+            for bst in _stmts(st.body):
+                if (
+                    isinstance(bst, xlc.Assign)
+                    and bst.op == "="
+                    and isinstance(bst.target, xlc.Index)
+                    and isinstance(bst.target.base, xlc.Ident)
+                    and len(bst.target.indices) == 1
+                    and isinstance(bst.target.indices[0], xlc.Ident)
+                    and bst.target.indices[0].name == st.var
+                ):
+                    pname = bst.target.base.name
+                    if pname in arr_params:
+                        _, pt = arr_params[pname]
+                        if len(pt.dims) == 1 and _dim_matches_end(pt.dims[0], st.end):
+                            out_names.add(pname)
+            return out_names
+
+        for st in _stmts(fn.body):
+            for pname in arr_params:
+                if pname in fully_written or pname in read_before_write:
+                    continue
+                if _reads_of_excluding_write_targets(st, pname):
+                    read_before_write.add(pname)
+            for pname in _full_1d_overwrites(st):
+                if pname not in read_before_write:
+                    fully_written.add(pname)
+
+        return {
+            idx for pname, (idx, _) in arr_params.items()
+            if idx in written_idxs and pname not in read_before_write
+        }
+
     def cuda_graph_launcher(self, name: str, params: list, par: bool, red: bool) -> list[str]:
         """Emit CUDA Graph capture / replay / destroy wrappers for one kernel."""
         if any(t.ptr for _, t in params):
@@ -1533,7 +2125,9 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         T = 256
         arrays = [(n, t) for n, t in params if t.is_array]
         static_lens = [t.flat for _, t in arrays if t.is_static_shape]
-        if any(not t.is_static_shape for _, t in arrays):
+        dynamic = any(not t.is_static_shape for _, t in arrays)
+        dyn_blocks = dynamic and par and not red
+        if dynamic:
             blocks = 1 if (red or not par) else 256
         else:
             maxn = max(static_lens or [1])
@@ -1542,6 +2136,26 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         sig_parts = [f"{self.ctype(t)} *d_{n}" if t.is_array else f"{self.ctype(t)} {n}" for n, t in params]
         sig = ", ".join(sig_parts + ["cudaStream_t stream"]) if sig_parts else "cudaStream_t stream"
         kargs = ", ".join(f"d_{n}" if t.is_array else n for n, t in params)
+        dyn_lines: list[str] = []
+        blocks_expr = str(blocks)
+        if dyn_blocks:
+            dyn_lines.append("  size_t _max_cnt = 0;")
+            for _n, t in arrays:
+                if t.is_static_shape:
+                    dyn_lines.append(f"  if ((size_t){t.flat} > _max_cnt) _max_cnt = (size_t){t.flat};")
+                else:
+                    dyn_lines.append("  { size_t _cnt = 1, _d = 0;")
+                    for d in t.dims:
+                        d_expr = str(d) if isinstance(d, int) else f"(size_t)({d})"
+                        dyn_lines.append(f"    _d = {d_expr};")
+                        dyn_lines.append("    if (_d > 0 && _cnt > SIZE_MAX / _d) return 1;")
+                        dyn_lines.append("    _cnt *= _d;")
+                    dyn_lines.append("    if (_cnt > _max_cnt) _max_cnt = _cnt; }")
+            dyn_lines.append(
+                f"  size_t _blocks = (_max_cnt == 0) ? 1 : ((_max_cnt > SIZE_MAX - {T - 1}) ? 4096 : ((_max_cnt + {T - 1}) / {T}));"
+            )
+            dyn_lines.append("  if (_blocks > 4096) _blocks = 4096;")
+            blocks_expr = "(unsigned)_blocks"
         return [
             f"typedef struct xl_graph_{name}_t {{",
             "  cudaGraph_t graph;",
@@ -1551,14 +2165,15 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             f"}} xl_graph_{name}_t;",
             f"static inline int xl_graph_{name}_capture(xl_graph_{name}_t *g, {sig}) {{",
             "  g->graph = nullptr; g->exec = nullptr; g->stream = stream; g->captured = 0;",
+            *dyn_lines,
             "  if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) return 1;",
-            f"  xl_{name}<<<dim3({blocks}), dim3({threads}), 0, stream>>>({kargs});",
+            f"  xl_{name}<<<dim3({blocks_expr}), dim3({threads}), 0, stream>>>({kargs});",
             "  if (cudaGetLastError() != cudaSuccess) { cudaGraph_t _tmp = nullptr; cudaStreamEndCapture(stream, &_tmp); if (_tmp) cudaGraphDestroy(_tmp); return 1; }",
             "  if (cudaStreamEndCapture(stream, &g->graph) != cudaSuccess) return 1;",
             "#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000",
-            "  if (cudaGraphInstantiate(&g->exec, g->graph, 0) != cudaSuccess) return 1;",
+            "  if (cudaGraphInstantiate(&g->exec, g->graph, 0) != cudaSuccess) { cudaGraphDestroy(g->graph); g->graph = nullptr; return 1; }",
             "#else",
-            "  if (cudaGraphInstantiate(&g->exec, g->graph, nullptr, nullptr, 0) != cudaSuccess) return 1;",
+            "  if (cudaGraphInstantiate(&g->exec, g->graph, nullptr, nullptr, 0) != cudaSuccess) { cudaGraphDestroy(g->graph); g->graph = nullptr; return 1; }",
             "#endif",
             "  g->captured = 1;",
             "  return 0;",
@@ -1575,7 +2190,7 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             "",
         ]
 
-    def host_launcher(self, name: str, params: list, par: bool, red: bool) -> list[str]:
+    def host_launcher(self, name: str, params: list, par: bool, red: bool, fn: Optional[xlc.Fn] = None) -> list[str]:
         """The host-side wrapper for one kernel: `int xl_launch_<name>(same args)`."""
         arrays = [(n, t) for n, t in params if t.is_array]
         if any(t.ptr for _, t in params):
@@ -1585,6 +2200,7 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             return [f"// xl_launch_{name}: not emitted (struct or pointer parameter)"]
         T = 256
         dynamic = any(not t.is_static_shape for _, t in arrays)
+        dyn_blocks = dynamic and par and not red
         if dynamic:
             blocks = 1 if (red or not par) else 256
         else:
@@ -1593,23 +2209,58 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         threads = 1 if not par else T
         sig = ", ".join(f"{self.ctype(t)} *{n}" if t.is_array else f"{self.ctype(t)} {n}" for n, t in params)
         args = ", ".join(f"({self.ctype(t)} *)d_{n}" if t.is_array else n for n, t in params)
+        written_idxs = self._analyzer().fn_written_param_indices(fn) if fn is not None else None
+        write_only_idxs = self._write_only_param_indices(fn, params, written_idxs)
+        launch_comment = "dynamic" if dyn_blocks else str(blocks)
         code = [
-            f"// launch: dim3({blocks}), dim3({threads})" + (" - one block: the reduction is block-wide" if red else ""),
+            f"// launch: dim3({launch_comment}), dim3({threads})" + (" - one block: the reduction is block-wide" if red else ""),
             f"static int xl_launch_{name}({sig}) {{",
             "  int _rc = 1;",
         ]
+        if dyn_blocks:
+            code.append("  size_t _max_cnt = 0;")
+            code.append("  size_t _blocks = 1;")
         for n, t in arrays:
             code.append(f"  void *d_{n} = nullptr;")
-        for n, t in arrays:
-            sz_expr = t.flat_c_expr()
-            code.append(f"  if (cudaMalloc(&d_{n}, sizeof({self.ctype(t)}) * ({sz_expr})) != cudaSuccess) goto done;")
-            code.append(f"  if (cudaMemcpy(d_{n}, {n}, sizeof({self.ctype(t)}) * ({sz_expr}), cudaMemcpyHostToDevice) != cudaSuccess) goto done;")
-        code.append(f"  xl_{name}<<<dim3({blocks}), dim3({threads})>>>({args});")
+            code.append(f"  size_t _bytes_{n} = 0;")
+        for idx, (n, t) in enumerate(params):
+            if not t.is_array:
+                continue
+            if t.is_static_shape:
+                code.append(f"  if ((size_t){t.flat} > SIZE_MAX / sizeof({self.ctype(t)})) goto done;")
+                if dyn_blocks:
+                    code.append(f"  if ((size_t){t.flat} > _max_cnt) _max_cnt = (size_t){t.flat};")
+                code.append(f"  _bytes_{n} = (size_t){t.flat} * sizeof({self.ctype(t)});")
+            else:
+                code.append("  { size_t _cnt = 1, _d = 0;")
+                for d in t.dims:
+                    d_expr = str(d) if isinstance(d, int) else f"(size_t)({d})"
+                    code.append(f"    _d = {d_expr};")
+                    code.append("    if (_d > 0 && _cnt > SIZE_MAX / _d) goto done;")
+                    code.append("    _cnt *= _d;")
+                if dyn_blocks:
+                    code.append("    if (_cnt > _max_cnt) _max_cnt = _cnt;")
+                code.append(f"    if (_cnt > SIZE_MAX / sizeof({self.ctype(t)})) goto done;")
+                code.append(f"    _bytes_{n} = _cnt * sizeof({self.ctype(t)}); }}")
+            code.append(f"  if (cudaMalloc(&d_{n}, _bytes_{n}) != cudaSuccess) goto done;")
+            if idx not in write_only_idxs:
+                code.append(f"  if (_bytes_{n} > 0 && cudaMemcpy(d_{n}, {n}, _bytes_{n}, cudaMemcpyHostToDevice) != cudaSuccess) goto done;")
+        if dyn_blocks:
+            code.append(
+                f"  _blocks = (_max_cnt == 0) ? 1 : ((_max_cnt > SIZE_MAX - {T - 1}) ? 4096 : ((_max_cnt + {T - 1}) / {T}));"
+            )
+            code.append("  if (_blocks > 4096) _blocks = 4096;")
+            code.append(f"  xl_{name}<<<dim3((unsigned)_blocks), dim3({threads})>>>({args});")
+        else:
+            code.append(f"  xl_{name}<<<dim3({blocks}), dim3({threads})>>>({args});")
         code.append("  if (cudaGetLastError() != cudaSuccess) goto done;")
         code.append("  if (cudaDeviceSynchronize() != cudaSuccess) goto done;")
-        for n, t in arrays:
-            sz_expr = t.flat_c_expr()
-            code.append(f"  if (cudaMemcpy({n}, d_{n}, sizeof({self.ctype(t)}) * ({sz_expr}), cudaMemcpyDeviceToHost) != cudaSuccess) goto done;")
+        for idx, (n, t) in enumerate(params):
+            if not t.is_array:
+                continue
+            if written_idxs is not None and idx not in written_idxs:
+                continue
+            code.append(f"  if (_bytes_{n} > 0 && cudaMemcpy({n}, d_{n}, _bytes_{n}, cudaMemcpyDeviceToHost) != cudaSuccess) goto done;")
         code.append("  _rc = 0;")
         code.append("done:")
         for n, t in arrays:
@@ -1635,6 +2286,14 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             if info is not None:
                 self._emit_parallel_for(info, env)
                 return
+        if (isinstance(s, xlc.If) and getattr(self, "_top_level", False)
+                and getattr(self, "_parallel", False) and s.otherwise is None):
+            self.emit(f"if ({self.expr(s.cond)}) {{")
+            self.ind += 1
+            self.gen_block(s.then, dict(env), top=True)
+            self.ind -= 1
+            self.emit("}")
+            return
         if (isinstance(s, xlc.Assign) and getattr(self, "_top_level", False)
                 and getattr(self, "_parallel", False) and getattr(self, "_red", 0) > 0
                 and isinstance(s.target, xlc.Index)):
@@ -1666,16 +2325,22 @@ class CUDACodegen(ParMapper, xlc.Codegen):
         if info.kind == "elementwise_2d" and info.inner_loop is not None:
             inner_l = info.inner_loop
             s0 = self.fresh("_s0")
+            e0 = self.fresh("_e0")
             s1 = self.fresh("_s1")
+            e1 = self.fresh("_e1")
             nr = self.fresh("_nr")
             nc = self.fresh("_nc")
             tot = self.fresh("_tot")
             g = self.fresh("_g2d")
             self.emit(f"const size_t {s0} = (size_t)({self.expr(loop.start)});")
-            self.emit(f"const size_t {nr} = (size_t)({self.expr(loop.end)}) - {s0};")
+            self.emit(f"const size_t {e0} = (size_t)({self.expr(loop.end)});")
             self.emit(f"const size_t {s1} = (size_t)({self.expr(inner_l.start)});")
-            self.emit(f"const size_t {nc} = (size_t)({self.expr(inner_l.end)}) - {s1};")
-            self.emit(f"if ({nc} > 0u) {{")
+            self.emit(f"const size_t {e1} = (size_t)({self.expr(inner_l.end)});")
+            self.emit(f"if ({e0} > {s0} && {e1} > {s1}) {{")
+            self.ind += 1
+            self.emit(f"const size_t {nr} = {e0} - {s0};")
+            self.emit(f"const size_t {nc} = {e1} - {s1};")
+            self.emit(f"if ({nc} > 0u && {nr} <= SIZE_MAX / {nc}) {{")
             self.ind += 1
             self.emit(f"const size_t {tot} = {nr} * {nc};")
             self.emit(f"for (size_t {g} = {tid}; {g} < {tot}; {g} += {stride}) {{")
@@ -1687,6 +2352,8 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             inner[inner_l.var] = xlc.Type("usize")
             self._emit_hoisted_priv_cuda(inner)
             self.gen_block(inner_l.body, inner)
+            self.ind -= 1
+            self.emit("}")
             self.ind -= 1
             self.emit("}")
             self.ind -= 1
@@ -1738,23 +2405,28 @@ class CUDACodegen(ParMapper, xlc.Codegen):
                 self.ind += 1
                 inner = dict(env)
                 inner[loop.var] = xlc.Type("usize")
-                for st in loop.body.stmts:
-                    if isinstance(st, xlc.Assign):
-                        m = self._match_kulisch_update(st)
-                        if m is not None and m[0] == acc:
-                            rhs = m[2]
-                            if isinstance(rhs, xlc.Bin) and rhs.op == "*":
-                                self.emit(
-                                    f"xl_kulisch_fma_{at.base}(&_acc{k}, &_acc_kc{k}, "
-                                    f"{self.expr(rhs.left)}, {self.expr(rhs.right)});"
-                                )
-                            else:
-                                self.emit(
-                                    f"xl_kulisch_add_{at.base}(&_acc{k}, &_acc_kc{k}, "
-                                    f"{self.expr(rhs)});"
-                                )
-                            continue
-                    self.gen_stmt(st, inner)
+                prev_top = getattr(self, "_top_level", False)
+                self._top_level = False
+                try:
+                    for st in loop.body.stmts:
+                        if isinstance(st, xlc.Assign):
+                            m = self._match_kulisch_update(st)
+                            if m is not None and m[0] == acc:
+                                rhs = m[2]
+                                if isinstance(rhs, xlc.Bin) and rhs.op == "*":
+                                    self.emit(
+                                        f"xl_kulisch_fma_{at.base}(&_acc{k}, &_acc_kc{k}, "
+                                        f"{self.expr(rhs.left)}, {self.expr(rhs.right)});"
+                                    )
+                                else:
+                                    self.emit(
+                                        f"xl_kulisch_add_{at.base}(&_acc{k}, &_acc_kc{k}, "
+                                        f"{self.expr(rhs)});"
+                                    )
+                                continue
+                        self.gen_stmt(st, inner)
+                finally:
+                    self._top_level = prev_top
                 self.ind -= 1
                 self.emit("}")
                 self._kulisch_accs = saved_accs
@@ -1892,23 +2564,28 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             self.ind += 1
             inner = dict(env)
             inner[loop.var] = xlc.Type("usize")
-            for st in loop.body.stmts:
-                if isinstance(st, xlc.Assign):
-                    m = self._match_kulisch_update(st)
-                    if m is not None and m[0] == acc:
-                        rhs = m[2]
-                        if isinstance(rhs, xlc.Bin) and rhs.op == "*":
-                            self.emit(
-                                f"xl_kulisch_fma_{at.base}(&_acc{k}, &_acc_kc{k}, "
-                                f"{self.expr(rhs.left)}, {self.expr(rhs.right)});"
-                            )
-                        else:
-                            self.emit(
-                                f"xl_kulisch_add_{at.base}(&_acc{k}, &_acc_kc{k}, "
-                                f"{self.expr(rhs)});"
-                            )
-                        continue
-                self.gen_stmt(st, inner)
+            prev_top = getattr(self, "_top_level", False)
+            self._top_level = False
+            try:
+                for st in loop.body.stmts:
+                    if isinstance(st, xlc.Assign):
+                        m = self._match_kulisch_update(st)
+                        if m is not None and m[0] == acc:
+                            rhs = m[2]
+                            if isinstance(rhs, xlc.Bin) and rhs.op == "*":
+                                self.emit(
+                                    f"xl_kulisch_fma_{at.base}(&_acc{k}, &_acc_kc{k}, "
+                                    f"{self.expr(rhs.left)}, {self.expr(rhs.right)});"
+                                )
+                            else:
+                                self.emit(
+                                    f"xl_kulisch_add_{at.base}(&_acc{k}, &_acc_kc{k}, "
+                                    f"{self.expr(rhs)});"
+                                )
+                            continue
+                    self.gen_stmt(st, inner)
+            finally:
+                self._top_level = prev_top
             self.ind -= 1
             self.emit("}")
             self._kulisch_accs = saved_accs
@@ -2035,6 +2712,27 @@ class CUDACodegen(ParMapper, xlc.Codegen):
             name = getattr(self, "_ren", {}).get(e.name, e.name)
             if name != e.name:
                 return name
+        if isinstance(e, xlc.Call) and e.name == "clamp" and len(e.args) == 3:
+            _clamp_ct = {
+                "f32": "float",
+                "f64": "double",
+                "i8": "int",
+                "i16": "int",
+                "i32": "int",
+                "u8": "uint32_t",
+                "u16": "uint32_t",
+                "u32": "uint32_t",
+                "i64": "int64_t",
+                "u64": "uint64_t",
+                "usize": "uint64_t",
+            }
+            t0 = getattr(e.args[0], "ty", None)
+            if t0 is not None and t0.base in _clamp_ct:
+                ct = _clamp_ct[t0.base]
+                return (
+                    f"xl_clamp(({ct})({self.expr(e.args[0])}), "
+                    f"({ct})({self.expr(e.args[1])}), ({ct})({self.expr(e.args[2])}))"
+                )
         if isinstance(e, xlc.Call) and e.name == "ternlog_u32" and len(e.args) == 4:
             a, b, c, imm = (
                 self.expr(e.args[0]), self.expr(e.args[1]),
@@ -2124,55 +2822,137 @@ def emit_cuda_reduce2pass(op: str = "sum", kernel_prefix: str = "xl_reduce2pass"
     ])
 
 
-def emit_wgsl_reduce2pass(op: str = "sum", kernel_prefix: str = "xl_reduce2pass", wg_size: int = 64) -> str:
+def emit_wgsl_reduce2pass(
+    op: str = "sum",
+    kernel_prefix: str = "xl_reduce2pass",
+    wg_size: int = 64,
+    binding_base: int = 0,
+    namespace: Optional[bool] = None,
+) -> str:
     """Emit WebGPU/WGSL 2-pass cross-workgroup reduction using a scratch storage buffer."""
+    if wg_size <= 0 or (wg_size & (wg_size - 1)) != 0:
+        raise xlc.XLError(f"emit_wgsl_reduce2pass: wg_size must be a positive power of 2, got {wg_size}")
+    use_ns = (kernel_prefix != "xl_reduce2pass") if namespace is None else namespace
+    if use_ns:
+        sx = f"{kernel_prefix}_x"
+        sscratch = f"{kernel_prefix}_scratch"
+        sout = f"{kernel_prefix}_out"
+        sparams = f"{kernel_prefix}_params"
+        ssmem = f"{kernel_prefix}_smem"
+    else:
+        sx, sscratch, sout, sparams, ssmem = "x", "scratch", "out", "params", "smem"
     ident = _red_identity(op, "wgsl")
-    cmb_thread = _red_combine(op, "acc", "x[i]", "wgsl")
-    cmb_s_thread = _red_combine(op, "acc", "scratch[i]", "wgsl")
-    cmb_tree = _red_combine(op, "smem[lid.x]", "smem[lid.x + s]", "wgsl")
+    cmb_thread = _red_combine(op, "acc", f"{sx}[i]", "wgsl")
+    cmb_s_thread = _red_combine(op, "acc", f"{sscratch}[i]", "wgsl")
+    cmb_tree = _red_combine(op, f"{ssmem}[lid.x]", f"{ssmem}[lid.x + s]", "wgsl")
     return "\n".join([
         "// Auto-generated 2-pass cross-workgroup WGSL reduction (xlc_gpu, issue #38)",
-        "@group(0) @binding(0) var<storage, read> x: array<f32>;",
-        "@group(0) @binding(1) var<storage, read_write> scratch: array<f32>;",
-        "@group(0) @binding(2) var<storage, read_write> out: array<f32>;",
-        "@group(0) @binding(3) var<uniform> params: vec4<u32>; // x=n, y=nwg",
-        f"var<workgroup> smem: array<f32, {wg_size}>;",
+        f"@group(0) @binding({binding_base}) var<storage, read> {sx}: array<f32>;",
+        f"@group(0) @binding({binding_base + 1}) var<storage, read_write> {sscratch}: array<f32>;",
+        f"@group(0) @binding({binding_base + 2}) var<storage, read_write> {sout}: array<f32>;",
+        f"@group(0) @binding({binding_base + 3}) var<uniform> {sparams}: vec4<u32>; // x=n, y=nwg",
+        f"var<workgroup> {ssmem}: array<f32, {wg_size}>;",
         "",
         f"@compute @workgroup_size({wg_size})",
         f"fn {kernel_prefix}_pass1(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {{",
         f"  var acc: f32 = {ident};",
         f"  let stride: u32 = {wg_size}u * nwg.x;",
-        f"  for (var i: u32 = gid.x; i < params.x; i = i + stride) {{ acc = {cmb_thread}; }}",
-        "  smem[lid.x] = acc;",
+        f"  for (var i: u32 = gid.x; i < {sparams}.x; i = i + stride) {{ acc = {cmb_thread}; }}",
+        f"  {ssmem}[lid.x] = acc;",
         "  workgroupBarrier();",
         f"  for (var s: u32 = {wg_size}u >> 1u; s > 0u; s = s >> 1u) {{",
-        f"    if (lid.x < s) {{ smem[lid.x] = {cmb_tree}; }}",
+        f"    if (lid.x < s) {{ {ssmem}[lid.x] = {cmb_tree}; }}",
         "    workgroupBarrier();",
         "  }",
-        "  if (lid.x == 0u) { scratch[wid.x] = smem[0]; }",
+        f"  if (lid.x == 0u) {{ {sscratch}[wid.x] = {ssmem}[0]; }}",
         "}",
         "",
         f"@compute @workgroup_size({wg_size})",
         f"fn {kernel_prefix}_pass2(@builtin(local_invocation_id) lid: vec3<u32>) {{",
         f"  var acc: f32 = {ident};",
-        f"  for (var i: u32 = lid.x; i < params.y; i = i + {wg_size}u) {{ acc = {cmb_s_thread}; }}",
-        "  smem[lid.x] = acc;",
+        f"  for (var i: u32 = lid.x; i < {sparams}.y; i = i + {wg_size}u) {{ acc = {cmb_s_thread}; }}",
+        f"  {ssmem}[lid.x] = acc;",
         "  workgroupBarrier();",
         f"  for (var s: u32 = {wg_size}u >> 1u; s > 0u; s = s >> 1u) {{",
-        f"    if (lid.x < s) {{ smem[lid.x] = {cmb_tree}; }}",
+        f"    if (lid.x < s) {{ {ssmem}[lid.x] = {cmb_tree}; }}",
         "    workgroupBarrier();",
         "  }",
-        "  if (lid.x == 0u) { out[0] = smem[0]; }",
+        f"  if (lid.x == 0u) {{ {sout}[0] = {ssmem}[0]; }}",
         "}",
         "",
     ])
 
 
-def _emit_auto_2pass_for_program(prog: xlc.Program, ck: xlc.Checker, target: str) -> str:
+def _is_direct_array_reduction(loop: xlc.For, acc: str, op: str, env: dict[str, xlc.Type]) -> bool:
+    """True strictly for `for i in 0..N { acc op= arr[i] }` (or `if arr[i] > acc { acc = arr[i] }`) on a 1D f32 array."""
+    if not (isinstance(loop.start, xlc.Num) and not xlc.num_is_float(loop.start.raw) and int(loop.start.raw, 0) == 0):
+        return False
+    stmts = _stmts(loop.body)
+    if len(stmts) != 1:
+        return False
+
+    def _direct_f32_elem(node: xlc.Node) -> Optional[str]:
+        if not (isinstance(node, xlc.Index) and isinstance(node.base, xlc.Ident) and len(node.indices) == 1):
+            return None
+        ix = node.indices[0]
+        if not (isinstance(ix, xlc.Ident) and ix.name == loop.var):
+            return None
+        arr_ty = env.get(node.base.name)
+        if arr_ty is None or not arr_ty.is_array or len(arr_ty.dims) != 1 or arr_ty.base != "f32":
+            return None
+        return node.base.name
+
+    st = stmts[0]
+    if op in ("+", "*"):
+        if not (isinstance(st, xlc.Assign) and isinstance(st.target, xlc.Ident) and st.target.name == acc):
+            return False
+        if st.op == f"{op}=":
+            return _direct_f32_elem(st.expr) is not None
+        if st.op == "=" and isinstance(st.expr, xlc.Bin) and st.expr.op == op:
+            if isinstance(st.expr.left, xlc.Ident) and st.expr.left.name == acc:
+                return _direct_f32_elem(st.expr.right) is not None
+            if isinstance(st.expr.right, xlc.Ident) and st.expr.right.name == acc:
+                return _direct_f32_elem(st.expr.left) is not None
+        return False
+    if op in ("max", "min"):
+        if isinstance(st, xlc.Assign) and st.op == "=" and isinstance(st.target, xlc.Ident) and st.target.name == acc:
+            e = st.expr
+            want_fns = ("max", "fmax") if op == "max" else ("min", "fmin")
+            if isinstance(e, xlc.Call) and e.name in want_fns and len(e.args) == 2:
+                if isinstance(e.args[0], xlc.Ident) and e.args[0].name == acc:
+                    return _direct_f32_elem(e.args[1]) is not None
+                if isinstance(e.args[1], xlc.Ident) and e.args[1].name == acc:
+                    return _direct_f32_elem(e.args[0]) is not None
+            return False
+        if not (isinstance(st, xlc.If) and st.otherwise is None and len(_stmts(st.then)) == 1):
+            return False
+        th = _stmts(st.then)[0]
+        if not (isinstance(th, xlc.Assign) and th.op == "=" and isinstance(th.target, xlc.Ident) and th.target.name == acc):
+            return False
+        arr_name = _direct_f32_elem(th.expr)
+        if arr_name is None or not isinstance(st.cond, xlc.Bin):
+            return False
+        c = st.cond
+        want_gt = (op == "max")
+        if c.op == (">" if want_gt else "<"):
+            return isinstance(c.right, xlc.Ident) and c.right.name == acc and _direct_f32_elem(c.left) == arr_name
+        if c.op == ("<" if want_gt else ">"):
+            return isinstance(c.left, xlc.Ident) and c.left.name == acc and _direct_f32_elem(c.right) == arr_name
+        return False
+    return False
+
+
+def _emit_auto_2pass_for_program(
+    prog: xlc.Program,
+    ck: xlc.Checker,
+    target: str,
+    wgsl_binding_base: int = 0,
+) -> str:
     pm = ParMapper()
     pm.prog = prog
     pm.ck = ck
     chunks: list[str] = []
+    cur_bind = wgsl_binding_base
     for d in prog.decls:
         if not (isinstance(d, xlc.Fn) and "export" in d.attrs and not d.generics):
             continue
@@ -2182,17 +2962,25 @@ def _emit_auto_2pass_for_program(prog: xlc.Program, ck: xlc.Checker, target: str
         env = {n: t for n, t in params}
         pm._kernel_params = set(env)
         pm._private_arrays = set()
+        eligible: list[ParInfo] = []
         for s in _stmts(d.body):
-            if isinstance(s, xlc.For):
+            if isinstance(s, xlc.Let):
+                t = ck.resolve(s.type_ref) if s.type_ref is not None else getattr(s.expr, "ty", None)
+                if t is not None:
+                    env[s.name] = t
+            elif isinstance(s, xlc.For):
                 info = pm._classify_1d_strict(s, env)
                 if info is not None and info.kind == "reduction" and info.op in ("+", "*", "max", "min"):
-                    if info.acc_type is None or info.acc_type.base == "f32":
-                        prefix = f"xl_{d.name}_2pass"
-                        chunks.append(
-                            emit_cuda_reduce2pass(info.op, kernel_prefix=prefix)
-                            if target == "cuda"
-                            else emit_wgsl_reduce2pass(info.op, kernel_prefix=prefix)
-                        )
+                    if (info.acc_type is None or info.acc_type.base == "f32") and info.acc is not None:
+                        if _is_direct_array_reduction(s, info.acc, info.op, env):
+                            eligible.append(info)
+        for r_idx, info in enumerate(eligible):
+            prefix = f"xl_{d.name}_2pass" if len(eligible) == 1 else f"xl_{d.name}_2pass_{r_idx}"
+            if target == "cuda":
+                chunks.append(emit_cuda_reduce2pass(info.op, kernel_prefix=prefix))
+            else:
+                chunks.append(emit_wgsl_reduce2pass(info.op, kernel_prefix=prefix, binding_base=cur_bind))
+                cur_bind += 4
     return "\n".join(chunks)
 
 
@@ -2289,30 +3077,47 @@ def compile_gpu_source(
     skip_non_void: bool = False,
     path: Optional[str] = None,
     source_dir: Optional[str] = None,
+    include_dirs: Optional[list[str]] = None,
     certs: Optional[list[dict[str, Any]]] = None,
     require_certs: bool = False,
     expected_pubkey: Optional[str] = None,
     require_signature: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     sources: dict[str, str] = {}
+    inc_list = [os.fspath(d) for d in (include_dirs or [])]
     if path is not None:
-        prog = xlc.load_modules(path, sources)
+        prog = xlc.load_modules(path, sources, include_dirs=inc_list or None)
     else:
         parsed = xlc.Parser(xlc.lex(src)).parse()
         imports = [d for d in parsed.decls if isinstance(d, xlc.Import)]
         if imports:
-            if source_dir is None:
+            if source_dir is None and not inc_list:
                 imp = imports[0]
                 raise xlc.XLError(
-                    "import needs a file to resolve against: pass path=... or source_dir=...",
+                    "import needs a file to resolve against: pass path=..., source_dir=..., or include_dirs=...",
                     imp.line, imp.col,
                 )
+            search_dirs: list[str] = []
+            if source_dir is not None:
+                search_dirs.append(os.fspath(source_dir))
+            for d in inc_list:
+                if d not in search_dirs:
+                    search_dirs.append(d)
+            lib_dir = str(xlc.find_lib_dir())
+            if lib_dir not in search_dirs:
+                search_dirs.append(lib_dir)
             decls: list[Any] = []
             seen_files: set[str] = set()
             for imp in imports:
-                mod_path = os.path.normpath(os.path.join(source_dir, imp.name + ".xl"))
+                candidates = [os.path.normpath(os.path.join(sd, imp.name + ".xl")) for sd in search_dirs]
+                mod_path = next((c for c in candidates if os.path.isfile(c)), None)
+                if mod_path is None:
+                    raise xlc.XLError(
+                        f"cannot import {imp.name!r}: not found (searched: {', '.join(candidates)})",
+                        imp.line, imp.col,
+                    )
                 mod_sources: dict[str, str] = {}
-                mod_prog = xlc.load_modules(mod_path, mod_sources)
+                mod_prog = xlc.load_modules(mod_path, mod_sources, include_dirs=inc_list or None)
                 for md in mod_prog.decls:
                     f_key = os.path.normcase(os.path.abspath(md.file)) if getattr(md, "file", None) else None
                     if f_key is not None and f_key in seen_files:
@@ -2350,7 +3155,15 @@ def compile_gpu_source(
         r2p = emit_cuda_reduce2pass(reduce2pass) if target == "cuda" else emit_wgsl_reduce2pass(reduce2pass)
         code = code + "\n" + r2p
     if auto_2pass:
-        extra = _emit_auto_2pass_for_program(prog, ck, target)
+        wgsl_base = 0
+        if target == "wgsl":
+            max_root_args = max(
+                (len(ck.fns[d.name][0]) for d in prog.decls if isinstance(d, xlc.Fn) and "export" in d.attrs and not d.generics),
+                default=0,
+            )
+            spec_args = max((len(p) for fn, _, _, p, _ in cg.specializations() if "export" in fn.attrs), default=0)
+            wgsl_base = max(4 if reduce2pass else 0, max_root_args, spec_args)
+        extra = _emit_auto_2pass_for_program(prog, ck, target, wgsl_binding_base=wgsl_base)
         if extra:
             code = code + "\n" + extra
     manifest = _build_gpu_manifest(
@@ -2365,6 +3178,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("input")
     ap.add_argument("-o", "--output", required=True)
     ap.add_argument("--target", choices=["wgsl", "cuda"], default="wgsl")
+    ap.add_argument("-I", "--include-dir", action="append", default=[],
+                    help="additional directory to search for `import` modules (repeatable)")
     ap.add_argument("--host", action="store_true",
                     help="cuda: also emit the host launchers (allocate, launch, copy back)")
     ap.add_argument("--cuda-graph", action="store_true",
@@ -2406,6 +3221,7 @@ def main(argv: list[str]) -> int:
         auto_2pass=args.auto_2pass,
         skip_non_void=args.skip_non_void,
         path=args.input,
+        include_dirs=args.include_dir or None,
         certs=certs or None,
         require_certs=True,
         expected_pubkey=pub,

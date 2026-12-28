@@ -173,25 +173,24 @@ def test_v16_multisum_photon_dual_bounds_codegen_and_parity(n: int):
     assert "_mm512_cmp_ps_mask(" in b512
     assert "_CMP_GE_OQ" in b512
     assert len(re.findall(r"__m512 _vacc(?:_\d+)? = _mm512_set1_ps\(0\);", b512)) == 3
-    assert b512.count("_mm512_storeu_ps(") == 3
-    assert "_mm512_reduce_add_ps" not in b512
+    assert b512.count("_mm512_reduce_add_ps(") == 3
     assert "lb_box +=" in b512
     assert "ub_box +=" in b512
     assert "c_dot +=" in b512
 
-    # AVX2 block: blendv + 3 independent _vacc accumulators + deterministic lane reduction
+    # AVX2 block: blendv + 3 independent _vacc accumulators + in-register lane reduction
     b256 = _extract_isa_block(c_code, "__AVX2__")
     assert "_mm256_blendv_ps(" in b256
     assert "_mm256_cmp_ps(" in b256
     assert len(re.findall(r"__m256 _vacc(?:_\d+)? = _mm256_set1_ps\(0\);", b256)) == 3
-    assert b256.count("_mm256_storeu_ps(") == 3
+    assert b256.count("xl_vhadd_ps_256(") == 3
 
-    # NEON block: vbslq + 3 independent _vacc accumulators + deterministic lane reduction
+    # NEON block: vbslq + 3 independent _vacc accumulators + in-register lane reduction
     bneon = _extract_isa_block(c_code, "__ARM_NEON")
     assert "vbslq_f32(" in bneon
     assert "vcgeq_f32(" in bneon
     assert len(re.findall(r"float32x4_t _vacc(?:_\d+)? = vdupq_n_f32\(0\);", bneon)) == 3
-    assert bneon.count("vst1q_f32(") == 3
+    assert bneon.count("xl_vhadd_f32(") == 3
 
     if not shutil.which("gcc"):
         pytest.skip("gcc unavailable")
@@ -307,4 +306,42 @@ def test_v16_multisum_rejects_mixed_sum_and_max():
     }
     """
     c_code, _ = xlc.compile_source(src)
-    assert "_vacc" not in c_code
+    b512 = _extract_isa_block(c_code, "__AVX512F__")
+    assert "_mm512_reduce_add_ps(" in b512
+    assert "_mm512_reduce_max_ps(" in b512
+    assert "if (_hv > m) m = _hv;" in b512
+
+    if not shutil.which("gcc"):
+        pytest.skip("gcc unavailable")
+
+    def run_mixed(lib, vals: list[float]) -> list[float]:
+        arr = (ctypes.c_float * 64)(*vals)
+        out = (ctypes.c_float * 2)()
+        lib.xl_mixed(arr, out)
+        return list(out)
+
+    cases = [
+        ("normal", [float((i * 7) % 19) - 9.0 for i in range(64)]),
+        ("below_init", [-2000.0 - float(i) for i in range(64)]),
+        ("with_nan", [float("nan") if i == 17 else float(i) * 0.5 for i in range(64)]),
+    ]
+    results: dict[str, dict[str, list[float]]] = {}
+    with tempfile.TemporaryDirectory() as td:
+        for bname, flags in _available_backends():
+            so, _ = _compile_so(src, Path(td), f"mixed_{bname}", flags)
+            lib = ctypes.CDLL(str(so))
+            lib.xl_mixed.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            results[bname] = {cname: run_mixed(lib, vals) for cname, vals in cases}
+
+    ref = results["scalar"]
+    for bname, bres in results.items():
+        for cname, _ in cases:
+            got_s, got_m = bres[cname]
+            exp_s, exp_m = ref[cname]
+            if math.isnan(exp_s):
+                assert math.isnan(got_s), f"{bname}/{cname} sum: {got_s} vs nan"
+            else:
+                assert math.isclose(got_s, exp_s, rel_tol=1e-5, abs_tol=1e-5), (
+                    f"{bname}/{cname} sum mismatch: {got_s} vs {exp_s}"
+                )
+            assert got_m == exp_m, f"{bname}/{cname} max mismatch: {got_m} vs {exp_m}"

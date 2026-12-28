@@ -86,12 +86,37 @@ node's adjoint during the sweep; `ad_backward` walks the tape with it.
 
 `lib/spear_bench.xl` wraps them at `W = 1024` / `N = 65536` for the benchmark.
 
+## `lib/kan.xl` - 1D Kolmogorov-Arnold Network spline primitives
+
+| Function | Semantics |
+|---|---|
+| `kan_lut256_f32(out: f32[256], x: f32[256], lut: f32[256], lo: f32, inv_step: f32) -> void` | 256-bin piecewise-linear LUT interpolation on `[lo, hi]` (`NaN`-guarded index) |
+| `kan_cubic_horner_f32(out: f32[256], x: f32[256], c0..c3: f32[64], lo: f32, inv_step: f32) -> void` | piecewise-cubic Horner evaluation over 64 SoA segments |
+
+## `lib/ternlog.xl` - bit-sliced ternary logic helpers (`M3`)
+
+Constants `TERNLOG_AND3` (`0x80`), `TERNLOG_OR3` (`0xFE`), `TERNLOG_CSA_SUM` (`0x96`), `TERNLOG_CSA_CARRY` (`0xE8`), `TERNLOG_MUX` (`0xCA`), plus internal helpers `tl_csa_sum_u32`, `tl_csa_carry_u32`, `tl_mux_u32`, `csa_stage_words`, and `ternlog_net_step` over `ternlog_u32(a, b, c, imm8)` (runtime AVX-512 `vpternlogd` / CUDA `lop3.b32` / WGSL).
+
+## `lib/nn.xl` & `lib/quant.xl` - AI & quantization stdlib (`v2.0.0+`)
+
+Reusable stdlib modules shipped under `share/xl/lib/`:
+- `lib/nn.xl`: `rmsnorm_f32`, `layernorm_f32`, `softmax_stable_f32`, `gelu_f32`, `swiglu_f32`, `rope_half_f32`, `matvec_f32`.
+- `lib/quant.xl`: `f16_pack_f32` / `f16_unpack_f32` (IEEE binary16 incl. subnormals/zero/inf/NaN), `bf16_pack_f32` / `bf16_unpack_f32`, `int8_sym_quant_f32` / `int8_sym_dequant_f32`, `q4_pack_u8` / `q4_unpack_u8`.
+
 ## `libxl` - the versioned runtime library
 
 `lib/xl.h` (whole API of `runtime/xl_runtime.h`, header-only) plus
-`XL_VERSION_MAJOR/MINOR/PATCH`, `XL_VERSION`, `XL_VERSION_STRING "1.4.2"`,
+`XL_VERSION_MAJOR/MINOR/PATCH`, `XL_VERSION`, `XL_VERSION_STRING "2.1.0"`,
 `xl_version()` and `xl_version_string()`. Static archive: `python lib/build_libxl.py`
 -> `lib/build/libxl.a`.
+
+## `xlc_core.facts`, `xlc_core.propcheck`, `xlc_core.jit`
+
+| Module | Public API | Role |
+|---|---|---|
+| `xlc_core.facts` | `canonical_sha256`, `sign_facts_receipt`, `verify_facts_receipt`, `build_facts_report` | Assembles and signs `xlc.facts.v1` JSON reports (`receipt_sha256`) compatible with `xeno-audit-cli --verify-receipt` |
+| `xlc_core.propcheck` | `PROP_SCALAR_CTYPES`, `shrink_args`, `check_kernel_property`, `check_xl_properties` | Deterministic boundary + random property runner for `@prop` kernels with counterexample shrinking and signed `xlc.propcheck.v1` receipts |
+| `xlc_core.jit` | `compile_and_load`, `jit` | Inline XL compilation to content-hashed `.so` + zero-dependency `ctypes` wrapper (module, `fn=...`, or `@xlc.jit` decorator mode; cache under `$TMPDIR/xl_jit_cache` or `cache_dir=...`) |
 
 ## Algebraic Jewels (`v2.0.0`, Parts 1 & 2 — C99, freestanding WASM32, CUDA)
 
@@ -113,14 +138,11 @@ Built-in primitives adapted clean-room from [`bahira/xeno-algebraic-jewels`](htt
 | `up_signsafe / down_signsafe(x, eta_rel, delta_abs) -> f64` | Sign-safe upper / lower rounding bounds (`f32` in WGSL) | C99, WASM32, CUDA, WGSL |
 | `box_dot_ub / box_abs_lb(q, L, U, dim) -> f64` | Sound upper bound on $\langle q, x\rangle$ and lower bound on $|\langle q, x\rangle|$ over $[L, U]$ | C99, WASM32, CUDA |
 
-## Inline Python JIT (`xlc.jit` / `xlc.compile_and_load`)
-
-`xlc.jit(src)` compiles inline XL source into a SHA-256-cached shared library + zero-dependency `ctypes` wrapper (in-process + disk cache under `$TMPDIR/xl_jit_cache` or `cache_dir=...`). Supports module mode (`mod = xlc.jit(src)`), single-function mode (`f = xlc.jit(src, fn="saxpy")`), and decorator mode (`@xlc.jit` reading XL source from the function docstring).
-
 ## Caveats
 
 - Extracted from the `fn` lines on 2026-12-14, re-audited against `lib/*.xl` on
-  2026-12-15, and extended with v2.0.0 Algebraic Jewels + `xlc.jit` on 2026-12-28.
+  2026-12-15, and extended with v2.0.0 Algebraic Jewels, `xlc_core.{facts,propcheck,jit}`,
+  `lib/kan.xl`, `lib/ternlog.xl`, `lib/nn.xl`, and `lib/quant.xl` on 2026-12-28.
 - `lib/xpv4.xl` and `lib/xeno.xl` have fixed compile-time shapes: changing
   `D`/`ROWS`/`K`/`N` means editing the constants (the Python bindings do it
   programmatically).

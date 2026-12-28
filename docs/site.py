@@ -21,6 +21,11 @@ OUT = DOCS / "_site"
 PAGES = [
     ("LANGUAGE.md", "Language reference"),
     ("CLI.md", "CLI reference (v2.0)"),
+    ("API.md", "Library & runtime API"),
+    ("LSP.md", "Editor support (LSP)"),
+    ("VERIFIED.md", "Verified results"),
+    ("INFERENCE.md", "Tiny GPT inference"),
+    ("HF_TINY1M.md", "Hugging Face tiny1m"),
     ("DESIGN.md", "Design"),
     ("PLAN.md", "Plan"),
     ("PLATO_XL.md", "Plato's Key in XL"),
@@ -86,6 +91,7 @@ def main() -> None:
     readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
     (OUT / "index.html").write_text(page("Overview", md.convert(readme), "index.md"),
                                    encoding="utf-8")
+    rendered = 1
     for src, title in PAGES:
         path = DOCS / src
         if not path.exists():
@@ -94,8 +100,9 @@ def main() -> None:
         body = md.convert(path.read_text(encoding="utf-8"))
         out = OUT / (src[:-3] + ".html")
         out.write_text(page(title, body, src), encoding="utf-8")
+        rendered += 1
     shutil.copy(DOCS / "dashboard.svg", OUT / "dashboard.svg")
-    print(f"docs site -> {OUT} ({len(PAGES) + 1} pages)")
+    print(f"docs site -> {OUT} ({rendered} pages)")
 
 
 if __name__ == "__main__":

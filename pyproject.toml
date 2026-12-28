@@ -30,6 +30,8 @@ dependencies = []
 [project.optional-dependencies]
 numpy = ["numpy"]
 build = ["build>=1.0"]
+docs = ["markdown"]
+dev = ["pytest"]
 huggingface = [
   "numpy>=1.24",
   "huggingface_hub>=0.24",
@@ -54,6 +56,9 @@ xl-lsp = "xl_lsp:main"
 [tool.setuptools]
 packages = ["xlc_core"]
 py-modules = ["xlc", "xlc_gpu", "xl_lsp"]
+
+[tool.setuptools.package-data]
+xlc_core = ["py.typed"]
 
 # `dynamic = ["version"]` needs this: without it the wheel is 0.0.0
 [tool.setuptools.dynamic]

@@ -54,6 +54,7 @@
     "wasm_zero_host_imports_src": true,
     "wasm_bin_checked": true,
     "wasm_bin_imports": 0,
-    "driver_stdout": "OK allocs=0 align_ok=1 sink=725540.017"
-  }
+    "driver_stdout": "OK allocs=0 align_ok=1 sink=725560.017"
+  },
+  "receipt_sha256": "f06a32bae5a97959b4e1c2632c12c6b157f57d4c9342cf53237843241ef350ef"
 }

@@ -251,15 +251,499 @@ class LoopAnalyzer:
     def user_fn(self, name: str) -> Optional[Fn]:
         return self._user_fns.get(name)
 
-    def _pos_const_int(self, e: Node) -> Optional[int]:
+    def _const_int(self, e: Node) -> Optional[int]:
         if isinstance(e, Num) and not num_is_float(e.raw):
-            v = int(e.raw, 0)
-            return v if v > 0 else None
+            return int(e.raw, 0)
+        if isinstance(e, Un) and e.op in ("+", "-"):
+            v = self._const_int(e.expr)
+            if v is not None:
+                return v if e.op == "+" else -v
         if isinstance(e, Ident) and e.name in getattr(self.ck, "consts", {}):
             v = self.ck.consts[e.name]
-            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            if isinstance(v, int) and not isinstance(v, bool):
                 return v
+        if isinstance(e, Bin) and e.op in ("+", "-", "*"):
+            lv = self._const_int(e.left)
+            rv = self._const_int(e.right)
+            if lv is not None and rv is not None:
+                if e.op == "+":
+                    return lv + rv
+                if e.op == "-":
+                    return lv - rv
+                return lv * rv
         return None
+
+    def _pos_const_int(self, e: Node) -> Optional[int]:
+        v = self._const_int(e)
+        return v if (v is not None and v > 0) else None
+
+    def _is_zero_lit(self, e: Node) -> bool:
+        return self._const_int(e) == 0
+
+    def _is_unsigned_expr(self, e: Node) -> bool:
+        v = self._const_int(e)
+        if v is not None:
+            return v >= 0
+        ty = getattr(e, "ty", None)
+        return ty is not None and ty.base in ("u8", "u16", "u32", "u64", "usize")
+
+    def _outer_let_exprs(self, loop: For) -> dict[str, Node]:
+        """Collect immutable scalar Let bindings dominating `loop` in its enclosing Fn."""
+        cache = getattr(self, "_outer_expr_cache", None)
+        if cache is None:
+            cache = {}
+            self._outer_expr_cache = cache
+        key = id(loop)
+        if key in cache:
+            return cache[key]
+
+        def collect_mutated(stmts: list[Node], out: set[str]) -> None:
+            for st in stmts:
+                if isinstance(st, Assign) and isinstance(st.target, Ident):
+                    out.add(st.target.name)
+                elif isinstance(st, (For, While)):
+                    collect_mutated(_stmts(st.body), out)
+                elif isinstance(st, If):
+                    collect_mutated(_stmts(st.then), out)
+                    if isinstance(st.otherwise, If):
+                        collect_mutated([st.otherwise], out)
+                    elif st.otherwise is not None:
+                        collect_mutated(_stmts(st.otherwise), out)
+
+        def is_pure_scalar_expr(e: Node) -> bool:
+            stack: list[Any] = [e]
+            while stack:
+                n = stack.pop()
+                if isinstance(n, (Index, Call)):
+                    return False
+                stack.extend(_children(n))
+            return True
+
+        def find_in_stmts(
+            stmts: list[Node], cur: dict[str, Node], fn_mut: set[str]
+        ) -> Optional[dict[str, Node]]:
+            local_env = dict(cur)
+            for st in stmts:
+                if st is loop:
+                    return local_env
+                if isinstance(st, Let):
+                    if (
+                        st.expr is not None
+                        and st.name not in fn_mut
+                        and not (_names_in(st.expr) & fn_mut)
+                        and is_pure_scalar_expr(st.expr)
+                    ):
+                        local_env[st.name] = st.expr
+                elif isinstance(st, For):
+                    res = find_in_stmts(_stmts(st.body), local_env, fn_mut)
+                    if res is not None:
+                        return res
+                elif isinstance(st, While):
+                    res = find_in_stmts(_stmts(st.body), local_env, fn_mut)
+                    if res is not None:
+                        return res
+                elif isinstance(st, If):
+                    res = find_in_stmts(_stmts(st.then), local_env, fn_mut)
+                    if res is not None:
+                        return res
+                    if isinstance(st.otherwise, If):
+                        res = find_in_stmts([st.otherwise], local_env, fn_mut)
+                        if res is not None:
+                            return res
+                    elif st.otherwise is not None:
+                        res = find_in_stmts(_stmts(st.otherwise), local_env, fn_mut)
+                        if res is not None:
+                            return res
+            return None
+
+        found: dict[str, Node] = {}
+        for fn in self._user_fns.values():
+            fn_mut: set[str] = set()
+            collect_mutated(_stmts(fn.body), fn_mut)
+            res = find_in_stmts(_stmts(fn.body), {}, fn_mut)
+            if res is not None:
+                found = res
+                break
+        cache[key] = found
+        return found
+
+    def _flatten_add_terms(self, e: Node, sign: int = 1) -> list[tuple[int, Node]]:
+        if isinstance(e, Bin) and e.op == "+":
+            return self._flatten_add_terms(e.left, sign) + self._flatten_add_terms(e.right, sign)
+        if isinstance(e, Bin) and e.op == "-":
+            return self._flatten_add_terms(e.left, sign) + self._flatten_add_terms(e.right, -sign)
+        if isinstance(e, Un) and e.op == "+":
+            return self._flatten_add_terms(e.expr, sign)
+        if isinstance(e, Un) and e.op == "-":
+            return self._flatten_add_terms(e.expr, -sign)
+        return [(sign, e)]
+
+    def _split_lv_and_rest(
+        self, e: Node, lv: str, mutated: set[str]
+    ) -> Optional[tuple[Optional[int], Optional[Node], int, list[tuple[int, Node]]]]:
+        """Decompose `e` into `(const_coeff, sym_stride, const_offset, sym_terms)`."""
+        if lv in mutated:
+            return None
+        terms = self._flatten_add_terms(e)
+        lv_terms: list[tuple[int, Node]] = []
+        other_terms: list[tuple[int, Node]] = []
+        for sgn, t in terms:
+            if lv in _names_in(t):
+                lv_terms.append((sgn, t))
+            else:
+                other_terms.append((sgn, t))
+        if not lv_terms:
+            return None
+
+        c_sum = 0
+        all_const_mul = True
+        for sgn, t in lv_terms:
+            if isinstance(t, Ident) and t.name == lv:
+                c_sum += sgn
+            elif isinstance(t, Bin) and t.op == "*":
+                if isinstance(t.left, Ident) and t.left.name == lv:
+                    cv = self._const_int(t.right)
+                    if cv is not None:
+                        c_sum += sgn * cv
+                    else:
+                        all_const_mul = False
+                        break
+                elif isinstance(t.right, Ident) and t.right.name == lv:
+                    cv = self._const_int(t.left)
+                    if cv is not None:
+                        c_sum += sgn * cv
+                    else:
+                        all_const_mul = False
+                        break
+                else:
+                    all_const_mul = False
+                    break
+            else:
+                all_const_mul = False
+                break
+
+        const_coeff: Optional[int] = None
+        sym_stride: Optional[Node] = None
+        if all_const_mul:
+            if c_sum <= 0:
+                return None
+            const_coeff = c_sum
+        elif len(lv_terms) == 1 and lv_terms[0][0] == 1:
+            t = lv_terms[0][1]
+            if not (isinstance(t, Bin) and t.op == "*"):
+                return None
+            if isinstance(t.left, Ident) and t.left.name == lv:
+                stride = t.right
+            elif isinstance(t.right, Ident) and t.right.name == lv:
+                stride = t.left
+            else:
+                return None
+            if (
+                lv in _names_in(stride)
+                or not self._is_loop_invariant_scalar(stride, lv, mutated)
+                or not self._is_unsigned_expr(stride)
+            ):
+                return None
+            sym_stride = stride
+        else:
+            return None
+
+        const_off = 0
+        sym_counts: dict[str, tuple[int, Node]] = {}
+        for sgn, t in other_terms:
+            cv = self._const_int(t)
+            if cv is not None:
+                const_off += sgn * cv
+                continue
+            tk = _expr_key(t)
+            prev_c, prev_n = sym_counts.get(tk, (0, t))
+            sym_counts[tk] = (prev_c + sgn, prev_n)
+        sym_terms: list[tuple[int, Node]] = []
+        for tk in sorted(sym_counts):
+            cnt, node = sym_counts[tk]
+            if cnt == 0:
+                continue
+            step = 1 if cnt > 0 else -1
+            for _ in range(abs(cnt)):
+                sym_terms.append((step, node))
+        return const_coeff, sym_stride, const_off, sym_terms
+
+    def _expr_le(self, a: Node, b: Node, outer_exprs: dict[str, Node]) -> bool:
+        """Soundly prove `0 <= a <= b` for non-negative integer expressions."""
+        if _expr_key(a) == _expr_key(b):
+            return True
+        ca = self._const_int(a)
+        cb = self._const_int(b)
+        if ca is not None and cb is not None and 0 <= ca <= cb:
+            return True
+        cand = outer_exprs.get(a.name, a) if isinstance(a, Ident) else a
+        if isinstance(cand, Bin) and cand.op == "/":
+            den = self._const_int(cand.right)
+            if (
+                den is not None
+                and den >= 1
+                and _expr_key(cand.left) == _expr_key(b)
+                and self._is_unsigned_expr(cand.left)
+            ):
+                return True
+        return False
+
+    def _cond_implies_pos(self, cond: Node, target_key: str) -> bool:
+        """True if boolean `cond` provably implies unsigned `target >= 1`."""
+        if isinstance(cond, Bin) and cond.op == "&&":
+            return self._cond_implies_pos(cond.left, target_key) or self._cond_implies_pos(cond.right, target_key)
+        if not isinstance(cond, Bin):
+            return False
+        op, l, r = cond.op, cond.left, cond.right
+        if op == "!=":
+            for x, y in ((l, r), (r, l)):
+                if self._is_zero_lit(y):
+                    if _expr_key(x) == target_key:
+                        return True
+                    if isinstance(x, Bin) and x.op in ("&", "%") and _expr_key(x.left) == target_key:
+                        kv = self._const_int(x.right)
+                        if kv is not None and kv != 0:
+                            return True
+        if op == "==":
+            for x, y in ((l, r), (r, l)):
+                cv = self._const_int(y)
+                if cv is not None and cv > 0:
+                    if _expr_key(x) == target_key:
+                        return True
+                    if isinstance(x, Bin) and x.op in ("&", "%") and _expr_key(x.left) == target_key:
+                        kv = self._const_int(x.right)
+                        if kv is not None and kv != 0:
+                            return True
+        if op == ">":
+            if self._is_zero_lit(r):
+                if _expr_key(l) == target_key:
+                    return True
+                if isinstance(l, Bin) and l.op in ("&", "%") and _expr_key(l.left) == target_key:
+                    kv = self._const_int(l.right)
+                    if kv is not None and kv != 0:
+                        return True
+        if op == "<":
+            if self._is_zero_lit(l) and _expr_key(r) == target_key:
+                return True
+        if op == ">=":
+            cv = self._const_int(r)
+            if cv is not None and cv >= 1 and _expr_key(l) == target_key:
+                return True
+        if op == "<=":
+            cv = self._const_int(l)
+            if cv is not None and cv >= 1 and _expr_key(r) == target_key:
+                return True
+        return False
+
+    def _rem_in_stride(
+        self,
+        const_off: int,
+        sym_terms: list[tuple[int, Node]],
+        stride: Node,
+        local_bounds: dict[str, tuple[Node, Node]],
+        path_conds: list[Node],
+        outer_exprs: dict[str, Node],
+        mutated: set[str],
+    ) -> bool:
+        """Soundly prove `0 <= const_off + sum(sym_terms) < stride`."""
+        c_stride = self._const_int(stride)
+        if not sym_terms:
+            return c_stride is not None and 0 <= const_off < c_stride
+        # Case: single bounded inner loop var `v` with `0 <= v < end <= stride`
+        if const_off == 0 and len(sym_terms) == 1 and sym_terms[0][0] == 1:
+            v = sym_terms[0][1]
+            if isinstance(v, Ident) and v.name in local_bounds and v.name not in mutated:
+                st, en = local_bounds[v.name]
+                if self._is_unsigned_expr(st) and self._expr_le(en, stride, outer_exprs):
+                    return True
+        # Case: `v + H` where `0 <= v < H` and `2 * H <= stride` (e.g. `half = hd / 2`)
+        if const_off == 0 and len(sym_terms) == 2 and sym_terms[0][0] == 1 and sym_terms[1][0] == 1:
+            t0, t1 = sym_terms[0][1], sym_terms[1][1]
+            for v, h in ((t0, t1), (t1, t0)):
+                if not (isinstance(v, Ident) and v.name in local_bounds and v.name not in mutated):
+                    continue
+                if isinstance(h, Ident) and (h.name in mutated or h.name in local_bounds):
+                    continue
+                st, en = local_bounds[v.name]
+                if not (self._is_unsigned_expr(st) and self._is_unsigned_expr(h)):
+                    continue
+                if _expr_key(en) == _expr_key(h):
+                    h_def = outer_exprs.get(h.name, h) if isinstance(h, Ident) else h
+                    if isinstance(h_def, Bin) and h_def.op == "/":
+                        den = self._const_int(h_def.right)
+                        if (
+                            den is not None
+                            and den >= 2
+                            and _expr_key(h_def.left) == _expr_key(stride)
+                            and self._is_unsigned_expr(h_def.left)
+                        ):
+                            return True
+                ce = self._const_int(en)
+                ch = self._const_int(h)
+                if ce is not None and ch is not None and c_stride is not None and 0 <= ce + ch <= c_stride:
+                    return True
+        # Case: `stride - c` with `1 <= c <= stride` (e.g. `hd - 1` under `if (hd & 1) != 0`)
+        if len(sym_terms) == 1 and sym_terms[0][0] == 1 and _expr_key(sym_terms[0][1]) == _expr_key(stride) and const_off < 0:
+            c = -const_off
+            if c_stride is not None and c_stride >= c:
+                return True
+            if c == 1 and self._is_unsigned_expr(stride):
+                sk = _expr_key(stride)
+                if any(self._cond_implies_pos(cond, sk) for cond in path_conds):
+                    return True
+        return False
+
+    def _accesses_affine_disjoint(
+        self,
+        loop: For,
+        lv: str,
+        mutated: set[str],
+        local: set[str],
+        inner_loop_vars: set[str],
+        outer_exprs: dict[str, Node],
+        write_recs: list[tuple[list[Node], dict[str, tuple[Node, Node]], list[Node]]],
+        read_recs: list[tuple[list[Node], dict[str, tuple[Node, Node]], list[Node]]],
+        wkeys: set[str],
+    ) -> bool:
+        """Soundly prove all writes (and any non-matching reads) to an array are disjoint across `lv`."""
+        if not write_recs:
+            return False
+        ranks = {len(ixs) for ixs, _, _ in write_recs}
+        if len(ranks) != 1 or next(iter(ranks)) < 1:
+            return False
+        rank = next(iter(ranks))
+        # Reads whose exact index tuple matches a proved-disjoint write are automatically safe
+        extra_reads: list[tuple[list[Node], dict[str, tuple[Node, Node]], list[Node]]] = []
+        for rixs, rlb, rpc in read_recs:
+            if len(rixs) != rank:
+                return False
+            if _expr_key(rixs) not in wkeys:
+                extra_reads.append((rixs, rlb, rpc))
+
+        all_recs = write_recs + extra_reads
+        decomps: list[tuple[Optional[int], Optional[Node], int, list[tuple[int, Node]]]] = []
+        for ixs, _, _ in all_recs:
+            dec = self._split_lv_and_rest(ixs[0], lv, mutated)
+            if dec is None:
+                return False
+            decomps.append(dec)
+
+        first_cc, first_ss, _, _ = decomps[0]
+        first_ss_key = _expr_key(first_ss) if first_ss is not None else None
+        for cc, ss, _, _ in decomps[1:]:
+            if cc != first_cc or (_expr_key(ss) if ss is not None else None) != first_ss_key:
+                return False
+
+        def is_outer_inv(node: Node) -> bool:
+            names = _names_in(node)
+            if names & (mutated | local | inner_loop_vars):
+                return False
+            return self._is_loop_invariant_scalar(node, lv, mutated)
+
+        # Mode A: Constant stride `k * lv + base + c_j` with `k >= 2` and `max(c) - min(c) < k`
+        if first_cc is not None and first_cc >= 2:
+            sym0 = [(sgn, _expr_key(n)) for sgn, n in decomps[0][3]]
+            if all(is_outer_inv(n) for _, n in decomps[0][3]) and all(
+                [(sgn, _expr_key(n)) for sgn, n in d[3]] == sym0 for d in decomps[1:]
+            ):
+                offs = [d[2] for d in decomps]
+                if max(offs) - min(offs) < first_cc:
+                    return True
+
+        # Mode B: Stride-S block partition `base + lv * S + rem_j` with `0 <= rem_j < S`
+        stride_node: Optional[Node] = first_ss if first_ss is not None else (
+            Num(str(first_cc)) if (first_cc is not None and first_cc >= 2) else None
+        )
+        if stride_node is not None:
+            stride_key = _expr_key(stride_node)
+            # Identify common strictly outer-invariant base terms shared by all accesses (never strip `stride_node`)
+            def term_bag(sym_terms: list[tuple[int, Node]]) -> dict[tuple[int, str], int]:
+                bag: dict[tuple[int, str], int] = {}
+                for sgn, n in sym_terms:
+                    k = (sgn, _expr_key(n))
+                    bag[k] = bag.get(k, 0) + 1
+                return bag
+
+            common_bag = term_bag(decomps[0][3])
+            for k in list(common_bag):
+                # Never strip the stride itself or non-outer-invariant terms into base
+                sample_node = next(n for sgn, n in decomps[0][3] if (sgn, _expr_key(n)) == k)
+                if _expr_key(sample_node) == stride_key or not is_outer_inv(sample_node):
+                    common_bag.pop(k, None)
+            for d in decomps[1:]:
+                db = term_bag(d[3])
+                for k in list(common_bag):
+                    common_bag[k] = min(common_bag[k], db.get(k, 0))
+                    if common_bag[k] == 0:
+                        common_bag.pop(k, None)
+
+            all_ok = True
+            for (_, _, const_off, sym_terms), (_, lb, pc) in zip(decomps, all_recs):
+                rem_strip = dict(common_bag)
+                rem_sym: list[tuple[int, Node]] = []
+                for sgn, n in sym_terms:
+                    k = (sgn, _expr_key(n))
+                    if rem_strip.get(k, 0) > 0:
+                        rem_strip[k] -= 1
+                    else:
+                        rem_sym.append((sgn, n))
+                if not self._rem_in_stride(const_off, rem_sym, stride_node, lb, pc, outer_exprs, mutated):
+                    all_ok = False
+                    break
+            if all_ok:
+                return True
+
+        # Mode C: Unit-stride half-split `base + lv` vs `base + lv + H` with `start == 0` and `end <= H`
+        if first_cc == 1 and self._is_zero_lit(loop.start) and self._is_unsigned_expr(loop.end):
+            # All symbolic terms must be strictly outer-invariant
+            if not all(is_outer_inv(n) for d in decomps for _, n in d[3]):
+                return False
+            # Compute common outer-invariant base = min const_off + multiset intersection of sym_terms
+            min_const = min(d[2] for d in decomps)
+            base_bag: dict[tuple[int, str], int] = {}
+            for sgn, n in decomps[0][3]:
+                k = (sgn, _expr_key(n))
+                base_bag[k] = base_bag.get(k, 0) + 1
+            for d in decomps[1:]:
+                db: dict[tuple[int, str], int] = {}
+                for sgn, n in d[3]:
+                    k = (sgn, _expr_key(n))
+                    db[k] = db.get(k, 0) + 1
+                for k in list(base_bag):
+                    base_bag[k] = min(base_bag[k], db.get(k, 0))
+                    if base_bag[k] == 0:
+                        base_bag.pop(k, None)
+
+            nonzero_shifts: dict[str, Node] = {}
+            valid_half = True
+            for _, _, const_off, sym_terms in decomps:
+                dc = const_off - min_const
+                rem_strip = dict(base_bag)
+                rem_sym: list[tuple[int, Node]] = []
+                for sgn, n in sym_terms:
+                    k = (sgn, _expr_key(n))
+                    if rem_strip.get(k, 0) > 0:
+                        rem_strip[k] -= 1
+                    else:
+                        rem_sym.append((sgn, n))
+                if dc == 0 and not rem_sym:
+                    continue
+                if dc == 0 and len(rem_sym) == 1 and rem_sym[0][0] == 1:
+                    h_node = rem_sym[0][1]
+                    if self._is_unsigned_expr(h_node) and self._expr_le(loop.end, h_node, outer_exprs):
+                        nonzero_shifts[_expr_key(h_node)] = h_node
+                        continue
+                if dc > 0 and not rem_sym:
+                    h_node = Num(str(dc))
+                    if self._expr_le(loop.end, h_node, outer_exprs):
+                        nonzero_shifts[f"__const_{dc}"] = h_node
+                        continue
+                valid_half = False
+                break
+            if valid_half and len(nonzero_shifts) <= 1:
+                return True
+
+        return False
 
     def _is_loop_invariant_scalar(self, e: Node, lv: str, mutated: set[str]) -> bool:
         if isinstance(e, Num):
@@ -311,7 +795,7 @@ class LoopAnalyzer:
         ix: Node,
         lv: str,
         mutated: set[str],
-        local_bounds: dict[str, Node],
+        local_bounds: dict[str, tuple[Node, Node]],
     ) -> bool:
         """Match `lv * stride + col` or `col + lv * stride` when `0 <= col < stride`."""
         if not (isinstance(ix, Bin) and ix.op == "+"):
@@ -325,8 +809,8 @@ class LoopAnalyzer:
                 if lv in _names_in(fac_st) or lv in _names_in(term_b):
                     continue
                 # Check term_b is bounded within [0, fac_st)
-                if isinstance(term_b, Ident) and term_b.name in local_bounds:
-                    end_e = local_bounds[term_b.name]
+                if isinstance(term_b, Ident) and term_b.name in local_bounds and term_b.name not in mutated:
+                    _, end_e = local_bounds[term_b.name]
                     if _expr_key(end_e) == _expr_key(fac_st):
                         return True
                     ev = self._pos_const_int(end_e)
@@ -340,7 +824,7 @@ class LoopAnalyzer:
         indices: list[Node],
         lv: str,
         mutated: set[str],
-        local_bounds: dict[str, Node],
+        local_bounds: dict[str, tuple[Node, Node]],
     ) -> bool:
         """True if distinct values of `lv` necessarily select disjoint elements."""
         for ix in indices:
@@ -520,9 +1004,12 @@ class LoopAnalyzer:
         lv = loop.var
         local: set[str] = set(private_arrays or ())
         mutated: set[str] = set()
-        local_bounds: dict[str, Node] = {}
+        inner_loop_vars: set[str] = set()
+        local_bounds: dict[str, tuple[Node, Node]] = {}
+        path_conds: list[Node] = []
         local_exprs: dict[str, Node] = {}
         writes: dict[str, list[list[Node]]] = {}
+        write_meta: dict[str, list[tuple[list[Node], dict[str, tuple[Node, Node]], list[Node]]]] = {}
         bad = [False]
 
         def resolve_expr(e: Node, depth: int = 0) -> Node:
@@ -531,8 +1018,20 @@ class LoopAnalyzer:
             if isinstance(e, Ident) and e.name in local_exprs:
                 return resolve_expr(local_exprs[e.name], depth + 1)
             if isinstance(e, Bin):
-                return Bin(e.op, resolve_expr(e.left, depth + 1), resolve_expr(e.right, depth + 1))
+                nb = Bin(e.op, resolve_expr(e.left, depth + 1), resolve_expr(e.right, depth + 1))
+                nb.ty = getattr(e, "ty", None)
+                return nb
+            if isinstance(e, Un):
+                nu = Un(e.op, resolve_expr(e.expr, depth + 1))
+                nu.ty = getattr(e, "ty", None)
+                return nu
             return e
+
+        def record_write(arr_name: str, indices: list[Node]) -> None:
+            writes.setdefault(arr_name, []).append(indices)
+            write_meta.setdefault(arr_name, []).append(
+                (indices, dict(local_bounds), list(path_conds))
+            )
 
         def visit_stmt(s: Node) -> None:
             if isinstance(s, Let):
@@ -545,29 +1044,45 @@ class LoopAnalyzer:
                 t = s.target
                 if isinstance(t, Ident):
                     mutated.add(t.name)
-                    local_exprs.pop(t.name, None)
+                    dirty = {t.name}
+                    changed = True
+                    while changed:
+                        changed = False
+                        for k in list(local_exprs):
+                            if k not in dirty and (_names_in(local_exprs[k]) & dirty):
+                                dirty.add(k)
+                                changed = True
+                    for k in dirty:
+                        local_exprs.pop(k, None)
                     if t.name not in local:
                         bad[0] = True
                 elif isinstance(t, Index) and isinstance(t.base, Ident):
                     for ix in t.indices:
                         check_calls(ix)
                     if t.base.name not in local:
-                        writes.setdefault(t.base.name, []).append(t.indices)
+                        record_write(t.base.name, t.indices)
                 else:
                     bad[0] = True
             elif isinstance(s, For):
                 check_calls(s.start)
                 check_calls(s.end)
-                local_bounds[s.var] = s.end
+                inner_loop_vars.add(s.var)
+                prev_b = local_bounds.get(s.var)
+                local_bounds[s.var] = (s.start, s.end)
                 for x in s.body.stmts:
                     visit_stmt(x)
-                local_bounds.pop(s.var, None)
+                if prev_b is None:
+                    local_bounds.pop(s.var, None)
+                else:
+                    local_bounds[s.var] = prev_b
             elif isinstance(s, While):
                 bad[0] = True  # conservative
             elif isinstance(s, If):
                 check_calls(s.cond)
+                path_conds.append(s.cond)
                 for x in s.then.stmts:
                     visit_stmt(x)
+                path_conds.pop()
                 if isinstance(s.otherwise, If):
                     visit_stmt(s.otherwise)
                 elif s.otherwise is not None:
@@ -608,7 +1123,7 @@ class LoopAnalyzer:
                         arg = n.args[idx]
                         if isinstance(arg, Index) and isinstance(arg.base, Ident):
                             if arg.base.name not in local:
-                                writes.setdefault(arg.base.name, []).append(arg.indices)
+                                record_write(arg.base.name, arg.indices)
                         elif isinstance(arg, Ident) and arg.name in local:
                             continue
                         else:
@@ -623,24 +1138,53 @@ class LoopAnalyzer:
         if not writes:
             return False, writes
 
+        outer_exprs = self._outer_let_exprs(loop)
+
         # Every write must be disjoint across distinct values of `lv`
-        for name, ix_lists in writes.items():
-            for ixs in ix_lists:
-                res_ixs = [resolve_expr(ix) for ix in ixs]
-                if not self._index_list_disjoint_in(res_ixs, lv, mutated, local_bounds):
+        for name, w_entries in write_meta.items():
+            res_write_recs: list[tuple[list[Node], dict[str, tuple[Node, Node]], list[Node]]] = [
+                ([resolve_expr(ix) for ix in ixs], lb, pc)
+                for ixs, lb, pc in w_entries
+            ]
+            res_ix_lists = [ixs for ixs, _, _ in res_write_recs]
+            wkeys = {_expr_key(res_ixs) for res_ixs in res_ix_lists}
+
+            raw_reads = _reads_of_excluding_write_targets(loop.body, name)
+            if any(rixs is None for rixs, _ in raw_reads):
+                return True, writes
+            res_read_recs: list[tuple[list[Node], dict[str, tuple[Node, Node]], list[Node]]] = [
+                ([resolve_expr(ix) for ix in rixs], {}, [])
+                for rixs, _ in raw_reads
+                if rixs is not None
+            ]
+
+            if self._accesses_affine_disjoint(
+                loop, lv, mutated, local, inner_loop_vars, outer_exprs,
+                res_write_recs, res_read_recs, wkeys,
+            ):
+                continue
+
+            for res_ixs, lb, _ in res_write_recs:
+                if not self._index_list_disjoint_in(res_ixs, lv, mutated, lb):
                     return True, writes
-            wkeys = {_expr_key([resolve_expr(ix) for ix in ixs]) for ixs in ix_lists}
-            for rixs, _ in _reads_of_excluding_write_targets(loop.body, name):
-                if rixs is None:
-                    return True, writes
-                res_r = [resolve_expr(ix) for ix in rixs]
+            ranks = {len(res_ixs) for res_ixs in res_ix_lists}
+            dim0_keys = {_expr_key(res_ixs[0]) for res_ixs in res_ix_lists if res_ixs}
+            shared_inj_dim0 = (
+                len(ranks) == 1
+                and next(iter(ranks)) >= 2
+                and len(dim0_keys) == 1
+                and self.is_injective_index(res_ix_lists[0][0], lv, mutated)
+            )
+            if len(wkeys) > 1 and not shared_inj_dim0:
+                return True, writes
+            for res_r, _, _ in res_read_recs:
                 if _expr_key(res_r) not in wkeys:
-                    # Still safe if the read targets the exact same disjoint slice (same injective dim!)
+                    # Still safe if EVERY write and read share the exact same injective dim-0 expr
                     if not (
-                        len(res_r) == len(ix_lists[0])
-                        and len(res_r) >= 2
+                        shared_inj_dim0
+                        and len(res_r) == len(res_ix_lists[0])
                         and self.is_injective_index(res_r[0], lv, mutated)
-                        and _expr_key(res_r[0]) == _expr_key(resolve_expr(ix_lists[0][0]))
+                        and _expr_key(res_r[0]) == _expr_key(res_ix_lists[0][0])
                     ):
                         return True, writes
         return False, writes

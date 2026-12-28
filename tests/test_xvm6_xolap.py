@@ -16,7 +16,11 @@ import time
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-XL_SOURCE = REPO_ROOT / "tests" / "xvm6_xolap_kernels.xl"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+import xlc  # noqa: E402
+
+XL_SOURCE = xlc.find_lib_dir() / "xvm6_xolap_kernels.xl"
 XLC_PATH = REPO_ROOT / "xlc.py"
 
 
