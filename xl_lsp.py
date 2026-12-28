@@ -44,6 +44,9 @@ _ATTR_DOCS = {
     "kulisch": "Exact compensated Kulisch TwoSum/TwoProd accumulation.",
     "certified": "Bind cryptographically verified `kernel-forge` Bernstein certificate (`@certified(\"name\")`).",
     "pure": "Enforce zero-I/O, zero-heap-alloc purity transitively.",
+    "no_alloc": "Enforce zero heap/string allocations and no extern calls transitively.",
+    "no_io": "Enforce zero I/O (`print`/`newline`) and no extern calls transitively.",
+    "prop": "Mark a scalar predicate (`-> bool|i32`) for `xlc --check-props` testing & shrinking.",
     "soa": "Structure-of-Arrays aligned column layout (`@soa(64)`).",
 }
 
