@@ -4,6 +4,66 @@ All notable changes to XL (Xeno-AI Language) are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-28
+
+### Added
+- **Modular `xlc_core/` architecture + thin `xlc.py` v2.0.0 façade**: extracted `xlc_core/{paths,ed25519,ast_nodes,lexer,parser,ir,checker,codegen_c,bindings,cli}.py` alongside updated `xlc_core/{certs,wasm,superspear,__init__}.py`, re-exporting all legacy `xlc` symbols (`load_modules` searches file dir -> `include_dirs` -> `find_lib_dir()`).
+- **Dynamic tensor shapes & 1-command CLI (`xlc_core/cli.py`, `xlc_core/bindings.py`, [`docs/CLI.md`](docs/CLI.md))**:
+  - Support for dynamically shaped parameters (`f32[n]`, `f32[m, n]`) across C99, WASM32 SIMD128, and CUDA.
+  - Subcommands: `xlc build --target python|js|c` (zero-dependency `ctypes` `.py` wrapper + `.so`/`.h` or 0-import `.wasm` + browser-safe `.mjs`/`.d.ts` exporting `loadModule` with dynamic `await import('node:fs/promises')` and `skipped_exports` `stderr` warning), `xlc run [--fn NAME -- ...]`, `xlc check`, `xlc info`, and `xlc cert` (`--cert-pubkey`, `--require-cert-sig`), plus `--line-directives` (`#line` emission).
+- **In-process JIT & editor tooling (`xlc_core/jit.py`, `editors/vscode/`)**:
+  - `xlc.jit` / `compile_and_load` supporting module, single-function, and `@xlc.jit` docstring-decorator modes with SHA-256 disk/in-process cache in `$TMPDIR/xl_jit_cache`.
+  - VS Code extension scaffold (`editors/vscode/{package.json,language-configuration.json,syntaxes/xl.tmLanguage.json,extension.js,README.md}`) wired to `xl_lsp.py`.
+- **Signed facts receipts, fine-grained capabilities & property shrinking (`xlc_core/{facts,propcheck}.py`, PR #60 `e00793b`)** preserved inside modular `xlc_core/`:
+  - `--facts` emitting canonical SHA-256 signed `xlc.facts.v1` JSON receipts (compatible with `xeno-audit-cli --verify-receipt`) across C99, WASM32, CUDA, and WGSL.
+  - `@no_alloc` and `@no_io` transitive capability enforcement (`Checker._check_capabilities`, `fn_effects`), capability comments, and manifest flags.
+  - `@prop` scalar predicates and `--check-props [--prop-runs N] [--prop-seed S] [--prop-json PATH]` with deterministic counterexample shrinking (`xlc.propcheck.v1`).
+- **Clean-room Algebraic Jewels (Parts 1 & 2) from `bahira/xeno-algebraic-jewels` (MIT)** in `runtime/xl_runtime.h` and `xlc_core/{ast_nodes,checker,codegen_c}.py` + `xlc_gpu.py` + `xl_lsp.py`:
+  - Mersenne-61 exact arithmetic (`XL_MERSENNE61`, `xl_mul64_to_128`, `xl_add/sub/mul_m61`, `xl_i64_to_m61`, `xl_bf16_to_m61`, exact dyadic homomorphism `xl_bf16_dyadic_to_m61`, `freivalds_matmul_m61`, `freivalds_matvec_m61`, `freivalds_bf16_matvec_m61`, `O(nx+nw)` `freivalds_conv1d_m61`, `O((nq+nk)*dim+nq*nk)` `freivalds_dist2_m61`).
+  - Exact zero-malloc superaccumulators: `kulisch92_dot_f64` (92x48-bit limbs, 0 ULP), `kulisch32_dot_f32` (16x48-bit limbs, 0 ULP, `f32` return), `xl_welford_bucket_f32/mean/var` (`welford_mean_f32`, `welford_var_f32`).
+  - 0-mul IEEE-754 order-preserving Valuation RBF prefilter (`valuation_rbf_ucut`, `valuation_rbf_keep_f32`), sign-safe/box bounds (`up_signsafe`, `down_signsafe`, `box_dot_ub`, `box_abs_lb`), and 256-bin histogram thermodynamic Log-Sum-Exp (`hist_logsumexp_u8`).
+  - Lazy freestanding `WASM_JEWELS_EXTENDED` (zero libc/malloc/`__multi3`, arena scratch for dims `> 512`) and lazy `_CUDA_JEWELS_EXTENDED` (`__device__ __forceinline__`, stack `<= 512`), emitted only when referenced; WGSL `xl_valuation_rbf_ucut` `+ 2u` SFU pad + `xl_up/down_signsafe`.
+- **GPU backend v2.0 (`xlc_core/ir.py`, `xlc_gpu.py`)**:
+  - Upgraded `LoopAnalyzer` (`fn_written_param_indices`, excludes loop-local array writes, disjoint-slice helper call tracking, `private_arrays`, `is_parallel_safe_outer`) lifting `bench/kernels.xl` void parallelism from **`21/63` -> `52/63`** (5 inherently serial kernels kept safely serial; `fp8_quant_f32` verified race-free behind reduction barrier).
+  - Flattened 2D grid-stride (`elementwise_2d` with `if (_nc > 0u)` guard), hoisted top-level scratch arrays (`attention_f32`), non-zero reduction init (WGSL + CUDA), non-pow2 `blockDim.x` tree reduction, `@warp_reduce(16)` multi-warp folding + `__activemask()` guard, monomorphized generics emitted before callers, WGSL structs + scalar helpers + runtime-sized `array<T>` storage + clean `u32` indexing, CUDA dynamic-shape launchers, `auto_2pass` / `--auto-2pass`, `--skip-non-void` (`63` CUDA kernels emitted for `bench/kernels.xl`), strict CLI cert check (`require_certs=True`).
+- **Cryptographic Ed25519 + exact-rational Bernstein certs (`xlc_core/ed25519.py`, `xlc_core/certs.py`, `examples/bench_certified_risk.py`)**:
+  - RFC 8032 Ed25519 signing & verification (`Test 1` / `Test 2` vectors verified), strict `require_signature` / `expected_pubkey` checks, canonical `sha256` idempotency, WGSL NaN propagation guard (`if (x != x) { return x; }`).
+  - Clean-room exact-rational `Fraction` Bernstein hull certifier (`_bernoulli_even`, `_tanh_series`, adaptive `_tanh_terms_for`, `_bernstein_hull`, upward-rounded `_ceil_fraction`) for `tanh` on `[-1.5, 1.5]` degree 15 (`sup_bound = 1.5341400000000005e-06`, `sha256 = 0934835e7ac40cc94d431d3f701ca5ab0c9e991045a9bc9414daab118f498fb1`).
+- **`xl_lsp.py` v3 & XL v2.0 Studio playground (`docs/playground.html`)**:
+  - `Checker.check_all()` multi-diagnostics, imported-error line mapping, RFC 8089 `file://` URI handling, `lib/` include discovery, `.` field completion for structs and generic/typed `view1d`/`view2d`, v2.0 + PR #60 (`@no_alloc`, `@no_io`, `@prop`) docs.
+  - Zero-CDN editable `<textarea>` Studio with 5 presets, live JS lexer/parser/checker/preview (C99/WASM32/CUDA 2D/WGSL), and 4 live WASM32 SIMD128 runner buttons backed by rebuilt `docs/assets/xl_unified.wasm` (`8,638 B`, `imports: 0`, `has_simd128: true`).
+- **CI workflows hardened (`.github/workflows/{ci,gpu-codegen,sanitizers}.yml`)**: wheel smoke covers `xlc info`/`build`/`run`/`xlc.jit`, `wasm32-simd128` and `v2.0 Integrity Suite` cover all `test_v20_*.py` + `test_facts_and_capabilities.py` + `test_certified_risk_demo.py`, `gpu-codegen.yml` adds v2.0 `nvcc` compile checks (`--skip-non-void`) + `wgsl-validate` (`naga-cli` on `webgpu_bench.xl`, `webgpu_demo.xl`, and `v20_wgsl.xl`), and `sanitizers.yml` removes `-Wno-parentheses-equality` from Clang `Plato's Key`.
+- **New v2.0 test suites**: `tests/test_v20_algebraic_jewels.py`, `tests/test_v20_dynamic_shapes_and_build.py`, `tests/test_v20_gpu_2d_and_reductions.py`, `tests/test_v20_soundness_and_security.py`, `tests/test_v20_gap_closure.py`, `tests/test_certified_risk_demo.py`, and extended `tests/test_lsp.py` + `tests/test_runtime.c` (plus PR #60's `tests/test_facts_and_capabilities.py`).
+
+### Fixed
+- Overflow checks in `lib/tensor.xl:40` and `lib/autodiff.xl:64` (`if (rows > 0 && cols > TCAP / rows)`), plus overflow-safe `xl_view2d_{f32,f64}_subview` and `xl_bounds_check` in `runtime/xl_runtime.h`.
+- Atomic Freivalds counters (`xl_freivalds_passed/failed/last_ok/nonce`) with nonce mixed into SplitMix64 seed and `malloc` fallback for dims `> 512`.
+- UB-free 48-bit limb split in `xl_k_add_u128_at` (`runtime/xl_runtime.h`), eliminating shift-by-64 UB under GCC ASan+UBSan.
+- `wasm-ld-18: undefined symbol: __multi3` in `WASM_PREAMBLE` `xl_mul_m61` replaced by portable 32-bit split multiply.
+- WASM `xl_valuation_rbf_ucut` tightened with `xl_log_d((double)tau)` + `neg_l * (1.0 + 1e-10)` + upward rounding (**0/10,000 false negatives** in Node 22).
+- CUDA `xl_popcount` helper added and non-export device helpers emitted as `static __device__` (without `__forceinline__`) with forward declarations, fixing `bench/kernels.xl --skip-non-void` (`ev_med5blocks` <-> `ev_sel` recursion).
+- WGSL `_wgsl_index_parts` recursively flattens chained `out[i][j]` indexing into linear offsets instead of emitting invalid `][`.
+- Fixed YAML heredoc indentation and WGSL `f64` input (`tests/unified_primitives.xl` -> `tools/webgpu_bench.xl`) in `.github/workflows/gpu-codegen.yml`.
+- Stripped one balanced outer `(...)` pair in `Codegen._cond_expr` (`If`/`While`/`gen_else_if`), eliminating Clang `-Wparentheses-equality` across all 79 kernels of `bench/kernels.xl`.
+- Eliminated single-letter uppercase macro collisions (`A/B/C/Q/K/D/W/L/U/E` -> `mat_c/mat_a/mat_b`, `w_bf16`, `q_mat/k_mat/d_mat`, `lo_box/hi_box`, `msb_bit/exp_val`) across v2.0 helpers in `runtime/xl_runtime.h`, `xlc_core/codegen_c.py`, and `xlc_gpu.py` (fixes `-DD=<int>` collisions in `test_gpt_forward.py` and `test_llama_tiny1m_prefill.py`).
+- `xlc_core/bindings.py`: handled scalar params after defaulted array params, fixed nested quote `SyntaxError`, and removed top-level static `node:fs/promises` import from `.mjs` wrapper.
+- `xlc_core/cli.py`: split `--` before `argparse.parse_args` so `argparse.REMAINDER` does not swallow `--fn`.
+- `xlc_core/certs.py`: added `if (x != x) { return x; }` NaN guard in `emit_cert_wgsl`.
+- `xl_lsp.py`: regex struct fallback for half-typed buffers and generic `view1d`/`view2d` keys in `_VIEW_FIELDS`.
+- `runtime/xl_v04_bucket_xpv4.h` untouched (3-way MD5 `10b5527a6e657bc328ccb3bf6296fcba`, ABI `0x00040101u`).
+
+### Verified (2026-12-28)
+- `XL_REQUIRE_WASM=1 pytest -q`: **`275 passed, 1 skipped, 30 subtests passed`**.
+- `tests/test_xlc.py`: **`65/65 OK`** (`10.822s`); `tests/test_facts_and_capabilities.py`: **`7/7 OK`** (`1.357s`); `bench/verify_codex.py`: **`31/31 PASS`**.
+- `bench/run_bench.py --trials 3 --rounds 1 --no-native` (Linux x86_64, GCC 13.3): **`0/79` parity fails, `0/50` special fails**, `74/79 (5.47x)` vs C `-O2`, `54/79 (2.31x)` vs C equal-flags, `64/79 (2.50x)` vs C++, `1/3 (1.15x)` vs asm subset.
+- `examples/bench_certified_risk.py --write-receipt`: **`PASS`**, `sup_bound = 1.5341400000000005e-06`, `1024/1024` parity, `xl_kulisch_result = 126.0` (`err = 0.0`), `python = 1570.67 us`, `xl_c99 = 20.63 us` (**`76.1x`**), `49,645,115 rows/s`, `wasm_bin_bytes = 2208`, `imports = 0`.
+- `tools/verify_suite.py`: **`PASS`** (`hot_path_heap_allocs = 0`, `wasm_bin_imports = 0`).
+- `notebooks/models_xl.py --self-test`: 6/6 models PASS (worst `3.776e-08` on `wide-gqa`); `examples/tiny_gpt_infer.py`: PASS.
+- All 19 `.github/workflows/*.yml` `YAML OK` + `bash -n OK` (`gpu-codegen.yml`); mock `g++ -std=c++17 -fsyntax-only` PASS (`rc=0`) on `v20_gpu`, `kernels_v20` (`bench/kernels.xl --skip-non-void`), `unified_primitives`, `fitq2_dp4a`; WGSL `bench`, `demo`, `v20_wgsl` emit zero `][`.
+- C sanitizers (`-std=c11 -O2 -Wall -Wextra -Werror`): all 6 GCC ASan+UBSan (`-fno-sanitize-recover=all`) and all 6 Clang `-Werror` builds PASS (**no `-Wno-parentheses-equality`**).
+- Header macro-hygiene check (`#include "xl_runtime.h"`): PASS under GCC `-DA=1 -DB=2 -DC=3 -DD=64 -DK=6 -DQ=8 -DU=9 -DW=10` and Clang `-DC=3 -DD=64 -DK=6 -DQ=8 -DU=9 -DW=10` (note: pre-existing `xl_bucket_acc_value` uses `L`/`E`; Clang `avx512fp16intrin.h` uses `A`/`B`).
+- Isolated wheel (`xl_lang-2.0.0-py3-none-any.whl`) + venv smoke: `xlc info` (`2.0.0`), `xlc build --target python`, `xlc run`, `--facts` + `--check-props`, `xlc.jit`, and `xl-lsp` PASS.
+
 ## [1.8.0] - 2026-12-25
 
 ### Added

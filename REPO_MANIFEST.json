@@ -2,8 +2,8 @@
   "name": "xeno-lang",
   "owner": "bahira",
   "visibility": "public",
-  "version": "1.8.0",
-  "role": "Statically shaped AI-native language compiling to C99/AVX-512F+FMA/WASM32/CUDA/WGSL with 4-way reductions, pure-XL batch loops, @certified proofs, strided views, superspear lowering, and FITQ 2.0 dp4a",
+  "version": "2.0.0",
+  "role": "Statically & dynamically shaped AI-native language compiling to C99/AVX-512F+FMA/0-import WASM32 SIMD128/CUDA 2D/WGSL with Algebraic Jewels (Mersenne-61 Freivalds, Kulisch92/32, zero-malloc Welford-Bucket, 0-mul Valuation RBF, Hist-LSE), Ed25519 @certified Bernstein proofs, xlc build (python/js/c), and xl_lsp v3",
   "test_cmd": "python tests/test_xlc.py && python -m pytest -q tests && python bench/verify_codex.py",
   "bench_cmd": "python bench/run_bench.py",
   "public_urls": {

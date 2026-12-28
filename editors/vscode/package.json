@@ -1,0 +1,57 @@
+{
+  "name": "xl-lang",
+  "displayName": "XL (Xeno-AI Language)",
+  "description": "Syntax highlighting and xl-lsp v3 language server integration for XL (.xl).",
+  "version": "2.0.0",
+  "publisher": "bahira",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bahira/xeno-lang"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:xl"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "xl",
+        "aliases": ["XL", "xl", "Xeno-AI Language"],
+        "extensions": [".xl"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "xl",
+        "scopeName": "source.xl",
+        "path": "./syntaxes/xl.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "XL Language",
+      "properties": {
+        "xl.lsp.command": {
+          "type": "string",
+          "default": "xl-lsp",
+          "description": "Path or command name for the xl-lsp language server executable."
+        },
+        "xl.lsp.args": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra CLI arguments passed to xl-lsp."
+        }
+      }
+    }
+  }
+}

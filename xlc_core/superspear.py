@@ -10,6 +10,15 @@ from typing import Any, Optional
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_]")
 
+_RESERVED_WORDS = {
+    "fn", "let", "for", "in", "if", "else", "while", "return", "break", "continue",
+    "const", "true", "false", "struct", "import", "extern",
+    "auto", "bool", "case", "char", "default", "do", "double", "enum", "float",
+    "goto", "inline", "int", "long", "register", "restrict", "short", "signed",
+    "sizeof", "static", "switch", "typedef", "union", "unsigned", "void", "volatile",
+    "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "str",
+}
+
 _BINARY_OPS = {"add", "sub", "mul", "pdiv", "max", "min"}
 _UNARY_OPS = {
     "relu", "abs", "neg", "sq", "cube", "sqrt",
@@ -88,8 +97,7 @@ def eval_superspear_ast(node: dict[str, Any], env: dict[str, float]) -> float:
         raise ValueError(f"invalid superspear AST node: {node!r}")
     op = node["o"]
     if op == "var":
-        name = node["n"]
-        return float(env[name])
+        return float(env[node["n"]])
     if op == "const":
         return float(node["v"])
     ch = node.get("c") or []
@@ -145,15 +153,18 @@ def lower_superspear_to_xl(
     payload: dict[str, Any],
     *,
     fast: bool = False,
-    n: int = 256,
+    n: Optional[int] = 256,
     dtype: str = "f32",
     fn_name: Optional[str] = None,
     spear_fast: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Lower a superspear ledger entry or raw AST JSON to a standalone @pure @export XL kernel."""
+    """Lower a superspear ledger entry or raw AST JSON to a standalone @pure @export XL kernel.
+
+    Pass `n=None` to emit a dynamic-shape kernel taking `(n: usize, ..., out: dtype[n])`.
+    """
     if dtype not in ("f32", "f64"):
         raise ValueError(f"unsupported dtype {dtype!r} (expected 'f32' or 'f64')")
-    if n <= 0:
+    if n is not None and n <= 0:
         raise ValueError(f"vector length n must be positive, got {n}")
     tree, slot = _select_tree(payload, fast=fast)
     var_set: set[str] = set()
@@ -163,6 +174,34 @@ def lower_superspear_to_xl(
         raise ValueError("superspear AST has no input variables")
     if "out" in variables:
         raise ValueError("superspear AST variable name 'out' collides with output buffer parameter")
+
+    # Avoid collisions with XL/C keywords, loop index, shape constant/param, and CSE temps.
+    taken: set[str] = {"out"}
+    loop_var = "i"
+    if loop_var in variables:
+        loop_var = "_xl_idx"
+        while loop_var in variables or loop_var in taken:
+            loop_var += "_"
+    taken.add(loop_var)
+
+    dim_ident = "N" if n is not None else "n"
+    if dim_ident in variables:
+        dim_ident = "_xl_len"
+        while dim_ident in variables or dim_ident in taken:
+            dim_ident += "_"
+    taken.add(dim_ident)
+
+    var_map: dict[str, str] = {}
+    for v in variables:
+        if v in _RESERVED_WORDS or v in taken:
+            cand = f"_v_{v}"
+            while cand in taken or cand in variables or cand in _RESERVED_WORDS:
+                cand += "_"
+            var_map[v] = cand
+            taken.add(cand)
+        else:
+            var_map[v] = v
+            taken.add(v)
 
     raw_id = fn_name or payload.get("taskId") or "kernel"
     safe_id = _SAFE_RE.sub("_", str(raw_id))
@@ -176,8 +215,12 @@ def lower_superspear_to_xl(
     tmp_idx = [0]
 
     def emit_tmp(expr_str: str) -> str:
-        t = f"_s{tmp_idx[0]}"
-        tmp_idx[0] += 1
+        while True:
+            t = f"_s{tmp_idx[0]}"
+            tmp_idx[0] += 1
+            if t not in taken:
+                taken.add(t)
+                break
         stmts.append(f"    let {t}: {dtype} = {expr_str}")
         return t
 
@@ -187,7 +230,7 @@ def lower_superspear_to_xl(
             return memo[key]
         op = node["o"]
         if op == "var":
-            res = f"{node['n']}[i]"
+            res = f"{var_map[node['n']]}[{loop_var}]"
             memo[key] = res
             return res
         if op == "const":
@@ -246,21 +289,29 @@ def lower_superspear_to_xl(
     ast_canonical = json.dumps(tree, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ast_sha256 = hashlib.sha256(ast_canonical).hexdigest()
 
-    params = ", ".join(f"{v}: {dtype}[N]" for v in variables) + f", out: {dtype}[N]"
+    arr_params = [f"{var_map[v]}: {dtype}[{dim_ident}]" for v in variables] + [f"out: {dtype}[{dim_ident}]"]
+    if n is None:
+        params = f"{dim_ident}: usize, " + ", ".join(arr_params)
+        header_lines = [f"// Auto-lowered from superspear AST (dynamic, slot={slot}, sha256={ast_sha256})"]
+    else:
+        params = ", ".join(arr_params)
+        header_lines = [
+            f"// Auto-lowered from superspear AST (slot={slot}, sha256={ast_sha256})",
+            f"const {dim_ident}: usize = {n}",
+            "",
+        ]
     attrs = ["@pure"]
     if spear_fast:
         attrs.append("@spear_fast")
     attrs.append("@export")
 
     lines = [
-        f"// Auto-lowered from superspear AST (slot={slot}, sha256={ast_sha256})",
-        f"const N: usize = {n}",
-        "",
+        *header_lines,
         *attrs,
         f"fn {xl_fn_name}({params}) -> void {{",
-        "  for i in 0..N {",
+        f"  for {loop_var} in 0..{dim_ident} {{",
         *stmts,
-        f"    out[i] = {out_expr}",
+        f"    out[{loop_var}] = {out_expr}",
         "  }",
         "}",
         "",
@@ -270,7 +321,9 @@ def lower_superspear_to_xl(
         "task_id": raw_id,
         "slot": slot,
         "variables": variables,
+        "var_map": var_map,
         "n": n,
+        "dynamic": n is None,
         "dtype": dtype,
         "spear_fast": spear_fast,
         "ast_sha256": ast_sha256,

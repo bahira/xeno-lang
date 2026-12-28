@@ -93,12 +93,34 @@ node's adjoint during the sweep; `ad_backward` walks the tape with it.
 `xl_version()` and `xl_version_string()`. Static archive: `python lib/build_libxl.py`
 -> `lib/build/libxl.a`.
 
+## Algebraic Jewels (`v2.0.0`, Parts 1 & 2 — C99, freestanding WASM32, CUDA)
+
+Built-in primitives adapted clean-room from [`bahira/xeno-algebraic-jewels`](https://github.com/bahira/xeno-algebraic-jewels) (MIT):
+
+| Builtin | Semantics | Targets |
+|---|---|---|
+| `add_m61 / sub_m61 / mul_m61(a, b) -> u64` | Arithmetic mod $2^{61}-1$ (portable 32-bit split multiply, zero `__multi3`) | C99, WASM32, CUDA |
+| `freivalds_matmul_m61(C, A, B, m, k, n, seed) -> i32` | Exact $O(mk+kn+mn)$ matmul verifier over $\mathbb{F}_{2^{61}-1}$ | C99, WASM32 (lazy), CUDA (lazy) |
+| `freivalds_matvec_m61(y, A, x, m, n, seed) -> i32` | Exact $O(mn)$ matvec verifier over $\mathbb{F}_{2^{61}-1}$ | C99, WASM32 (lazy), CUDA (lazy) |
+| `freivalds_bf16_matvec_m61(W_bf16, x_bf16, y_m61, rows, cols, seed) -> i32` | Exact dyadic BF16 matvec verifier over $\mathbb{F}_{2^{61}-1}$ | C99, WASM32 (lazy), CUDA (lazy) |
+| `freivalds_conv1d_m61(x, nx, w, nw, y, seed) -> i32` | Exact $O(n_x + n_w)$ valid 1D conv verifier over $\mathbb{F}_{2^{61}-1}$ | C99, WASM32 (lazy), CUDA (lazy) |
+| `freivalds_dist2_m61(Q, K, D, nq, nk, dim, seed) -> i32` | Exact squared L2 matrix verifier over $\mathbb{F}_{2^{61}-1}$ | C99, WASM32 (lazy), CUDA (lazy) |
+| `kulisch92_dot_f64(a, b, n) -> f64` | Exact 92×48-bit superaccumulator dot (0 ULP, 0 malloc) | C99, WASM32 (lazy), CUDA (lazy) |
+| `kulisch32_dot_f32(a, b, n) -> f32` | Exact 16×48-bit superaccumulator dot (0 ULP, 0 malloc) | C99, WASM32 (lazy), CUDA (lazy) |
+| `welford_mean_f32 / welford_var_f32(x, n) -> f64` | Exact zero-malloc Welford-Bucket mean / variance | C99, WASM32 (lazy), CUDA (lazy) |
+| `valuation_rbf_ucut(tau) -> u32` / `valuation_rbf_keep_f32(x, u_cut) -> i32` | 0-mul IEEE-754 RBF prefilter (0 false negatives; `xl_log_d` in C99/WASM, `+2u` pad in WGSL) | C99, WASM32, CUDA, WGSL |
+| `hist_logsumexp_u8(codes, n, lut256, beta) -> f64` | 256-bin histogram thermodynamic Log-Sum-Exp | C99, WASM32, CUDA (lazy) |
+| `up_signsafe / down_signsafe(x, eta_rel, delta_abs) -> f64` | Sign-safe upper / lower rounding bounds (`f32` in WGSL) | C99, WASM32, CUDA, WGSL |
+| `box_dot_ub / box_abs_lb(q, L, U, dim) -> f64` | Sound upper bound on $\langle q, x\rangle$ and lower bound on $|\langle q, x\rangle|$ over $[L, U]$ | C99, WASM32, CUDA |
+
+## Inline Python JIT (`xlc.jit` / `xlc.compile_and_load`)
+
+`xlc.jit(src)` compiles inline XL source into a SHA-256-cached shared library + zero-dependency `ctypes` wrapper (in-process + disk cache under `$TMPDIR/xl_jit_cache` or `cache_dir=...`). Supports module mode (`mod = xlc.jit(src)`), single-function mode (`f = xlc.jit(src, fn="saxpy")`), and decorator mode (`@xlc.jit` reading XL source from the function docstring).
+
 ## Caveats
 
 - Extracted from the `fn` lines on 2026-12-14, re-audited against `lib/*.xl` on
-  2026-12-15 (every function is named or covered by a section note); the
-  one-line semantics are a reading of each source file, not a test per function
-  (the tests in `tests/` cover the exported ones).
+  2026-12-15, and extended with v2.0.0 Algebraic Jewels + `xlc.jit` on 2026-12-28.
 - `lib/xpv4.xl` and `lib/xeno.xl` have fixed compile-time shapes: changing
   `D`/`ROWS`/`K`/`N` means editing the constants (the Python bindings do it
   programmatically).

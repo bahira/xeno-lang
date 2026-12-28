@@ -1,4 +1,4 @@
-// Certified deterministic risk scorer & Kulisch-exact portfolio PnL.
+// Certified deterministic risk scorer & Kulisch-exact portfolio PnL (XL v2.0).
 // Single XL source targeting C99 (AVX-512/AVX2/NEON), WASM32 SIMD128, CUDA, and WGSL.
 // Designed for auditable Fintech / EU AI Act / Edge-Privacy workloads (zero heap alloc).
 
@@ -17,9 +17,42 @@ fn score_batch_certified(
     let base: usize = row * 16
     let acc: f32 = b
     for f in 0..16 {
-      acc = acc + features[base + f] * weights[f]
+      acc += features[base + f] * weights[f]
     }
-    let z: f32 = clamp(acc, -2.0, 2.0)
+    let z: f32 = clamp(acc, -1.5, 1.5)
+    let t: f32 = cert_eval("tanh", z)
+    let p: f32 = 0.5 * (1.0 + t)
+    probs_out[row] = p
+    if p < 0.35 {
+      decisions_out[row] = 0
+    } else {
+      if p < 0.65 {
+        decisions_out[row] = 1
+      } else {
+        decisions_out[row] = 2
+      }
+    }
+  }
+}
+
+@certified("tanh")
+@pure
+@export
+fn score_batch_dyn(
+  features: f32[n_rows][16],
+  weights: f32[16],
+  bias: f32[1],
+  probs_out: f32[n_rows],
+  decisions_out: i32[n_rows],
+  n_rows: usize
+) -> void {
+  let b: f32 = bias[0]
+  for row in 0..n_rows {
+    let acc: f32 = b
+    for f in 0..16 {
+      acc += features[row, f] * weights[f]
+    }
+    let z: f32 = clamp(acc, -1.5, 1.5)
     let t: f32 = cert_eval("tanh", z)
     let p: f32 = 0.5 * (1.0 + t)
     probs_out[row] = p

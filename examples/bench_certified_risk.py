@@ -42,16 +42,134 @@ CERT_PATH = ROOT / "examples" / "certified_risk_cert.json"
 RECEIPT_PATH = ROOT / "docs" / "receipts" / "certified_risk_bench.json"
 
 
-def _chebyshev_poly_tanh(lo: float = -2.0, hi: float = 2.0, degree: int = 15) -> list[float]:
+from fractions import Fraction
+
+_PI_LO = Fraction(31415926535897932384626433832795, 10**31)
+
+
+def _bernoulli_even(max_k: int) -> list[Fraction]:
+    """Exact Bernoulli numbers B_0, B_2, ..., B_{2*max_k} via Akiyama-Tanigawa."""
+    m = 2 * max_k
+    a = [Fraction(0)] * (m + 1)
+    b = [Fraction(0)] * (m + 1)
+    for i in range(m + 1):
+        a[i] = Fraction(1, i + 1)
+        for j in range(i, 0, -1):
+            a[j - 1] = j * (a[j - 1] - a[j])
+        b[i] = a[0]
+    return [b[2 * k] for k in range(max_k + 1)]
+
+
+def _tanh_series(rmax: Fraction, n: int = 32) -> tuple[list[Fraction], Fraction]:
+    """Exact power series coefficients and tail bound |R(x)| <= tail for |x| <= rmax < pi/2."""
+    if rmax < 0 or 2 * rmax >= _PI_LO:
+        raise ValueError(f"_tanh_series requires 0 <= rmax < pi/2, got {float(rmax):.4g}")
+    m = max(1, (n + 1) // 2)
+    b_even = _bernoulli_even(m)
+    coeffs = [Fraction(0)] * (2 * m)
+    for k in range(1, m + 1):
+        p2 = 4**k
+        coeffs[2 * k - 1] = Fraction(p2 * (p2 - 1), math.factorial(2 * k)) * b_even[k]
+    rho = (Fraction(2) * rmax) / _PI_LO
+    rho2 = rho * rho
+    tail = (
+        Fraction(4, 3)
+        * (rmax ** (2 * m + 1))
+        * ((Fraction(2) / _PI_LO) ** (2 * m))
+        / (Fraction(1) - rho2)
+    )
+    return coeffs, tail
+
+
+def _shifted_power_coeffs(coeffs: list[Fraction], u: Fraction, h: Fraction) -> list[Fraction]:
+    """Exact coefficients r_k of t -> q(u + h * t) on t in [0, 1]."""
+    d = len(coeffs) - 1
+    r = [Fraction(0)] * (d + 1)
+    for j, cj in enumerate(coeffs):
+        if cj == 0:
+            continue
+        for k in range(j + 1):
+            r[k] += cj * math.comb(j, k) * (u ** (j - k)) * (h**k)
+    return r
+
+
+def _bernstein_coeffs(coeffs: list[Fraction], degree_n: int) -> list[Fraction]:
+    """Exact Bernstein control points of degree N >= deg(coeffs)."""
+    d = len(coeffs) - 1
+    assert degree_n >= d
+    out: list[Fraction] = []
+    for i in range(degree_n + 1):
+        s = Fraction(0)
+        for k in range(min(i, d) + 1):
+            if coeffs[k]:
+                s += coeffs[k] * Fraction(math.comb(i, k), math.comb(degree_n, k))
+        out.append(s)
+    return out
+
+
+def _bernstein_hull(
+    coeffs: list[Fraction], rem_lo: Fraction, rem_hi: Fraction, u: Fraction, v: Fraction, nextra: int = 12
+) -> tuple[Fraction, Fraction]:
+    trimmed = [Fraction(c) for c in coeffs]
+    while trimmed and trimmed[-1] == 0:
+        trimmed.pop()
+    if not trimmed:
+        return rem_lo, rem_hi
+    r = _shifted_power_coeffs(trimmed, u, v - u)
+    b = _bernstein_coeffs(r, len(r) - 1 + nextra)
+    return min(b) + rem_lo, max(b) + rem_hi
+
+
+def _tanh_terms_for(rmax: Fraction, target: Fraction = Fraction(1, 10**6)) -> int:
+    rho = (Fraction(2) * rmax) / _PI_LO
+    if rho == 0:
+        return 8
+    rho2 = rho * rho
+    m = 8
+    # (4/3) * rmax^(2m+1) * (2/pi)^(2m) / (1 - rho^2) <= target
+    cur = Fraction(4, 3) * rmax * (rho2**m) / (Fraction(1) - rho2)
+    while cur > target and m < 220:
+        m += 8
+        cur = Fraction(4, 3) * rmax * (rho2**m) / (Fraction(1) - rho2)
+    return 2 * m
+
+
+def certify_tanh_bernstein(
+    poly: list[float], a: float, b: float, nsub: int = 32, nextra: int = 12
+) -> Fraction:
+    """Rigorous exact-rational upper bound on max_{x in [a, b]} |tanh(x) - poly(x)|."""
+    poly_f = [Fraction(c) for c in poly]
+    a_f, b_f = Fraction(a), Fraction(b)
+    step = (b_f - a_f) / nsub
+    worst = Fraction(0)
+    series_cache: dict[tuple[Fraction, int], tuple[list[Fraction], Fraction]] = {}
+    for i in range(nsub):
+        u, v = a_f + i * step, a_f + (i + 1) * step
+        rmax = max(abs(u), abs(v))
+        n = _tanh_terms_for(rmax)
+        key = (rmax, n)
+        if key not in series_cache:
+            series_cache[key] = _tanh_series(rmax, n=n)
+        scoeffs, tail = series_cache[key]
+        d = max(len(scoeffs), len(poly_f))
+        diff = [
+            (scoeffs[k] if k < len(scoeffs) else Fraction(0))
+            - (poly_f[k] if k < len(poly_f) else Fraction(0))
+            for k in range(d)
+        ]
+        lo, hi = _bernstein_hull(diff, -tail, tail, u, v, nextra=nextra)
+        worst = max(worst, abs(lo), abs(hi))
+    return worst
+
+
+def _chebyshev_poly_tanh(lo: float = -1.5, hi: float = 1.5, degree: int = 15) -> list[float]:
     """Build ascending monomial coefficients c0..c_deg via Chebyshev interpolation on [lo, hi]."""
     n_nodes = degree + 1
     mid = 0.5 * (lo + hi)
     half = 0.5 * (hi - lo)
-    # Chebyshev nodes of the first kind mapped to [lo, hi]
     xs_u = [math.cos(math.pi * (2 * k + 1) / (2 * n_nodes)) for k in range(n_nodes)]
     ys = [math.tanh(mid + half * u) for u in xs_u]
 
-    # Compute Chebyshev coefficients a_j on u in [-1, 1]
     a = []
     for j in range(n_nodes):
         s = 0.0
@@ -62,7 +180,6 @@ def _chebyshev_poly_tanh(lo: float = -2.0, hi: float = 2.0, degree: int = 15) ->
             coeff *= 0.5
         a.append(coeff)
 
-    # Expand T_j(u) into ascending powers of u, then scale u = x / half (since mid == 0.0)
     if mid != 0.0:
         raise ValueError("symmetric domain centered at 0 expected")
     t_prev = [1.0]
@@ -84,7 +201,6 @@ def _chebyshev_poly_tanh(lo: float = -2.0, hi: float = 2.0, degree: int = 15) ->
             poly_u[p] += a[j] * c
 
     poly_x = [poly_u[p] / (half ** p) for p in range(n_nodes)]
-    # Enforce exact odd symmetry (remove tiny ~1e-17 numerical noise on even terms)
     for p in range(0, n_nodes, 2):
         poly_x[p] = 0.0
     return poly_x
@@ -97,23 +213,27 @@ def _horner_eval(poly: list[float], x: float) -> float:
     return acc
 
 
-def build_cert_payload(lo: float = -2.0, hi: float = 2.0, degree: int = 15) -> dict:
-    """Create canonical kernelforge.bernstein_cert/1.0 payload for tanh."""
+def _ceil_fraction(f: Fraction, denom: int = 10**12) -> Fraction:
+    if f <= 0:
+        return Fraction(0)
+    num = (f.numerator * denom + f.denominator - 1) // f.denominator
+    return Fraction(num, denom)
+
+
+def build_cert_payload(lo: float = -1.5, hi: float = 1.5, degree: int = 15) -> dict:
+    """Create canonical kernelforge.bernstein_cert/1.0 payload certified via exact Fraction Bernstein hull."""
     poly_f64 = _chebyshev_poly_tanh(lo=lo, hi=hi, degree=degree)
-    worst = 0.0
-    n_grid = 4001
-    for i in range(n_grid):
-        x = lo + (hi - lo) * i / (n_grid - 1)
-        worst = max(worst, abs(math.tanh(x) - _horner_eval(poly_f64, x)))
-    sup_bound = float(f"{worst * 1.25 + 1e-12:.6e}")
+    raw_bound = certify_tanh_bernstein(poly_f64, lo, hi, nsub=32, nextra=12)
+    bound = _ceil_fraction(raw_bound, 10**12)
+    bound_f64 = math.nextafter(math.nextafter(float(bound), math.inf), math.inf) if bound > 0 else 0.0
     payload = {
         "schema": "kernelforge.bernstein_cert/1.0",
         "name": "tanh",
         "domain": [float(lo), float(hi)],
         "degree": degree,
         "poly_f64": poly_f64,
-        "sup_bound": sup_bound,
-        "exact_bound": str(sup_bound),
+        "sup_bound": bound_f64,
+        "exact_bound": str(bound),
     }
     sha = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -146,10 +266,10 @@ def _score_python_ref(
         acc = bias
         for f in range(N_FEATS):
             acc += features[base + f] * weights[f]
-        if acc < -2.0:
-            z = -2.0
-        elif acc > 2.0:
-            z = 2.0
+        if acc < -1.5:
+            z = -1.5
+        elif acc > 1.5:
+            z = 1.5
         else:
             z = acc
         if poly is None:

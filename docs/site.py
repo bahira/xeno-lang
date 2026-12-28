@@ -20,6 +20,7 @@ OUT = DOCS / "_site"
 # (source file, nav title)
 PAGES = [
     ("LANGUAGE.md", "Language reference"),
+    ("CLI.md", "CLI reference (v2.0)"),
     ("DESIGN.md", "Design"),
     ("PLAN.md", "Plan"),
     ("PLATO_XL.md", "Plato's Key in XL"),

@@ -454,3 +454,18 @@ Errors in a single-file compile are `xlc: error: line:col: message`. When a
 module graph is involved the file is named too: `xlc: error: file.xl:line:col:
 message`, followed by the source line and a caret pointing at the failing
 token or statement.
+
+## 8. XL v2.0 Additions
+
+- **Modular architecture**: `xlc.py` is a thin v2.0.0 façade over `xlc_core/{ast_nodes,lexer,parser,ir,checker,codegen_c,bindings,cli,certs,ed25519,wasm,superspear,paths}.py`.
+- **Dynamic array shapes**: function parameters may use `f32[n]` or `f32[m][n]` where `n`/`m` are read-only scalar `usize` parameters. Supported across C99 (with SIMD), freestanding 0-import WASM32, CUDA, and WGSL (`array<T>` storage buffers). Dynamic shapes are rejected inside `struct` fields and local `let` arrays (no VLAs). Pass `--bounds-check` to emit `xl_bounds_check` traps.
+- **Exact Kulisch superaccumulators**: `@kulisch` supports `+=`, `-=`, `*=`, `/=`; `@kulisch("exact")` lowers dot-product loops to zero-malloc `xl_kulisch92_dot_f64` (92×48-bit limbs, 0 ULP `f64`) and `xl_kulisch32_dot_f32` (16×48-bit limbs, 0 ULP `f32`).
+- **Signed `@certified` Bernstein proofs**: pure-stdlib RFC 8032 Ed25519 signing/verification (`xlc cert keygen|sign|verify`, `--cert-pubkey`, `--require-cert-sig`) with strict `schema` validation and mandatory domain clamping + NaN propagation inside emitted C/CUDA/WGSL evaluators.
+- **Algebraic Jewels builtins** (clean-room MIT from `bahira/xeno-algebraic-jewels`, Parts 1 & 2):
+  - Mersenne-61 field $\mathbb{F}_{2^{61}-1}$: `add_m61`, `sub_m61`, `mul_m61`, `freivalds_matmul_m61`, `freivalds_matvec_m61`, `freivalds_bf16_matvec_m61`, `freivalds_conv1d_m61`, `freivalds_dist2_m61`, and `@verify_freivalds` on `i64`/`u64` 2D arrays (plus `>512` `malloc`/arena fallback and atomic nonces).
+  - Exact reductions & statistics: `kulisch92_dot_f64`, `kulisch32_dot_f32`, `welford_mean_f32`, `welford_var_f32` (zero-malloc 16-limb mean + 92-limb centered variance; lazily emitted in freestanding 0-import WASM32 and CUDA).
+  - Prefilters, sign-safe bounds & histogram softmax: `valuation_rbf_ucut`, `valuation_rbf_keep_f32` (0-mul IEEE-754 order-preserving cutoff, 0 false negatives; `xl_log_d` in C99/WASM, `+2u` pad in WGSL), `hist_logsumexp_u8`, `up_signsafe`, `down_signsafe`, `box_dot_ub`, `box_abs_lb`.
+- **Developer tooling (`xlc.py` / `xlc_core/jit.py` / `editors/vscode/`)**: browser-safe dynamic `node:fs/promises` ES module loader, `skipped_exports` JSON + `stderr` warnings in `xlc build`, clean `if (cond)` / `while (cond)` C99 output (zero Clang `-Wparentheses-equality`), opt-in `--line-directives`, inline SHA-256-cached `xlc.jit` / `xlc.compile_and_load`, and `editors/vscode/` TextMate + `xl-lsp` extension scaffold.
+- **GPU v2.0 (`xlc_gpu.py`)**: reuses `xlc_core.ir.LoopAnalyzer` (`52/63` void kernels parallelized in `bench/kernels.xl`), adds flattened 2D grid-stride (`elementwise_2d`), hoisted thread-private scratch arrays, sound non-zero reduction init, non-power-of-2 `blockDim.x` tree reduction, multi-warp `@warp_reduce(16)` folding, monomorphized generics, WGSL structs and scalar helpers, `--auto-2pass`, `--skip-non-void`, lazy CUDA Jewels device helpers, and strict `@certified` checks in CLI.
+- **LSP v3 (`xl_lsp.py`)**: `Checker.check_all()` multi-diagnostics, imported-error line mapping, stdlib `lib/` resolution, RFC 8089 URI parsing, and `.` completion for `struct`, generic `view1d`/`view2d`, and typed `view1d_*`/`view2d_*` fields.
+

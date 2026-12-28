@@ -77,7 +77,48 @@ jobs:
               -gencode arch=compute_121,code=sm_121 \
               -gencode arch=compute_121,code=compute_121 \
               --ptxas-options=-v /tmp/fitq2_dp4a.cu -o /tmp/fitq2_dp4a.o 2>&1 | tee -a gpu_verify.log &&
-            ls -lh /tmp/unified_primitives.o /tmp/xl_reduce2pass /tmp/fitq2_dp4a.o
+            cat > /tmp/v20_gpu.xl << 'EOF'
+          @export
+          fn v20_dyn_2d(out: f32[m][n], x: f32[m][n], m: usize, n: usize) -> void {
+            for i in 0..m {
+              for j in 0..n {
+                out[i, j] = x[i, j] * 2.0 + 1.0
+              }
+            }
+          }
+          @warp_reduce(16)
+          @export
+          fn v20_wred(out: f32[1], x: f32[128]) -> void {
+            let s: f32 = 0.0
+            for i in 0..128 { s += x[i] }
+            out[0] = s
+          }
+          @export
+          fn v20_jewels(out_u64: u64[4], out_f64: f64[4], a: f64[4], b: f64[4], q: f32[4], L: f32[4], U: f32[4]) -> void {
+            out_u64[0] = mul_m61(u64(12345), u64(67890))
+            out_u64[1] = u64(valuation_rbf_ucut(0.1))
+            out_f64[0] = kulisch92_dot_f64(a, b, 4)
+            out_f64[1] = up_signsafe(-1.0, 1e-6, 1e-9)
+            out_f64[2] = box_dot_ub(q, L, U, 4)
+          }
+          EOF
+            python3 xlc_gpu.py /tmp/v20_gpu.xl --target cuda --auto-2pass --host -o /tmp/v20_gpu.cu 2>&1 | tee -a gpu_verify.log &&
+            nvcc -c -O3 -std=c++17 \
+              -gencode arch=compute_75,code=sm_75 \
+              -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_90,code=sm_90 \
+              -gencode arch=compute_121,code=sm_121 \
+              -gencode arch=compute_121,code=compute_121 \
+              --ptxas-options=-v /tmp/v20_gpu.cu -o /tmp/v20_gpu.o 2>&1 | tee -a gpu_verify.log &&
+            python3 xlc_gpu.py bench/kernels.xl --target cuda --skip-non-void -o /tmp/kernels_v20.cu 2>&1 | tee -a gpu_verify.log &&
+            nvcc -c -O3 -std=c++17 \
+              -gencode arch=compute_75,code=sm_75 \
+              -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_90,code=sm_90 \
+              -gencode arch=compute_121,code=sm_121 \
+              -gencode arch=compute_121,code=compute_121 \
+              --ptxas-options=-v /tmp/kernels_v20.cu -o /tmp/kernels_v20.o 2>&1 | tee -a gpu_verify.log &&
+            ls -lh /tmp/unified_primitives.o /tmp/xl_reduce2pass /tmp/fitq2_dp4a.o /tmp/v20_gpu.o /tmp/kernels_v20.o
           "
       - name: Upload GPU codegen outputs
         if: always()
@@ -89,3 +130,58 @@ jobs:
             gpu_out/
           if-no-files-found: warn
           retention-days: 14
+
+  wgsl-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/naga
+            ~/.cargo/registry
+          key: naga-cli-${{ runner.os }}-v1
+      - name: Install naga-cli if missing
+        run: |
+          if ! command -v naga >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/naga" ]; then
+            cargo install naga-cli --locked
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Generate and validate WGSL shaders with naga
+        run: |
+          set -euo pipefail
+          python xlc_gpu.py tools/webgpu_bench.xl --target wgsl -o /tmp/bench.wgsl
+          naga /tmp/bench.wgsl
+          python xlc_gpu.py tools/webgpu_demo.xl --target wgsl -o /tmp/demo.wgsl
+          naga /tmp/demo.wgsl
+          cat > /tmp/v20_wgsl.xl << 'EOF'
+          struct Pair {
+            a: f32
+            b: f32
+          }
+          @export
+          fn v20_dyn(out: f32[m][n], x: f32[m][n], m: usize, n: usize) -> void {
+            for i in 0..m {
+              for j in 0..n {
+                let u: u32 = valuation_rbf_ucut(0.1)
+                let keep: i32 = valuation_rbf_keep_f32(x[i, j], u)
+                out[i, j] = keep != 0 ? up_signsafe(x[i, j], 1e-5, 1e-7) : down_signsafe(0.0, 1e-5, 1e-7)
+              }
+            }
+          }
+          @export
+          fn v20_chained(out: f32[m][n], x: f32[m][n], m: usize, n: usize) -> void {
+            for i in 0..m {
+              for j in 0..n {
+                out[i][j] = x[i][j] + 1.0
+              }
+            }
+          }
+          EOF
+          python xlc_gpu.py /tmp/v20_wgsl.xl --target wgsl --auto-2pass -o /tmp/v20.wgsl
+          naga /tmp/v20.wgsl
+          echo "WGSL naga validation: PASS"

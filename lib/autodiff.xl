@@ -61,7 +61,7 @@ fn tape_init(t: &Tape) -> void {
 // Fails (ADNONE) when the tape is full or the shape does not fit a Tensor.
 fn tape_push(t: &Tape, op: u32, a: usize, b: usize, rows: usize, cols: usize) -> usize {
   if t.n >= ADCAP { return ADNONE }
-  if rows * cols > TCAP { return ADNONE }
+  if (rows > 0 && cols > TCAP / rows) { return ADNONE }
   let i: usize = t.n
   t.nodes[i].op = op
   t.nodes[i].a = a

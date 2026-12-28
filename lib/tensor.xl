@@ -37,7 +37,7 @@ fn tensor_same(a: &Tensor, b: &Tensor) -> bool {
 // Zero the whole capacity, set the shape. False when rows * cols > TCAP.
 @export
 fn tensor_init(t: &Tensor, rows: usize, cols: usize) -> bool {
-  if rows * cols > TCAP { return false }
+  if (rows > 0 && cols > TCAP / rows) { return false }
   t.rows = rows
   t.cols = cols
   for i in 0..TCAP { t.data[i] = 0.0 }

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "XL",
+  "scopeName": "source.xl",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#attributes" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.xl", "match": "//.*$" },
+        { "name": "comment.block.xl", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.xl",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.xl", "match": "\\\\." }
+      ]
+    },
+    "attributes": {
+      "name": "meta.attribute.xl",
+      "match": "@(export|inline|align|stream|spear_fast|parallel_det|verify_freivalds|persistent|packed|warp_reduce|kulisch|certified|pure|soa)\\b"
+    },
+    "keywords": {
+      "name": "keyword.control.xl",
+      "match": "\\b(fn|let|for|in|if|else|while|return|break|continue|const|struct|import|extern|true|false)\\b"
+    },
+    "types": {
+      "name": "storage.type.xl",
+      "match": "\\b(f32|f64|i8|i16|i32|i64|u8|u16|u32|u64|usize|bool|void|str|view1d|view2d|view1d_f32|view2d_f32|view1d_f64|view2d_f64)\\b"
+    },
+    "builtins": {
+      "name": "support.function.builtin.xl",
+      "match": "\\b(sqrt|rsqrt|exp|exp2|log|log2|tanh|erf|sin|cos|tan|atan|atan2|floor|ceil|round|trunc|fabs|abs|sigmoid|pow|fmin|fmax|min|max|fma|clamp|select|exp_fast|tanh_fast|silu_fast|gelu_fast|sigmoid_fast|log_fast|erf_fast|softplus|mish|swiglu|normcdf|spear_fast_silu|spear_fast_gelu|spear_fast_sigmoid|spear_fast_tanh|spear_fast_softplus|spear_fast_mish|spear_fast_normcdf|spear_fast_swiglu|ternlog_u32|b243_pack5|b243_unpack|int4_pack2|int4_lo|int4_hi|bf16_to_f32|f32_to_bf16|dp4a_s8|dp4a_u8s8|fitq2_hash_u32|view1d_make|view1d_slice|view1d_get|view1d_set|view2d_make|view2d_transpose|view2d_subview|view2d_get|view2d_set|warp_reduce_sum_f32|warp_reduce_max_f32|warp_reduce_sum_f64|cert_eval|add_m61|sub_m61|mul_m61|freivalds_matmul_m61|freivalds_matvec_m61|freivalds_bf16_matvec_m61|freivalds_conv1d_m61|freivalds_dist2_m61|kulisch92_dot_f64|kulisch32_dot_f32|welford_mean_f32|welford_var_f32|valuation_rbf_ucut|valuation_rbf_keep_f32|hist_logsumexp_u8|up_signsafe|down_signsafe|box_dot_ub|box_abs_lb|bits_f32|from_bits_f32|lcg_next|popcount|print|newline|alloc|free)\\b"
+    },
+    "numbers": {
+      "name": "constant.numeric.xl",
+      "match": "\\b(0x[0-9a-fA-F]+|[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?[fF]?)\\b"
+    }
+  }
+}

@@ -1,24 +1,137 @@
-"""WASM32 binary inspection and toolchain detection helpers."""
+"""WASM32 binary inspection with real bytecode opcode decoding and toolchain detection."""
 from __future__ import annotations
 
 import shutil
 from typing import Any
 
 
-def _read_uleb128(data: bytes, pos: int) -> tuple[int, int]:
+def _read_uleb128(
+    data: bytes,
+    pos: int,
+    end: int | None = None,
+    error_cls: type[Exception] = ValueError,
+    max_bytes: int = 5,
+) -> tuple[int, int]:
+    limit = len(data) if end is None else min(end, len(data))
     val, shift = 0, 0
-    while True:
+    for i in range(max_bytes):
+        if pos >= limit:
+            raise error_cls("invalid WASM binary: truncated LEB128 integer")
         b = data[pos]
         pos += 1
         val |= (b & 0x7F) << shift
         if (b & 0x80) == 0:
             return val, pos
         shift += 7
+    raise error_cls("invalid WASM binary: LEB128 integer too long")
+
+
+def _read_sleb128(
+    data: bytes,
+    pos: int,
+    end: int,
+    error_cls: type[Exception],
+    max_bytes: int = 10,
+) -> tuple[int, int]:
+    val, shift = 0, 0
+    for _ in range(max_bytes):
+        if pos >= end:
+            raise error_cls("invalid WASM binary: truncated signed LEB128 integer")
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            if b & 0x40:
+                val -= 1 << shift
+            return val, pos
+    raise error_cls("invalid WASM binary: signed LEB128 integer too long")
+
+
+def _skip_blocktype(data: bytes, pos: int, end: int, error_cls: type[Exception]) -> int:
+    if pos >= end:
+        raise error_cls("invalid WASM binary: truncated blocktype")
+    b = data[pos]
+    if b in (0x40, 0x7F, 0x7E, 0x7D, 0x7C, 0x7B, 0x70, 0x6F):
+        return pos + 1
+    _, pos = _read_sleb128(data, pos, end, error_cls, max_bytes=5)
+    return pos
+
+
+def _scan_body_for_simd128(
+    data: bytes,
+    pos: int,
+    body_end: int,
+    error_cls: type[Exception],
+) -> bool:
+    """Decode one WASM function body and return True iff a real 0xFD SIMD128 opcode occurs."""
+    # Skip local declarations
+    n_decls, pos = _read_uleb128(data, pos, body_end, error_cls)
+    for _ in range(n_decls):
+        _, pos = _read_uleb128(data, pos, body_end, error_cls)  # count
+        if pos >= body_end:
+            raise error_cls("invalid WASM binary: truncated local valtype")
+        pos += 1  # valtype
+
+    while pos < body_end:
+        op = data[pos]
+        pos += 1
+        if op == 0xFD:
+            # Real SIMD128 prefix opcode!
+            return True
+        if op in (0x02, 0x03, 0x04):  # block, loop, if
+            pos = _skip_blocktype(data, pos, body_end, error_cls)
+        elif op in (0x0C, 0x0D, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0xD0, 0xD2):
+            # br, br_if, call, local/global/table indices, ref.null, ref.func
+            _, pos = _read_uleb128(data, pos, body_end, error_cls)
+        elif op == 0x0E:  # br_table
+            cnt, pos = _read_uleb128(data, pos, body_end, error_cls)
+            for _ in range(cnt + 1):
+                _, pos = _read_uleb128(data, pos, body_end, error_cls)
+        elif op in (0x11, 0x1C):  # call_indirect, select t*
+            if op == 0x11:
+                _, pos = _read_uleb128(data, pos, body_end, error_cls)
+                _, pos = _read_uleb128(data, pos, body_end, error_cls)
+            else:
+                cnt, pos = _read_uleb128(data, pos, body_end, error_cls)
+                pos += cnt
+                if pos > body_end:
+                    raise error_cls("invalid WASM binary: truncated select types")
+        elif op in (0x3F, 0x40):  # memory.size, memory.grow
+            if pos >= body_end:
+                raise error_cls("invalid WASM binary: truncated memory immediate")
+            pos += 1
+        elif 0x28 <= op <= 0x3E:  # loads & stores: align + offset
+            _, pos = _read_uleb128(data, pos, body_end, error_cls)
+            _, pos = _read_uleb128(data, pos, body_end, error_cls)
+        elif op == 0x41:  # i32.const
+            _, pos = _read_sleb128(data, pos, body_end, error_cls, max_bytes=5)
+        elif op == 0x42:  # i64.const
+            _, pos = _read_sleb128(data, pos, body_end, error_cls, max_bytes=10)
+        elif op == 0x43:  # f32.const
+            pos += 4
+            if pos > body_end:
+                raise error_cls("invalid WASM binary: truncated f32.const")
+        elif op == 0x44:  # f64.const
+            pos += 8
+            if pos > body_end:
+                raise error_cls("invalid WASM binary: truncated f64.const")
+        elif op == 0xFC:  # misc / bulk-memory / saturating truncation
+            sub, pos = _read_uleb128(data, pos, body_end, error_cls)
+            if sub in (8, 10, 12, 14):  # memory.init, memory.copy, table.init, table.copy
+                _, pos = _read_uleb128(data, pos, body_end, error_cls)
+                _, pos = _read_uleb128(data, pos, body_end, error_cls)
+            elif sub in (9, 11, 13, 15, 16, 17):  # data.drop, memory.fill, elem.drop, table.{grow,size,fill}
+                _, pos = _read_uleb128(data, pos, body_end, error_cls)
+        # All other single-byte opcodes (0x00, 0x01, 0x05, 0x0B, 0x0F, 0x1A, 0x1B,
+        # 0x45..0xC4, 0xD1) have no immediate operands.
+    return False
 
 
 def verify_wasm_zero_imports(wasm_bytes: bytes, error_cls: type[Exception] = ValueError) -> dict[str, Any]:
-    """Parse a WASM binary and verify magic/version, imports == 0, exports, SIMD128."""
-    if len(wasm_bytes) < 8 or wasm_bytes[:4] != b"\x00asm":
+    """Parse a WASM binary and verify magic/version, imports == 0, exports, real SIMD128 opcodes."""
+    total = len(wasm_bytes)
+    if total < 8 or wasm_bytes[:4] != b"\x00asm":
         raise error_cls("invalid WASM binary: missing \\0asm magic")
     version = int.from_bytes(wasm_bytes[4:8], "little")
     if version != 1:
@@ -27,27 +140,38 @@ def verify_wasm_zero_imports(wasm_bytes: bytes, error_cls: type[Exception] = Val
     imports = 0
     exports: list[str] = []
     has_simd128 = False
-    while pos < len(wasm_bytes):
+    while pos < total:
         sec_id = wasm_bytes[pos]
         pos += 1
-        sec_size, pos = _read_uleb128(wasm_bytes, pos)
+        sec_size, pos = _read_uleb128(wasm_bytes, pos, total, error_cls)
         sec_end = pos + sec_size
+        if sec_end > total:
+            raise error_cls(f"invalid WASM binary: section {sec_id} truncated")
         if sec_id == 2:  # import section
-            cnt, _ = _read_uleb128(wasm_bytes, pos)
+            cnt, _ = _read_uleb128(wasm_bytes, pos, sec_end, error_cls)
             imports += cnt
         elif sec_id == 7:  # export section
-            cnt, ep = _read_uleb128(wasm_bytes, pos)
+            cnt, ep = _read_uleb128(wasm_bytes, pos, sec_end, error_cls)
             for _ in range(cnt):
-                nlen, ep = _read_uleb128(wasm_bytes, ep)
+                nlen, ep = _read_uleb128(wasm_bytes, ep, sec_end, error_cls)
+                if ep + nlen + 1 > sec_end:
+                    raise error_cls("invalid WASM binary: truncated export entry")
                 exports.append(wasm_bytes[ep:ep + nlen].decode("utf-8", errors="replace"))
                 ep += nlen + 1  # kind byte
-                _, ep = _read_uleb128(wasm_bytes, ep)  # index
+                _, ep = _read_uleb128(wasm_bytes, ep, sec_end, error_cls)  # index
         elif sec_id == 10:  # code section
-            if b"\xfd" in wasm_bytes[pos:sec_end]:
-                has_simd128 = True
+            n_bodies, bp = _read_uleb128(wasm_bytes, pos, sec_end, error_cls)
+            for _ in range(n_bodies):
+                body_sz, bp = _read_uleb128(wasm_bytes, bp, sec_end, error_cls)
+                body_end = bp + body_sz
+                if body_end > sec_end:
+                    raise error_cls("invalid WASM binary: truncated code body")
+                if not has_simd128 and _scan_body_for_simd128(wasm_bytes, bp, body_end, error_cls):
+                    has_simd128 = True
+                bp = body_end
         pos = sec_end
     return {
-        "bytes": len(wasm_bytes),
+        "bytes": total,
         "version": version,
         "imports": imports,
         "exports": exports,

@@ -414,6 +414,63 @@ int main(void) {
         assert(xl_bucket_dot_bf16(a3, b3, 3) == 1.00000011920928955078125f);
     }
 
+    /* ---- Algebraic Jewels Parts 1 & 2 (Freivalds bf16/conv1d/dist2 + sign-safe box bounds) ---- */
+    {
+        /* BF16 dyadic M61: 1.0 -> 1, 2.0 -> 2, -1.5 -> M61 - (3 * 2^60 mod M61) */
+        assert(xl_bf16_dyadic_to_m61(0x3F80u) == 1ULL);
+        assert(xl_bf16_dyadic_to_m61(0x4000u) == 2ULL);
+        assert(xl_bf16_dyadic_to_m61(0x0000u) == 0ULL);
+        uint16_t Wb[4] = {0x3F80u, 0x4000u, 0x4040u, 0xBF80u}; /* [[1, 2], [3, -1]] */
+        uint16_t xb[2] = {0x4000u, 0x3F00u};                  /* [2, 0.5] */
+        uint64_t yb[2] = {0ULL, 0ULL};
+        for (size_t i = 0; i < 2; ++i) {
+            uint64_t s = 0ULL;
+            for (size_t j = 0; j < 2; ++j)
+                s = xl_add_m61(s, xl_mul_m61(xl_bf16_dyadic_to_m61(Wb[i * 2 + j]), xl_bf16_dyadic_to_m61(xb[j])));
+            yb[i] = s;
+        }
+        assert(xl_freivalds_bf16_matvec_m61(Wb, xb, yb, 2, 2, 0ULL) == 1);
+        yb[1] ^= 1ULL;
+        assert(xl_freivalds_bf16_matvec_m61(Wb, xb, yb, 2, 2, 0ULL) == 0);
+
+        /* conv1d valid: x=[1,-2,3,4,-5], w=[2,-1,3] -> ny=3 */
+        int64_t cx[5] = {1, -2, 3, 4, -5};
+        int64_t cw[3] = {2, -1, 3};
+        int64_t cy[3];
+        for (size_t t = 0; t < 3; ++t)
+            cy[t] = cx[t] * cw[0] + cx[t + 1] * cw[1] + cx[t + 2] * cw[2];
+        assert(xl_freivalds_conv1d_m61(cx, 5, cw, 3, cy, 0ULL) == 1);
+        cy[1] += 1;
+        assert(xl_freivalds_conv1d_m61(cx, 5, cw, 3, cy, 0ULL) == 0);
+
+        /* squared L2 distance matrix D[i,j] = ||Q[i] - K[j]||^2 */
+        int64_t Q[4] = {1, -3, 4, 2};     /* 2x2 */
+        int64_t K[6] = {-1, 2, 0, 5, 3, -2}; /* 3x2 */
+        int64_t D[6];
+        for (size_t i = 0; i < 2; ++i)
+            for (size_t j = 0; j < 3; ++j) {
+                int64_t d0 = Q[i * 2] - K[j * 2];
+                int64_t d1 = Q[i * 2 + 1] - K[j * 2 + 1];
+                D[i * 3 + j] = d0 * d0 + d1 * d1;
+            }
+        assert(xl_freivalds_dist2_m61(Q, K, D, 2, 3, 2, 0ULL) == 1);
+        D[4] -= 1;
+        assert(xl_freivalds_dist2_m61(Q, K, D, 2, 3, 2, 0ULL) == 0);
+
+        /* Sign-safe & box bounds */
+        assert(xl_up_signsafe(-10.0, 1e-6, 1e-9) > -10.0);
+        assert(xl_down_signsafe(-10.0, 1e-6, 1e-9) < -10.0);
+        float q[3] = {2.0f, -3.0f, 1.5f};
+        float L[3] = {-1.0f, 2.0f, -4.0f};
+        float U[3] = {3.0f, 5.0f, 1.0f};
+        double ub = xl_box_dot_ub(q, L, U, 3);
+        double alb = xl_box_abs_lb(q, L, U, 3);
+        assert(ub >= (2.0 * 3.0 + (-3.0) * 2.0 + 1.5 * 1.0));
+        assert(alb == 0.0); /* [-14, +1.5] straddles 0 */
+        float q2[2] = {1.0f, 2.0f}, L2[2] = {2.0f, 3.0f}, U2[2] = {4.0f, 5.0f};
+        assert(xl_box_abs_lb(q2, L2, U2, 2) <= 8.0 && xl_box_abs_lb(q2, L2, U2, 2) > 7.999);
+    }
+
     printf("runtime OK\n");
     return 0;
 }

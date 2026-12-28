@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""xl_lsp - a Language Server Protocol server for XL (v2).
+"""xl_lsp v3 - Language Server Protocol server for XL v2.0.
 
-Editor-agnostic: speaks JSON-RPC over stdio, so VS Code, Neovim, Emacs or
-anything else that can start a process gets live diagnostics, hover,
-completion, go-to-definition, and document symbols directly from xlc.
-
-Supported:
+Editor-agnostic JSON-RPC over stdio:
   initialize / initialized / shutdown / exit
   textDocument/didOpen, didChange (full sync), didSave, didClose
   textDocument/hover
-  textDocument/completion (triggers: '@', '.')
+  textDocument/completion (triggers: '@', '.' with struct/view field completion)
   textDocument/definition
   textDocument/documentSymbol
-  -> textDocument/publishDiagnostics (supports multi-file `import` resolution)
+  -> textDocument/publishDiagnostics (multi-error via Checker.check_all(),
+     stdlib lib/ import resolution, proper RFC 8089 URI decoding)
 """
 from __future__ import annotations
 
@@ -20,10 +17,13 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, ROOT)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 import xlc  # noqa: E402
 
@@ -34,15 +34,15 @@ _ATTR_DOCS = {
     "export": "Export function as C/WASM/CUDA/WGSL entry point (`xl_<name>`).",
     "inline": "Hint compiler to inline helper function.",
     "align": "Align struct memory layout (`@align(64)`).",
-    "stream": "Emit streaming non-temporal store hints for write-only loops.",
+    "stream": "Emit streaming non-temporal store hints for write-only loops (with runtime alignment guard).",
     "spear_fast": "Prefer pure-ALU SPEAR fast-slot activations.",
     "parallel_det": "Deterministic sharded parallel reduction (`@parallel_det(shards)`).",
-    "verify_freivalds": "Emit Freivalds probabilistic matmul verification over F_{2^61-1}.",
+    "verify_freivalds": "Emit Freivalds O(n^2) matmul verification (f32 or exact F_{2^61-1} for i64/u64).",
     "persistent": "Persistent Mode deadline budget (`@persistent(deadline_s)`).",
     "packed": "Zero-padding struct / packed codec format (`raw|xbt1|tcq8|b243|int4|fitq2|exl3`).",
     "warp_reduce": "Warp-shuffle tree reduction width (`@warp_reduce(16|32)`).",
-    "kulisch": "Exact compensated Kulisch TwoSum/TwoProd accumulation.",
-    "certified": "Bind cryptographically verified `kernel-forge` Bernstein certificate (`@certified(\"name\")`).",
+    "kulisch": "Exact compensated Kulisch TwoSum/TwoProd accumulation; `@kulisch(\"exact\")` lowers f64/f32 dot loops to superaccumulators.",
+    "certified": "Bind SHA-256 / Ed25519 verified `kernel-forge` Bernstein certificate (`@certified(\"name\")`).",
     "pure": "Enforce zero-I/O, zero-heap-alloc purity transitively.",
     "no_alloc": "Enforce zero heap/string allocations and no extern calls transitively.",
     "no_io": "Enforce zero I/O (`print`/`newline`) and no extern calls transitively.",
@@ -51,7 +51,7 @@ _ATTR_DOCS = {
 }
 
 _BUILTIN_DOCS = {
-    "cert_eval": "cert_eval(name: str, x: f32|f64) -> f32|f64 — evaluate verified Bernstein Horner polynomial.",
+    "cert_eval": "cert_eval(name: str, x: f32|f64) -> f32|f64 — evaluate domain-clamped verified Bernstein Horner polynomial.",
     "dp4a_s8": "dp4a_s8(a: u32, b: u32, acc: i32) -> i32 — 4-lane packed signed int8 dot accumulate.",
     "dp4a_u8s8": "dp4a_u8s8(a: u32, b: u32, acc: i32) -> i32 — 4-lane packed u8*s8 dot accumulate (FITQ 2.0).",
     "fitq2_hash_u32": "fitq2_hash_u32(st: u32, lane: u32) -> u32 — FITQ 2.0 frozen multiplicative hash step.",
@@ -67,11 +67,50 @@ _BUILTIN_DOCS = {
     "b243_pack5": "b243_pack5(t0, t1, t2, t3, t4) -> u8 — pack 5 balanced trits into 1 byte.",
     "b243_unpack": "b243_unpack(byte: u8, idx: u32) -> i32 — unpack trit index 0..4.",
     "ternlog_u32": "ternlog_u32(a, b, c, imm8) -> u32 — 3-input boolean truth table (vpternlogd/lop3).",
+    # Algebraic Jewels (XL v2.0)
+    "add_m61": "add_m61(a: u64, b: u64) -> u64 — addition mod 2^61 - 1.",
+    "sub_m61": "sub_m61(a: u64, b: u64) -> u64 — subtraction mod 2^61 - 1.",
+    "mul_m61": "mul_m61(a: u64, b: u64) -> u64 — multiplication mod 2^61 - 1 (branchless/portable).",
+    "freivalds_matmul_m61": "freivalds_matmul_m61(C, A, B, m, k, n, seed) -> i32 — exact O(n^2) matmul check over F_{2^61-1}.",
+    "freivalds_matvec_m61": "freivalds_matvec_m61(y, A, x, m, n, seed) -> i32 — exact O(mn) matvec check over F_{2^61-1}.",
+    "kulisch92_dot_f64": "kulisch92_dot_f64(a: f64[], b: f64[], n: usize) -> f64 — exact 92x48-bit superaccumulator dot (0 ULP, 0 malloc).",
+    "kulisch32_dot_f32": "kulisch32_dot_f32(a: f32[], b: f32[], n: usize) -> f32 — exact 16x48-bit superaccumulator dot (0 ULP, 0 malloc).",
+    "welford_mean_f32": "welford_mean_f32(x: f32[], n: usize) -> f64 — exact 16-limb mean (zero malloc).",
+    "welford_var_f32": "welford_var_f32(x: f32[], n: usize) -> f64 — exact centered population variance via 92-limb accumulator (zero malloc).",
+    "valuation_rbf_ucut": "valuation_rbf_ucut(tau: f32) -> u32 — IEEE-754 order-preserving cutoff for exp(-x^2) >= tau (0 false negatives).",
+    "valuation_rbf_keep_f32": "valuation_rbf_keep_f32(x: f32, u_cut: u32) -> i32 — 0-mul integer bit-pattern RBF prefilter.",
+    "hist_logsumexp_u8": "hist_logsumexp_u8(codes: u8[], n: usize, lut256: f32[], beta: f64) -> f64 — 256-bin histogram thermodynamic Log-Sum-Exp.",
+    "freivalds_bf16_matvec_m61": "freivalds_bf16_matvec_m61(W_bf16, x_bf16, y_m61, rows, cols, seed) -> i32 — exact dyadic BF16 matvec check over F_{2^61-1}.",
+    "freivalds_conv1d_m61": "freivalds_conv1d_m61(x, nx, w, nw, y, seed) -> i32 — exact O(nx+nw) valid 1D conv check over F_{2^61-1}.",
+    "freivalds_dist2_m61": "freivalds_dist2_m61(Q, K, D, nq, nk, dim, seed) -> i32 — exact O((nq+nk)d+nq*nk) squared L2 distance check over F_{2^61-1}.",
+    "up_signsafe": "up_signsafe(x: f64, eta_rel: f64, delta_abs: f64) -> f64 — sign-safe upper rounding bound.",
+    "down_signsafe": "down_signsafe(x: f64, eta_rel: f64, delta_abs: f64) -> f64 — sign-safe lower rounding bound.",
+    "box_dot_ub": "box_dot_ub(q: f32[], L: f32[], U: f32[], dim: usize) -> f64 — sound upper bound on <q, x> for x in [L, U].",
+    "box_abs_lb": "box_abs_lb(q: f32[], L: f32[], U: f32[], dim: usize) -> f64 — sound lower bound on |<q, x>| for x in [L, U].",
+}
+
+_VIEW_FIELDS: dict[str, list[tuple[str, str]]] = {
+    "view1d": [("data", "&T"), ("len", "usize"), ("stride", "i64")],
+    "view1d_f32": [("data", "&f32"), ("len", "usize"), ("stride", "i64")],
+    "view1d_f64": [("data", "&f64"), ("len", "usize"), ("stride", "i64")],
+    "view2d": [
+        ("data", "&T"), ("rows", "usize"), ("cols", "usize"),
+        ("row_stride", "i64"), ("col_stride", "i64"),
+    ],
+    "view2d_f32": [
+        ("data", "&f32"), ("rows", "usize"), ("cols", "usize"),
+        ("row_stride", "i64"), ("col_stride", "i64"),
+    ],
+    "view2d_f64": [
+        ("data", "&f64"), ("rows", "usize"), ("cols", "usize"),
+        ("row_stride", "i64"), ("col_stride", "i64"),
+    ],
 }
 
 _ALL_BUILTINS = sorted(
     xlc.MATH1 | xlc.MATH2 | xlc.MATH3 | xlc.SPEAR1 | xlc.SPEAR2 | xlc.FAST1 | xlc.FAST2
     | xlc.STR_FNS | xlc.HEAP_FNS | xlc.PACKED_FNS | xlc.VIEW_FNS | xlc.WARP_FNS
+    | getattr(xlc, "JEWELS_FNS", set())
     | {"min", "max", "select", "bits_f32", "from_bits_f32", "lcg_next", "popcount",
        "ternlog_u32", "cert_eval", "print", "newline"}
 )
@@ -130,13 +169,18 @@ def send(msg: dict) -> None:
 
 
 def uri_to_path(uri: str) -> str:
-    p = uri[7:] if uri.startswith("file://") else uri
-    return p.replace("%20", " ")
+    if uri.startswith("file://"):
+        parsed = urlparse(uri)
+        p = unquote(parsed.path)
+        # Windows drive letters: file:///C:/... -> C:/...
+        if os.name == "nt" and len(p) >= 3 and p[0] == "/" and p[2] == ":":
+            p = p[1:]
+        return p
+    return unquote(uri)
 
 
 def path_to_uri(path: str) -> str:
-    abs_p = os.path.abspath(path)
-    return "file://" + abs_p.replace(" ", "%20")
+    return Path(os.path.abspath(path)).as_uri()
 
 
 def span_of(line_text: str, col: int) -> tuple[int, int]:
@@ -165,23 +209,42 @@ def word_at(text: str, line: int, character: int) -> tuple[str, bool]:
     return word, is_attr
 
 
-def _load_merged_program(text: str, uri: str | None) -> xlc.Program:
-    """Parse buffer `text` and resolve `import` decls relative to `uri` when available."""
-    parsed = xlc.Parser(xlc.lex(text), file=uri_to_path(uri) if uri else None).parse()
+def _load_merged_program(
+    text: str, uri: str | None
+) -> tuple[xlc.Program, dict[str, int]]:
+    """Parse buffer `text` and resolve `import` decls (including stdlib lib/).
+
+    Returns `(program, import_lines_by_abs_path)` so errors inside imported files
+    can be mapped back to the importing line in the active document.
+    """
+    root_path = uri_to_path(uri) if uri else None
+    parsed = xlc.Parser(xlc.lex(text), file=root_path).parse()
     imports = [d for d in parsed.decls if isinstance(d, xlc.Import)]
     if not imports:
-        return parsed
-    if not uri:
+        return parsed, {}
+    if not uri or root_path is None:
         imp = imports[0]
         raise xlc.XLError("import needs a file URI to resolve against", imp.line, imp.col)
-    root_path = uri_to_path(uri)
     base_dir = os.path.dirname(root_path)
+    lib_dir = str(xlc.find_lib_dir())
+    include_dirs = [lib_dir] if lib_dir != base_dir else []
     decls: list[Any] = []
     seen: set[str] = {os.path.normcase(os.path.abspath(root_path))}
+    imp_lines: dict[str, int] = {}
     for imp in imports:
-        mod_path = os.path.normpath(os.path.join(base_dir, imp.name + ".xl"))
+        local_cand = os.path.normpath(os.path.join(base_dir, imp.name + ".xl"))
+        lib_cand = os.path.normpath(os.path.join(lib_dir, imp.name + ".xl"))
+        mod_path = local_cand if os.path.isfile(local_cand) else (lib_cand if os.path.isfile(lib_cand) else local_cand)
+        if not os.path.isfile(mod_path):
+            raise xlc.XLError(
+                f"cannot import {imp.name!r}: {local_cand} not found",
+                imp.line, imp.col, root_path,
+            )
         mod_sources: dict[str, str] = {}
-        mod_prog = xlc.load_modules(mod_path, mod_sources)
+        mod_prog = xlc.load_modules(mod_path, mod_sources, include_dirs=include_dirs)
+        for p in mod_sources:
+            np = os.path.normcase(os.path.abspath(p))
+            imp_lines[np] = imp.line or 1
         for md in mod_prog.decls:
             key = os.path.normcase(os.path.abspath(md.file)) if getattr(md, "file", None) else None
             if key is not None and key in seen:
@@ -193,26 +256,57 @@ def _load_merged_program(text: str, uri: str | None) -> xlc.Program:
         if not isinstance(d, xlc.Import):
             d.file = root_path
             decls.append(d)
-    return xlc.Program(decls)
+    return xlc.Program(decls), imp_lines
+
+
+def _err_to_diag(
+    ex: xlc.XLError,
+    text: str,
+    root_norm: str | None,
+    imp_lines: dict[str, int],
+) -> dict[str, Any]:
+    lines = text.splitlines()
+    ex_file_norm = os.path.normcase(os.path.abspath(ex.file)) if ex.file else None
+    if root_norm and ex_file_norm and ex_file_norm != root_norm:
+        imp_line = imp_lines.get(ex_file_norm, 1)
+        lt = lines[imp_line - 1] if 0 < imp_line <= len(lines) else ""
+        msg = f"in imported {os.path.basename(ex.file or '')}: {ex.msg}"
+        return {
+            "range": {
+                "start": {"line": max(0, imp_line - 1), "character": 0},
+                "end": {"line": max(0, imp_line - 1), "character": max(1, len(lt))},
+            },
+            "severity": 1,
+            "source": "xlc",
+            "message": msg,
+        }
+    line = ex.line or 1
+    col = ex.col or 1
+    line_text = lines[line - 1] if 0 < line <= len(lines) else ""
+    start, end = span_of(line_text, col)
+    return {
+        "range": {
+            "start": {"line": max(0, line - 1), "character": start},
+            "end": {"line": max(0, line - 1), "character": end},
+        },
+        "severity": 1,
+        "source": "xlc",
+        "message": ex.msg,
+    }
 
 
 def diagnose(text: str, uri: str | None = None) -> list[dict]:
+    root_norm = os.path.normcase(os.path.abspath(uri_to_path(uri))) if uri else None
+    imp_lines: dict[str, int] = {}
     try:
-        prog = _load_merged_program(text, uri)
-        xlc.generate(prog)
-        return []
+        prog, imp_lines = _load_merged_program(text, uri)
+        ck = xlc.Checker(prog)
+        errs = ck.check_all()
+        if not errs:
+            return []
+        return [_err_to_diag(ex, text, root_norm, imp_lines) for ex in errs]
     except xlc.XLError as ex:
-        line = ex.line or 1
-        col = ex.col or 1
-        line_text = text.splitlines()[line - 1] if 0 < line <= len(text.splitlines()) else ""
-        start, end = span_of(line_text, col)
-        return [{
-            "range": {"start": {"line": line - 1, "character": start},
-                      "end": {"line": line - 1, "character": end}},
-            "severity": 1,  # Error
-            "source": "xlc",
-            "message": ex.msg,
-        }]
+        return [_err_to_diag(ex, text, root_norm, imp_lines)]
     except OSError as ex:
         return [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
                  "severity": 1, "source": "xlc", "message": str(ex)}]
@@ -221,28 +315,28 @@ def diagnose(text: str, uri: str | None = None) -> list[dict]:
                  "severity": 1, "source": "xlc", "message": "input is nested too deeply to compile"}]
 
 
-def _index_doc(text: str, uri: str) -> dict[str, dict[str, Any]]:
-    """Best-effort symbol table for hover, completion, definition, and documentSymbol."""
+def _index_doc(text: str, uri: str) -> tuple[dict[str, dict[str, Any]], xlc.Program | None, xlc.Checker | None]:
+    """Best-effort symbol table + parsed program/checker for hover, completion, definition, symbols."""
     syms: dict[str, dict[str, Any]] = {}
     root_path = uri_to_path(uri)
     try:
-        prog = _load_merged_program(text, uri)
+        prog, _ = _load_merged_program(text, uri)
     except Exception:
         try:
             prog = xlc.Parser(xlc.lex(text), file=root_path).parse()
         except Exception:
-            return syms
+            return syms, None, None
     ck: xlc.Checker | None = None
     try:
         ck = xlc.Checker(prog)
-        ck.check()
+        ck.check_all()
     except Exception:
-        ck = None
+        pass
 
     def _fmt_tr(tr: xlc.TypeRef | None) -> str:
         if tr is None:
             return "void"
-        dims = "".join("[?]" for _ in tr.dims)
+        dims = "".join(f"[{d}]" if isinstance(d, (int, str)) else "[?]" for d in tr.dims)
         return ("&" if tr.ptr else "") + tr.base + dims
 
     for d in prog.decls:
@@ -258,12 +352,74 @@ def _index_doc(text: str, uri: str) -> dict[str, dict[str, Any]]:
                 sig = f"fn {d.name}(" + ", ".join(f"{p.name}: {_fmt_tr(p.type_ref)}" for p in d.params) + f") -> {_fmt_tr(d.ret)}"
             syms[d.name] = {"kind": 12, "detail": sig, "uri": loc_uri, "line": ln, "col": col, "local": loc_file == root_path}
         elif isinstance(d, xlc.StructDecl):
-            fields = ", ".join(f"{fn}: {ft}" for fn, ft in (ck.structs[d.name].items() if (ck and d.name in ck.structs) else []))
+            fmap = ck.structs.get(d.name, {}) if ck else {}
+            fields = ", ".join(f"{fn}: {ft}" for fn, ft in fmap.items()) if fmap else ", ".join(f"{fn}: {_fmt_tr(tr)}" for fn, tr in d.fields)
             syms[d.name] = {"kind": 23, "detail": f"struct {d.name} {{ {fields} }}", "uri": loc_uri, "line": ln, "col": col, "local": loc_file == root_path}
         elif isinstance(d, xlc.ConstDecl):
             val = ck.consts.get(d.name, "?") if ck else "?"
             syms[d.name] = {"kind": 14, "detail": f"const {d.name} = {val}", "uri": loc_uri, "line": ln, "col": col, "local": loc_file == root_path}
-    return syms
+    return syms, prog, ck
+
+
+def _field_completions_for_var(
+    text: str,
+    uri: str,
+    line_idx: int,
+    var_name: str,
+) -> list[dict[str, Any]]:
+    """Resolve `var_name`'s type in the enclosing function and return its fields."""
+    _, prog, ck = _index_doc(text, uri)
+    struct_fields: dict[str, list[tuple[str, str]]] = {}
+    if prog is not None:
+        for d in prog.decls:
+            if isinstance(d, xlc.StructDecl):
+                if ck and d.name in ck.structs:
+                    struct_fields[d.name] = [(fn, str(ft)) for fn, ft in ck.structs[d.name].items()]
+                else:
+                    def _fmt(tr: xlc.TypeRef) -> str:
+                        return ("&" if tr.ptr else "") + tr.base + "".join("[?]" for _ in tr.dims)
+                    struct_fields[d.name] = [(fn, _fmt(tr)) for fn, tr in d.fields]
+    # Regex fallback for struct declarations when sibling lines are half-typed
+    for sm in re.finditer(r"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", text):
+        sname = sm.group(1)
+        if sname not in struct_fields:
+            flds: list[tuple[str, str]] = []
+            for fm in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^\n;,}]+)", sm.group(2)):
+                flds.append((fm.group(1), fm.group(2).strip()))
+            struct_fields[sname] = flds
+    target_line = line_idx + 1  # 1-based
+    var_type: str | None = None
+    if prog is not None:
+        fns = [d for d in prog.decls if isinstance(d, xlc.Fn) and (getattr(d, "line", 0) or 0) <= target_line]
+        if fns:
+            enclosing = max(fns, key=lambda f: getattr(f, "line", 0) or 0)
+            for p in enclosing.params:
+                if p.name == var_name:
+                    var_type = p.type_ref.base
+                    break
+            if var_type is None:
+                for st in xlc.walk_stmts(enclosing.body):
+                    if isinstance(st, xlc.Let) and st.name == var_name and st.type_ref is not None:
+                        var_type = st.type_ref.base
+                        break
+    if var_type is None:
+        prefix = "\n".join(text.splitlines()[: line_idx + 1])
+        m = re.findall(rf"\b(?:let\s+)?{re.escape(var_name)}\s*:\s*&?([A-Za-z_][A-Za-z0-9_]*)", prefix)
+        if m:
+            var_type = m[-1]
+    if var_type is None:
+        return []
+    if var_type in _VIEW_FIELDS:
+        return [
+            {"label": fn, "kind": 5, "detail": f"{var_type}.{fn}: {ft}"}
+            for fn, ft in _VIEW_FIELDS[var_type]
+        ]
+    if var_type in struct_fields:
+        return [
+            {"label": fn, "kind": 5, "detail": f"{var_type}.{fn}: {ft}"}
+            for fn, ft in struct_fields[var_type]
+        ]
+    return []
 
 
 class Server:
@@ -286,7 +442,7 @@ class Server:
             return {"contents": {"kind": "markdown", "value": f"**`@{word}`** — {_ATTR_DOCS[word]}"}}
         if word in _BUILTIN_DOCS:
             return {"contents": {"kind": "markdown", "value": f"```xl\n{_BUILTIN_DOCS[word]}\n```"}}
-        syms = _index_doc(text, uri)
+        syms, _, _ = _index_doc(text, uri)
         if word in syms:
             return {"contents": {"kind": "markdown", "value": f"```xl\n{syms[word]['detail']}\n```"}}
         return None
@@ -305,6 +461,16 @@ class Server:
                 for attr in sorted(xlc.ATTRS)
             ]
             return {"isIncomplete": False, "items": items}
+        mdot = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z0-9_]*$", before)
+        if mdot:
+            var_name = mdot.group(1)
+            fitems = _field_completions_for_var(text, uri, pos["line"], var_name)
+            # If the full buffer failed to parse due to trailing `var.`, retry with `var` stripped
+            if not fitems:
+                cleaned_lines = list(lines)
+                cleaned_lines[pos["line"]] = re.sub(r"([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z0-9_]*$", "", before) + ln[ch:]
+                fitems = _field_completions_for_var("\n".join(cleaned_lines), uri, pos["line"], var_name)
+            return {"isIncomplete": False, "items": fitems}
         items: list[dict[str, Any]] = []
         for kw in sorted(xlc.KEYWORDS):
             items.append({"label": kw, "kind": 14, "detail": "keyword"})
@@ -314,7 +480,8 @@ class Server:
             items.append({"label": vt, "kind": 25, "detail": "dynamic strided view type"})
         for fn in _ALL_BUILTINS:
             items.append({"label": fn, "kind": 3, "detail": _BUILTIN_DOCS.get(fn, "XL builtin")})
-        for name, info in _index_doc(text, uri).items():
+        syms, _, _ = _index_doc(text, uri)
+        for name, info in syms.items():
             items.append({"label": name, "kind": info["kind"], "detail": info["detail"]})
         return {"isIncomplete": False, "items": items}
 
@@ -325,7 +492,7 @@ class Server:
         word, _ = word_at(text, pos["line"], pos["character"])
         if not word:
             return None
-        syms = _index_doc(text, uri)
+        syms, _, _ = _index_doc(text, uri)
         if word not in syms:
             return None
         info = syms[word]
@@ -340,7 +507,7 @@ class Server:
     def _document_symbols(self, params: dict) -> list[dict]:
         uri = params["textDocument"]["uri"]
         text = self.docs.get(uri, "")
-        syms = _index_doc(text, uri)
+        syms, _, _ = _index_doc(text, uri)
         out = []
         for name, info in syms.items():
             if not info["local"]:
@@ -405,7 +572,6 @@ class Server:
         elif method == "textDocument/documentSymbol":
             send({"jsonrpc": "2.0", "id": msg["id"], "result": self._document_symbols(params)})
         elif msg.get("id") is not None:
-            # unknown request: answer instead of leaving the client hanging
             send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
         return True
 

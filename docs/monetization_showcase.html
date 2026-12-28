@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="XL v1.8.0 × Levier-IA — Noyaux IA & calcul numérique certifiés en C99 AVX-512, WASM32 SIMD128 0-import (6,5 KB) et CUDA. Sprints d'accélération B2B, packs certifiés EU AI Act / RGPD.">
-  <title>XL v1.8.0 × Levier-IA — Noyaux IA &amp; Calcul Certifié (B2B)</title>
+  <meta name="description" content="XL v2.0.0 × Levier-IA — Noyaux IA & calcul numérique certifiés en C99 AVX-512, WASM32 SIMD128 0-import (2,2–8,6 KB), CUDA 2D et WGSL. Formes dynamiques, Ed25519, Algebraic Jewels.">
+  <title>XL v2.0.0 × Levier-IA — Noyaux IA &amp; Calcul Certifié (B2B)</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
 :root {
@@ -338,7 +338,7 @@ footer a { color: var(--text-muted); }
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="index.html"><span class="brand-dot"></span><span>XL v1.8.0 &middot; Levier-IA</span></a>
+      <a class="brand" href="index.html"><span class="brand-dot"></span><span>XL v2.0.0 &middot; Levier-IA</span></a>
       <nav class="eco-switcher" aria-label="Navigation XL">
         <a class="eco-link" href="index.html">Vue d'ensemble</a>
         <a class="eco-link" href="playground.html">Playground WASM</a>
@@ -452,21 +452,21 @@ footer a { color: var(--text-muted); }
                 <tr><th>Indicateur</th><th style="text-align:right">Résultat</th></tr>
               </thead>
               <tbody>
-                <tr><td>Latence Pure Python (médiane)</td><td class="num">2 773,68 µs</td></tr>
-                <tr><td>Latence XL C99 (médiane)</td><td class="num"><strong>25,53 µs</strong></td></tr>
-                <tr><td>Accélération vs Python</td><td class="num"><strong>108,6×</strong></td></tr>
-                <tr><td>Débit mesuré</td><td class="num">40 109 353 rows/s</td></tr>
-                <tr><td>Écart max vs Horner / <code>libm tanh</code></td><td class="num"><code>1.08e-7</code> / <code>6.16e-6</code></td></tr>
+                <tr><td>Latence Pure Python (médiane)</td><td class="num">1 570,67 µs</td></tr>
+                <tr><td>Latence XL C99 (médiane)</td><td class="num"><strong>20,63 µs</strong></td></tr>
+                <tr><td>Accélération vs Python</td><td class="num"><strong>76,1×</strong></td></tr>
+                <tr><td>Débit mesuré</td><td class="num">49 645 115 rows/s</td></tr>
+                <tr><td>Écart max vs Horner / <code>libm tanh</code></td><td class="num"><code>9.53e-8</code> / <code>3.15e-7</code></td></tr>
                 <tr><td>Parité des décisions</td><td class="num"><strong>1024/1024</strong></td></tr>
-                <tr><td>Rejet d'altération 1-bit SHA-256</td><td class="num"><strong>PASS</strong></td></tr>
+                <tr><td>Rejet d'altération 1-bit SHA-256 / Ed25519</td><td class="num"><strong>PASS</strong></td></tr>
                 <tr><td>PnL <code>@kulisch</code> (128 jambes, <code>±1e16</code>)</td><td class="num"><code>126.0</code> (err <code>0.0</code>)</td></tr>
                 <tr><td>PnL boucle IEEE-754 naïve</td><td class="num"><code>0.0</code> (err <code>126.0</code>)</td></tr>
-                <tr><td>Émission multi-cibles</td><td class="num">C99 / CUDA / WGSL* / WASM-C</td></tr>
+                <tr><td>Émission multi-cibles</td><td class="num">C99 / CUDA 2D / WGSL* / WASM-bin (2,2 KB, 0 import)</td></tr>
               </tbody>
             </table>
           </div>
           <p style="font-size:0.79rem;color:var(--text-dim);margin-top:0.75rem;margin-bottom:0">
-            *WGSL ne dispose pas du type <code>f64</code> : la cible WGSL est vérifiée sur le noyau <code>f32</code> <code>score_batch_certified</code>. Certificat <code>tanh</code> degré 15 (<code>sup_bound = 1.547e-5</code>, SHA-256 <code>ceaeec58…87f0</code>).
+            *WGSL ne dispose pas du type <code>f64</code> : la cible WGSL est vérifiée sur le noyau <code>f32</code> <code>score_batch_certified</code>. Certificat <code>tanh</code> degré 15 sur <code>[-1.5, 1.5]</code> (coque de Bernstein rationnelle exacte, <code>sup_bound = 1.534e-6</code>, SHA-256 <code>0934835e…98fb1</code>). Nouveautés v2.0 : formes dynamiques (<code>f32[n]</code>, <code>f32[m][n]</code>), <code>xlc build --target python|js|c</code>, Ed25519 et Algebraic Jewels.
           </p>
         </div>
 
@@ -501,10 +501,10 @@ pytest -q tests/test_certified_risk_demo.py</code></pre>
     </section>
 
     <footer>
-      <div><strong>XL v1.8.0 &times; Levier-IA</strong> &middot; Contact B2B : <a href="mailto:romain@levier-ia.fr">romain@levier-ia.fr</a> &middot; Mis à jour le <code>2026-12-26</code></div>
+      <div><strong>XL v2.0.0 &times; Levier-IA</strong> &middot; Contact B2B : <a href="mailto:romain@levier-ia.fr">romain@levier-ia.fr</a> &middot; Mis à jour le <code>2026-12-28</code></div>
       <div>
         <a href="https://github.com/bahira/xeno-lang">GitHub</a>
-        &middot; <a href="https://pypi.org/project/xl-lang/">PyPI xl-lang 1.8.0</a>
+        &middot; <a href="https://pypi.org/project/xl-lang/">PyPI xl-lang 2.0.0</a>
         &middot; <a href="https://doi.org/10.5281/zenodo.25120894">DOI Zenodo</a>
         &middot; <a href="https://ko-fi.com/bahira">Sponsor open-source (Ko-fi)</a>
       </div>

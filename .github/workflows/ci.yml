@@ -37,8 +37,33 @@ jobs:
           python -m venv /tmp/xl-venv
           /tmp/xl-venv/bin/pip install --no-deps /tmp/xl-dist/*.whl
           /tmp/xl-venv/bin/xlc --version
+          /tmp/xl-venv/bin/xlc info
           /tmp/xl-venv/bin/xlc-gpu --help
-          /tmp/xl-venv/bin/python -c "import xlc_core; print('xlc_core OK')"
+          /tmp/xl-venv/bin/python -c "import xlc, xlc_core; print('xlc_core + jit OK')"
+          /tmp/xl-venv/bin/python - <<'PY'
+          import importlib.util, pathlib, subprocess, tempfile
+          src = """
+          @export
+          fn saxpy(out: f32[n], x: f32[n], y: f32[n], a: f32, n: usize) -> void {
+              for i in 0..n { out[i] = a * x[i] + y[i] }
+          }
+          @export
+          fn add2(a: f32, b: f32) -> f32 { return a + b }
+          """
+          with tempfile.TemporaryDirectory() as td:
+              p = pathlib.Path(td) / "demo.xl"
+              p.write_text(src, encoding="utf-8")
+              out_py = pathlib.Path(td) / "py"
+              subprocess.run(["/tmp/xl-venv/bin/xlc", "build", str(p), "--target", "python", "-o", str(out_py)], check=True)
+              spec = importlib.util.spec_from_file_location("demo", out_py / "demo.py")
+              mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+              out = [0.0] * 4
+              mod.saxpy(out, [1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0], 2.0)
+              assert out == [12.0, 24.0, 36.0, 48.0], out
+              r = subprocess.run(["/tmp/xl-venv/bin/xlc", "run", str(p), "--fn", "add2", "--", "1.5", "2.5"], capture_output=True, text=True, check=True)
+              assert r.stdout.strip() == "4", r.stdout
+          PY
+          /tmp/xl-venv/bin/python -c "import xlc; m = xlc.jit('@export fn sq(x: f32) -> f32 { return x * x }'); assert m.sq(3.0) == 9.0; print('wheel xlc.jit OK')"
           test -f /tmp/xl-venv/share/xl/runtime/xl_runtime.h
           test -f /tmp/xl-venv/share/xl/runtime/xl_v04.h
           test -f /tmp/xl-venv/share/xl/runtime/xl_v04_bucket_xpv4.h
@@ -113,7 +138,7 @@ jobs:
         env:
           XL_REQUIRE_WASM: "1"
         run: |
-          python -m pytest -q tests/test_unified_targets.py tests/test_blood_synergies.py tests/test_certified_attr.py tests/test_strided_views.py tests/test_fitq2_dp4a.py tests/test_superspear_lowering.py
+          python -m pytest -q tests/test_unified_targets.py tests/test_blood_synergies.py tests/test_certified_attr.py tests/test_strided_views.py tests/test_fitq2_dp4a.py tests/test_superspear_lowering.py tests/test_v20_algebraic_jewels.py tests/test_v20_dynamic_shapes_and_build.py tests/test_v20_soundness_and_security.py tests/test_v20_gap_closure.py tests/test_certified_risk_demo.py
           python tools/verify_suite.py --emit-receipt /tmp/blood_proof.json
           python - <<'PY'
           import json
@@ -150,12 +175,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: xeno-ci-guardian SIMD, Codec & v1.7 Integrity Suite
+      - name: xeno-ci-guardian SIMD, Codec & v2.0 Integrity Suite
         run: |
           echo '=== RUNNING XENO-CI-GUARDIAN ==='
           python -m pip install numpy pytest
           python tests/test_xeno.py -v
           python tests/test_gpu_and_simd.py -v
           python tests/test_autodiff.py -v
-          python -m pytest -q tests/test_v15_avx512_synergies.py tests/test_v16_ternary_multisum.py tests/test_persistent_mode.py tests/test_state_gated_specializer.py tests/test_loop_runtime.py tests/test_certified_attr.py tests/test_strided_views.py tests/test_fitq2_dp4a.py tests/test_superspear_lowering.py
+          python -m pytest -q tests/test_v15_avx512_synergies.py tests/test_v16_ternary_multisum.py tests/test_persistent_mode.py tests/test_state_gated_specializer.py tests/test_loop_runtime.py tests/test_certified_attr.py tests/test_strided_views.py tests/test_fitq2_dp4a.py tests/test_superspear_lowering.py tests/test_facts_and_capabilities.py tests/test_certified_risk_demo.py tests/test_v20_algebraic_jewels.py tests/test_v20_dynamic_shapes_and_build.py tests/test_v20_gpu_2d_and_reductions.py tests/test_v20_soundness_and_security.py tests/test_v20_gap_closure.py
         shell: bash

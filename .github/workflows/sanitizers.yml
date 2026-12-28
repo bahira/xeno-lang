@@ -72,10 +72,7 @@ jobs:
       - name: Plato's Key kernels (as in test_plato_kernels_match_c)
         run: |
           python xlc.py bench/kernels.xl -o kernels.c
-          # xlc.py already parenthesizes binops, so `if ((a == b))` is emitted;
-          # clang's -Wextra flags that as -Wparentheses-equality, gcc does not.
           ${{ matrix.cc }} -std=c11 -O2 $SAN -Wall -Wextra -Werror \
-            ${{ matrix.cc == 'clang' && '-Wno-parentheses-equality' || '' }} \
             -I runtime tests/test_plato.c kernels.c bench/cref.c -lm -o plato_asan
           ./plato_asan
 
