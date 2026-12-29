@@ -96,28 +96,20 @@ fn forward(logits: f32[VOCAB], tokens: usize[SEQ], length: usize, w: f32[WT],
       for s in 0..length {
         let scores: f32[SEQ]
         let mx: f32 = -1e30
-        for j in 0..length {
-          if j <= s {
-            let dot: f32 = 0.0
-            for d in 0..HD { dot += q[s, ho + d] * k[j, ho + d] }
-            scores[j] = dot * 0.125
-            if scores[j] > mx { mx = scores[j] }
-          } else {
-            scores[j] = -1e30
-          }
+        for j in 0..(s + 1) {
+          let dot: f32 = 0.0
+          for d in 0..HD { dot += q[s, ho + d] * k[j, ho + d] }
+          scores[j] = dot * 0.125
+          if scores[j] > mx { mx = scores[j] }
         }
         let total: f32 = 0.0
-        for j in 0..length {
-          if j <= s {
-            scores[j] = exp_fast(scores[j] - mx)
-            total += scores[j]
-          } else {
-            scores[j] = 0.0
-          }
+        for j in 0..(s + 1) {
+          scores[j] = exp_fast(scores[j] - mx)
+          total += scores[j]
         }
         for d in 0..HD {
           let acc: f32 = 0.0
-          for j in 0..length { acc += (scores[j] / total) * v[j, ho + d] }
+          for j in 0..(s + 1) { acc += (scores[j] / total) * v[j, ho + d] }
           a[s, ho + d] = acc
         }
       }

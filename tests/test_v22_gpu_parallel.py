@@ -144,7 +144,11 @@ def test_affine_disjointness_parallel_and_racy_serial():
     bf16_body = _extract_cuda_fn(bench_cu, "xl_xeno_bf16_pack_unpack_f32")
     assert "single-thread fallback:" not in bf16_body
     assert "blockIdx.x * blockDim.x + threadIdx.x" in bf16_body
+    assert "__AVX2__" not in bench_cu
+    assert "__AVX512F__" not in bench_cu
+    assert "__ARM_NEON" not in bench_cu
     _gxx_check(bench_cu)
+    _gxx_check(bench_cu, extra_flags=["-mavx2", "-mfma"])
 
     # Standalone stride-2 and bounded half-split (start==0, end<=half) parallelize in CUDA & WGSL
     safe_affine = """

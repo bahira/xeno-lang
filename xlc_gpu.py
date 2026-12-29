@@ -2276,6 +2276,15 @@ class CUDACodegen(ParMapper, xlc.Codegen):
     def gen_warp_reduce_for(self, s: xlc.For, env: dict[str, xlc.Type]) -> bool:
         return False
 
+    def gen_guarded_call_for(self, s: xlc.For, env: dict[str, xlc.Type]) -> bool:
+        return False
+
+    def gen_ternlog_vec_for(self, s: xlc.For, env: dict[str, xlc.Type]) -> bool:
+        return False
+
+    def gen_parallel_det_for(self, s: xlc.For, env: dict[str, xlc.Type]) -> bool:
+        return False
+
     # -- statement emission with parallel mapping --------------------------
 
     def gen_stmt(self, s: xlc.Node, env: dict[str, xlc.Type]) -> None:
