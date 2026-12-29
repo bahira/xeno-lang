@@ -317,3 +317,104 @@ def test_prefill_batched_parity_and_odd_shapes(cfg: models_xl.Config, toks: list
         xl_1t.close()
         xl_4t.close()
         xl_seq.close()
+
+
+@pytest.mark.parametrize(
+    "cfg,toks,group",
+    [
+        (
+            models_xl.Config(
+                name="q8h-tied-odd-v",
+                D=64, NH=4, NKV=2, HD=16, FF=128, V=67, NL=2, SMAX=18, bias=True, tied=True,
+            ),
+            [1, 5, 9, 2, 7, 13, 0, 11, 4, 15, 3, 8, 6, 12, 10, 14, 16],
+            64,
+        ),
+        (
+            models_xl.Config(
+                name="q8h-untied-g32",
+                D=64, NH=4, NKV=2, HD=16, FF=128, V=35, NL=2, SMAX=12, bias=False, tied=False,
+            ),
+            [2, 4, 6, 8, 1, 3, 5, 7, 9],
+            32,
+        ),
+        (
+            models_xl.Config(
+                name="q8h-lfm2-hybrid",
+                D=64, NH=4, NKV=2, HD=16, FF=128, V=32, NL=4,
+                layer_types=("conv", "attn", "conv", "attn"),
+                conv_k=3, conv_bias=True, qk_norm=True, SMAX=18,
+            ),
+            [3, 0, 6, 2, 4, 1, 7, 5, 9],
+            64,
+        ),
+    ],
+)
+def test_q8h_parity_omp_batched_and_hybrid(cfg: models_xl.Config, toks: list[int], group: int):
+    import models_xl_q8h
+
+    w_f32 = models_xl.random_weights(cfg, seed=41)
+    qw = models_xl_q8h.f32_to_q8h(cfg, w_f32, group=group)
+    w_ref = models_xl_q8h.dequantize_q8h_to_f32(cfg, qw)
+
+    xl_1t = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False)
+    xl_4t = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=True, threads=4)
+    xl_seq = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False)
+    try:
+        c_src = Path(os.path.join(xl_4t._tmp, "model.c")).read_text(encoding="utf-8")
+        for pat in (
+            r"static inline void xl_mv_q8h__\w+\([^)]*\)\s*\{(.*?)\n\}",
+            r"static inline void xl_mm_q8h__\w+\([^)]*\)\s*\{(.*?)\n\}",
+        ):
+            bodies = list(re.finditer(pat, c_src, flags=re.DOTALL))
+            assert bodies
+            assert all("#pragma omp parallel for" in m.group(1) for m in bodies)
+
+        lg_b1 = xl_1t.prefill(toks, batched=True)
+        lg_b4 = xl_4t.prefill(toks, batched=True)
+        lg_nb = xl_seq.prefill(toks, batched=False)
+
+        assert np.array_equal(lg_b1, lg_b4)
+        np.testing.assert_allclose(lg_b1, lg_nb, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xl_1t.kc, xl_seq.kc, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xl_1t.vc, xl_seq.vc, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xl_1t.cc, xl_seq.cc, rtol=1e-5, atol=1e-5)
+
+        split = max(2, len(toks) // 2)
+        kc_ref = xl_4t.kc.copy()
+        xl_4t.kc.fill(0.0)
+        xl_4t.vc.fill(0.0)
+        xl_4t.cc.fill(0.0)
+        _ = xl_4t.prefill(toks[:split], start_pos=0, batched=True)
+        lg_inc = xl_4t.prefill(toks[split:], start_pos=split, batched=True)
+        np.testing.assert_allclose(lg_inc, lg_b1, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xl_4t.kc, kc_ref, rtol=1e-5, atol=1e-5)
+
+        kc = np.zeros_like(xl_1t.kc, dtype=np.float64)
+        vc = np.zeros_like(xl_1t.vc, dtype=np.float64)
+        cc = np.zeros_like(xl_1t.cc, dtype=np.float64)
+        ref = None
+        for pos, tk in enumerate(toks):
+            ref = models_xl.reference_step(cfg, w_ref, kc, vc, cc, tk, pos)
+        assert float(np.abs(lg_b1 - ref).max()) < 2e-4
+
+        if len(toks) < cfg.SMAX:
+            g_b = xl_1t.generate_greedy(int(lg_b1.argmax()), len(toks), min(3, cfg.SMAX - len(toks) + 1))
+            g_s = xl_seq.generate_greedy(int(lg_nb.argmax()), len(toks), min(3, cfg.SMAX - len(toks) + 1))
+            assert g_b == g_s
+    finally:
+        xl_1t.close()
+        xl_4t.close()
+        xl_seq.close()
+
+
+def test_q8h_rejects_bad_group():
+    import models_xl_q8h
+
+    c_small = models_xl.Config(name="bad", D=16, NH=2, NKV=1, HD=8, FF=32, V=8, NL=1, SMAX=8)
+    with pytest.raises(ValueError):
+        models_xl_q8h.layout_q8h(c_small, group=64)
+    c_ok = models_xl.Config(name="bad-g", D=64, NH=4, NKV=2, HD=16, FF=128, V=16, NL=1, SMAX=8)
+    with pytest.raises(ValueError):
+        models_xl_q8h.layout_q8h(c_ok, group=48)
+

@@ -1269,6 +1269,7 @@ def hf_run(
     dtype: str = "f32",
     openmp: bool = False,
     threads: int | None = None,
+    q8_group: int = 64,
 ) -> int:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1286,8 +1287,15 @@ def hf_run(
     c = config_from_state_dict(c, sd)
     print(f"{model_id}: {c}")
     print(f"  theta={c.theta} (config), bias={c.bias}, tied={c.tied}, dtype={dtype}, openmp={openmp}")
-    w = hf_weights(c, sd, dtype=dtype)
-    xl = XLModel(c, w, dtype=dtype, openmp=openmp, threads=threads)
+    if dtype == "q8h":
+        import models_xl_q8h
+        w_f32 = hf_weights(c, sd, dtype="f32")
+        qw = models_xl_q8h.f32_to_q8h(c, w_f32, group=q8_group)
+        del w_f32
+        xl = models_xl_q8h.XLQ8HModel(c, qw, openmp=openmp, threads=threads)
+    else:
+        w = hf_weights(c, sd, dtype=dtype)
+        xl = XLModel(c, w, dtype=dtype, openmp=openmp, threads=threads)
     try:
         prompt = "The capital of France is"
         ids = tok(prompt, return_tensors="pt").input_ids[0].tolist()
@@ -1360,14 +1368,20 @@ def main() -> int:
     ap.add_argument("--hf", default=None, help="Hugging Face model id")
     ap.add_argument("--hf-tiny", action="store_true", help="tiny random Lfm2 vs transformers, no download")
     ap.add_argument("--gen", type=int, default=5)
-    ap.add_argument("--dtype", choices=("f32", "bf16"), default="f32")
+    ap.add_argument("--dtype", choices=("f32", "bf16", "q8h"), default="f32")
+    ap.add_argument("--q8-group", type=int, default=64)
     ap.add_argument("--openmp", action="store_true")
     ap.add_argument("--threads", type=int, default=None)
     args = ap.parse_args()
     if args.hf_tiny:
         return hf_tiny()
     if args.hf:
-        return hf_run(args.hf, args.gen, dtype=args.dtype, openmp=args.openmp, threads=args.threads)
+        return hf_run(
+            args.hf, args.gen, dtype=args.dtype, openmp=args.openmp,
+            threads=args.threads, q8_group=args.q8_group,
+        )
+    if args.dtype == "q8h":
+        ap.error("--dtype q8h is supported with --hf or via notebooks/models_xl_q8h.py")
     rc = 0
     for c in (Config(),
               Config(name="tied-no-bias-mha", NH=4, NKV=4, HD=8, bias=False, tied=True, SMAX=16, theta=500000.0),
