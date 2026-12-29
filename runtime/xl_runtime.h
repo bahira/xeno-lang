@@ -15,6 +15,26 @@
 #include <string.h>
 #include <math.h>
 
+#if !defined(__wasm__)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <errno.h>
+#if defined(__has_include)
+#if __has_include(<sys/random.h>)
+#include <sys/random.h>
+#define XL_RT_HAVE_GETRANDOM 1
+#endif
+#endif
+#endif
+#endif
+
 #if defined(__AVX2__) || (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER))
 #include <immintrin.h>
 #endif
@@ -823,6 +843,80 @@ static inline uint64_t xl_fv_next_nonce(void) {
 #endif
 }
 
+/* OS CSPRNG helper (integrity challenge seeding). Never adds WASM imports.
+ * Returns 0 on success with *source_out set; returns -1 on __wasm__ or OS entropy failure. */
+static inline int xl_fv_os_csprng_u64(uint64_t *out, const char **source_out) {
+    if (!out) return -1;
+#if defined(__wasm__)
+    (void)source_out;
+    return -1;
+#elif defined(_WIN32)
+    typedef LONG (WINAPI *xl_bcrypt_fn_t)(void *, unsigned char *, unsigned long, unsigned long);
+    HMODULE hmod = LoadLibraryA("bcrypt.dll");
+    if (!hmod) return -1;
+    FARPROC sym = GetProcAddress(hmod, "BCryptGenRandom");
+    xl_bcrypt_fn_t fn = NULL;
+    memcpy(&fn, &sym, sizeof(fn));
+    if (!fn) { FreeLibrary(hmod); return -1; }
+    unsigned char buf[8];
+    /* BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002 */
+    LONG st = fn(NULL, buf, 8u, 2u);
+    FreeLibrary(hmod);
+    if (st != 0) return -1;
+    uint64_t val = 0ULL;
+    for (unsigned idx = 0u; idx < 8u; ++idx) val |= ((uint64_t)buf[idx]) << (idx * 8u);
+    *out = val;
+    if (source_out) *source_out = "windows_BCryptGenRandom";
+    return 0;
+#else
+    unsigned char buf[8];
+#if defined(__linux__) && defined(XL_RT_HAVE_GETRANDOM)
+    size_t got = 0u;
+    while (got < 8u) {
+        ssize_t rc = getrandom(buf + got, 8u - got, 0u);
+        if (rc > 0) { got += (size_t)rc; continue; }
+        if (rc < 0 && errno == EINTR) continue;
+        break; /* fall back to /dev/urandom */
+    }
+    if (got == 8u) {
+        uint64_t val = 0ULL;
+        for (unsigned idx = 0u; idx < 8u; ++idx) val |= ((uint64_t)buf[idx]) << (idx * 8u);
+        *out = val;
+        if (source_out) *source_out = "linux_getrandom";
+        return 0;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(buf, 8u);
+    uint64_t val = 0ULL;
+    for (unsigned idx = 0u; idx < 8u; ++idx) val |= ((uint64_t)buf[idx]) << (idx * 8u);
+    *out = val;
+    if (source_out) *source_out = "bsd_arc4random_buf";
+    return 0;
+#endif
+    FILE *fp = fopen("/dev/urandom", "rb");
+    if (!fp) return -1;
+    size_t rd = fread(buf, 1u, 8u, fp);
+    fclose(fp);
+    if (rd != 8u) return -1;
+    uint64_t val = 0ULL;
+    for (unsigned idx = 0u; idx < 8u; ++idx) val |= ((uint64_t)buf[idx]) << (idx * 8u);
+    *out = val;
+    if (source_out) *source_out = "posix_dev_urandom";
+    return 0;
+#endif
+}
+
+/* Return fresh 64-bit OS CSPRNG seed; falls back to atomic nonce ONLY on __wasm__ or OS failure. */
+static inline uint64_t xl_fv_csprng_u64(void) {
+    uint64_t val = 0ULL;
+    if (xl_fv_os_csprng_u64(&val, NULL) == 0) return val;
+#if defined(__wasm__)
+    return xl_fv_next_nonce() * UINT64_C(0x9e3779b97f4a7c15);
+#else
+    return (xl_fv_next_nonce() * UINT64_C(0x9e3779b97f4a7c15)) ^ (uint64_t)(uintptr_t)&val;
+#endif
+}
+
 static inline void xl_fv_record_result(int ok) {
 #if defined(__GNUC__) || defined(__clang__)
     __atomic_store_n(&xl_freivalds_last_ok, ok, __ATOMIC_RELAXED);
@@ -866,8 +960,11 @@ static inline int xl_freivalds_verify_f32(
     const float *mat_c, const float *mat_a, const float *mat_b,
     int rows_m, int inner_k, int cols_n, int n_probes, float rel_tol
 ) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     if (rows_m <= 0 || inner_k <= 0 || cols_n <= 0 || n_probes <= 0) return 1;
-    if (!mat_c || !mat_a || !mat_b) {
+    if (!mat_c || !mat_a || !mat_b || !(rel_tol >= 0.0f)) {
         xl_fv_record_result(0);
         return 0;
     }
@@ -875,22 +972,24 @@ static inline int xl_freivalds_verify_f32(
     float *rv = rv_stk, *uv = uv_stk;
     float *rv_heap = NULL, *uv_heap = NULL;
     if (cols_n > 512) {
+        if ((size_t)cols_n > SIZE_MAX / sizeof(float)) { xl_fv_record_result(0); return 0; }
         rv_heap = (float *)malloc((size_t)cols_n * sizeof(float));
         if (!rv_heap) { xl_fv_record_result(0); return 0; }
         rv = rv_heap;
     }
     if (inner_k > 512) {
+        if ((size_t)inner_k > SIZE_MAX / sizeof(float)) { free(rv_heap); xl_fv_record_result(0); return 0; }
         uv_heap = (float *)malloc((size_t)inner_k * sizeof(float));
         if (!uv_heap) { free(rv_heap); xl_fv_record_result(0); return 0; }
         uv = uv_heap;
     }
-    uint64_t nonce = xl_fv_next_nonce();
     uint64_t rng = UINT64_C(0x517cc1b727220a95)
                  ^ ((uint64_t)rows_m * UINT64_C(1315423911))
                  ^ ((uint64_t)inner_k * UINT64_C(2654435761))
-                 ^ (nonce * UINT64_C(0x9e3779b97f4a7c15));
+                 ^ (xl_fv_csprng_u64() * UINT64_C(0x9e3779b97f4a7c15));
     int ok = 1;
     for (int pi = 0; pi < n_probes; pi++) {
+        if (pi > 0) rng ^= xl_fv_csprng_u64() * UINT64_C(0x9e3779b97f4a7c15);
         for (int ni = 0; ni < cols_n; ni++) rv[ni] = (xl_fv_splitmix64(&rng) & 1ULL) ? 1.0f : -1.0f;
         for (int ki = 0; ki < inner_k; ki++) {
             const float *bk = mat_b + (size_t)ki * (size_t)cols_n;
@@ -920,7 +1019,7 @@ static inline int xl_freivalds_verify_f32(
             for (; ni < cols_n; ni++) s += bk[ni] * rv[ni];
             uv[ki] = s;
         }
-        float max_d = 0.0f, max_ref = 0.0f;
+        double max_d = 0.0, max_ref = 0.0;
         for (int ri = 0; ri < rows_m; ri++) {
             const float *am = mat_a + (size_t)ri * (size_t)inner_k;
             const float *cm = mat_c + (size_t)ri * (size_t)cols_n;
@@ -964,12 +1063,12 @@ static inline int xl_freivalds_verify_f32(
             for (; ki < inner_k; ki++) sv += am[ki] * uv[ki];
             for (; ni < cols_n; ni++) sw += cm[ni] * rv[ni];
             if (!isfinite(sv) || !isfinite(sw)) { ok = 0; goto fv_done; }
-            float diff = sv - sw; if (diff < 0.0f) diff = -diff;
-            float rf = sw < 0.0f ? -sw : sw;
+            double diff = fabs((double)sv - (double)sw);
+            double rf = fabs((double)sw);
             if (diff > max_d) max_d = diff;
             if (rf > max_ref) max_ref = rf;
         }
-        if (max_d / (max_ref + 1e-6f) > rel_tol) { ok = 0; break; }
+        if (!(max_d / (max_ref + 1e-6) <= (double)rel_tol)) { ok = 0; break; }
     }
 fv_done:
     free(rv_heap);
@@ -1024,6 +1123,9 @@ static inline uint16_t xl_f32_to_bf16(float x) {
 #endif
 
 static inline void xl_kulisch_add_f64(double *sum, double *comp, double x) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     XL_EFT_VOL double s0 = *sum;
     XL_EFT_VOL double x0 = x;
     XL_EFT_VOL double s = s0 + x0;
@@ -1036,6 +1138,9 @@ static inline void xl_kulisch_add_f64(double *sum, double *comp, double x) {
     *comp += e;
 }
 static inline void xl_kulisch_add_f32(float *sum, float *comp, float x) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     XL_EFT_VOL float s0 = *sum;
     XL_EFT_VOL float x0 = x;
     XL_EFT_VOL float s = s0 + x0;
@@ -1048,12 +1153,18 @@ static inline void xl_kulisch_add_f32(float *sum, float *comp, float x) {
     *comp += e;
 }
 static inline void xl_kulisch_fma_f64(double *sum, double *comp, double a, double b) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     XL_EFT_VOL double p = a * b;
     XL_EFT_VOL double pe = fma(a, b, -p);
     xl_kulisch_add_f64(sum, comp, p);
     *comp += pe;
 }
 static inline void xl_kulisch_fma_f32(float *sum, float *comp, float a, float b) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     XL_EFT_VOL float p = a * b;
     XL_EFT_VOL float pe = fmaf(a, b, -p);
     xl_kulisch_add_f32(sum, comp, p);
@@ -1382,11 +1493,13 @@ static inline int xl_freivalds_matmul_m61(
     uint64_t *r = r_stk, *u = u_stk;
     uint64_t *r_heap = NULL, *u_heap = NULL;
     if (n > 512) {
+        if (n > SIZE_MAX / sizeof(uint64_t)) { xl_fv_record_result(0); return 0; }
         r_heap = (uint64_t *)malloc(n * sizeof(uint64_t));
         if (!r_heap) { xl_fv_record_result(0); return 0; }
         r = r_heap;
     }
     if (k > 512) {
+        if (k > SIZE_MAX / sizeof(uint64_t)) { free(r_heap); xl_fv_record_result(0); return 0; }
         u_heap = (uint64_t *)malloc(k * sizeof(uint64_t));
         if (!u_heap) { free(r_heap); xl_fv_record_result(0); return 0; }
         u = u_heap;
@@ -1396,10 +1509,11 @@ static inline int xl_freivalds_matmul_m61(
         ^ ((uint64_t)m * 1315423911ULL)
         ^ ((uint64_t)k * 2654435761ULL)
         ^ ((uint64_t)n * 2246822519ULL)
-        ^ (xl_fv_next_nonce() * 0xbf58476d1ce4e5b9ULL)
+        ^ (xl_fv_csprng_u64() * 0xbf58476d1ce4e5b9ULL)
     );
     int ok = 1;
     for (int probe = 0; probe < 2 && ok; ++probe) {
+        if (seed == 0ULL && probe > 0) rng ^= xl_fv_csprng_u64() * 0xbf58476d1ce4e5b9ULL;
         for (size_t j = 0; j < n; ++j) r[j] = xl_rand_m61(&rng);
         for (size_t t = 0; t < k; ++t) {
             const int64_t *bt = mat_b + t * n;
@@ -1438,6 +1552,7 @@ static inline int xl_freivalds_matvec_m61(
     uint64_t r_stk[512];
     uint64_t *r = r_stk, *r_heap = NULL;
     if (m > 512) {
+        if (m > SIZE_MAX / sizeof(uint64_t)) { xl_fv_record_result(0); return 0; }
         r_heap = (uint64_t *)malloc(m * sizeof(uint64_t));
         if (!r_heap) { xl_fv_record_result(0); return 0; }
         r = r_heap;
@@ -1446,10 +1561,11 @@ static inline int xl_freivalds_matvec_m61(
         0x517cc1b727220a95ULL
         ^ ((uint64_t)m * 1315423911ULL)
         ^ ((uint64_t)n * 2654435761ULL)
-        ^ (xl_fv_next_nonce() * 0x94d049bb133111ebULL)
+        ^ (xl_fv_csprng_u64() * 0x94d049bb133111ebULL)
     );
     int ok = 1;
     for (int probe = 0; probe < 2 && ok; ++probe) {
+        if (seed == 0ULL && probe > 0) rng ^= xl_fv_csprng_u64() * 0x94d049bb133111ebULL;
         uint64_t ry = 0ULL;
         for (size_t i = 0; i < m; ++i) {
             r[i] = xl_rand_m61(&rng);
@@ -1502,6 +1618,7 @@ static inline int xl_freivalds_bf16_matvec_m61(
     uint64_t r_stk[512];
     uint64_t *r = r_stk, *r_heap = NULL;
     if (rows > 512) {
+        if (rows > SIZE_MAX / sizeof(uint64_t)) { xl_fv_record_result(0); return 0; }
         r_heap = (uint64_t *)malloc(rows * sizeof(uint64_t));
         if (!r_heap) { xl_fv_record_result(0); return 0; }
         r = r_heap;
@@ -1510,10 +1627,11 @@ static inline int xl_freivalds_bf16_matvec_m61(
         0x728f2f5c31e9a4d7ULL
         ^ ((uint64_t)rows * 1315423911ULL)
         ^ ((uint64_t)cols * 2654435761ULL)
-        ^ (xl_fv_next_nonce() * 0xbf58476d1ce4e5b9ULL)
+        ^ (xl_fv_csprng_u64() * 0xbf58476d1ce4e5b9ULL)
     );
     int ok = 1;
     for (int probe = 0; probe < 2 && ok; ++probe) {
+        if (seed == 0ULL && probe > 0) rng ^= xl_fv_csprng_u64() * 0xbf58476d1ce4e5b9ULL;
         uint64_t ry = 0ULL;
         for (size_t i = 0; i < rows; ++i) {
             r[i] = xl_rand_m61(&rng);
@@ -1546,10 +1664,11 @@ static inline int xl_freivalds_conv1d_m61(
         0x3c6ef372fe94f82aULL
         ^ ((uint64_t)nx * 1315423911ULL)
         ^ ((uint64_t)nw * 2654435761ULL)
-        ^ (xl_fv_next_nonce() * 0x9e3779b97f4a7c15ULL)
+        ^ (xl_fv_csprng_u64() * 0x9e3779b97f4a7c15ULL)
     );
     int ok = 1;
     for (int probe = 0; probe < 2 && ok; ++probe) {
+        if (seed == 0ULL && probe > 0) rng ^= xl_fv_csprng_u64() * 0x9e3779b97f4a7c15ULL;
         uint64_t r = xl_rand_m61(&rng);
         if (r == 0ULL) r = 1ULL;
         uint64_t rpow = 1ULL;
@@ -1586,6 +1705,7 @@ static inline int xl_freivalds_dist2_m61(
     uint64_t u_stk[512];
     uint64_t *u = u_stk, *u_heap = NULL;
     if (dim > 512) {
+        if (dim > SIZE_MAX / sizeof(uint64_t)) { xl_fv_record_result(0); return 0; }
         u_heap = (uint64_t *)malloc(dim * sizeof(uint64_t));
         if (!u_heap) { xl_fv_record_result(0); return 0; }
         u = u_heap;
@@ -1595,10 +1715,11 @@ static inline int xl_freivalds_dist2_m61(
         ^ ((uint64_t)nq * 1315423911ULL)
         ^ ((uint64_t)nk * 2654435761ULL)
         ^ ((uint64_t)dim * 2246822519ULL)
-        ^ (xl_fv_next_nonce() * 0x94d049bb133111ebULL)
+        ^ (xl_fv_csprng_u64() * 0x94d049bb133111ebULL)
     );
     int ok = 1;
     for (int probe = 0; probe < 2 && ok; ++probe) {
+        if (seed == 0ULL && probe > 0) rng ^= xl_fv_csprng_u64() * 0x94d049bb133111ebULL;
         uint64_t probe_seed = xl_fv_splitmix64(&rng);
         uint64_t r1 = probe_seed;
         uint64_t sum_r = 0ULL, s_knorm = 0ULL;
@@ -1650,6 +1771,9 @@ static inline double xl_down_signsafe(double x, double eta_rel, double delta_abs
 }
 
 static inline double xl_box_dot_ub(const float *q, const float *lo_box, const float *hi_box, size_t dim) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     if (!q || !lo_box || !hi_box || dim == 0) return 0.0;
     double hi = 0.0, abs_sum = 0.0;
     size_t i = 0;
@@ -1703,6 +1827,9 @@ static inline double xl_box_dot_ub(const float *q, const float *lo_box, const fl
 }
 
 static inline double xl_box_abs_lb(const float *q, const float *lo_box, const float *hi_box, size_t dim) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     if (!q || !lo_box || !hi_box || dim == 0) return 0.0;
     double lo = 0.0, hi = 0.0, abs_lo = 0.0, abs_hi = 0.0;
     size_t i = 0;
@@ -2065,6 +2192,9 @@ static inline float xl_kulisch32_dot_f32(const float *a, const float *b, size_t 
 
 /* ---- Zero-malloc Welford-Bucket (16-limb exact mean + 2nd pass into stack 92-limb var) ---- */
 static inline void xl_welford_bucket_f32(const float *x, size_t n, double *out_mean, double *out_var) {
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
     if (!x || n == 0) {
         if (out_mean) *out_mean = 0.0;
         if (out_var) *out_var = 0.0;
@@ -2123,7 +2253,8 @@ static inline double xl_welford_var_f32(const float *x, size_t n) {
 static inline uint32_t xl_valuation_rbf_ucut(float tau) {
     if (!(tau > 0.0f)) return 0x7F800000u; /* <= 0 or NaN: keep all */
     if (tau >= 1.0f) return 0u;
-    double xt = sqrt(-log((double)tau));
+    double neg_l = -log((double)tau);
+    double xt = sqrt(neg_l > 0.0 ? neg_l * (1.0 + 1e-10) : 0.0);
     float xf = (float)xt;
     uint32_t u = xl_bits_f32(xf) & 0x7FFFFFFFu;
     if ((double)xf < xt && u < 0x7F800000u) u += 1u;

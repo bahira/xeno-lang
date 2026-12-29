@@ -57,10 +57,16 @@ _Q8H_VNNI_H = r"""/* Clean-room MIT AVX-512 VNNI (vpdpbusd) helper for models_xl
 #ifndef XL_Q8H_VNNI_H
 #define XL_Q8H_VNNI_H
 
+#include <float.h>
 #include <immintrin.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #if defined(__AVX512VNNI__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
 
@@ -301,6 +307,343 @@ static inline void xl_q8h_vnni_mm_g64(
             out[i * sp + t] = _mm512_reduce_add_ps(a);
         }
     }
+}
+
+/* ------------------------------------------------------------------------
+ * Split-4bit exact Q8H-VNNI 2-tier Cauchy-Schwarz greedy argmax (group=64).
+ * Encodes wu = wq + 128 in [0..255] with top nibble whi = wu >> 4 in [0..15]
+ * packed [k in 0..31 | (k+32) << 4] per 32-byte half-group, centered at
+ * w_approx = 16 * whi - 120.5 so residual (wq - w_approx) lies in [-7.5, +7.5].
+ * Exact tier-2 re-evaluates the surviving rows directly from wq via vpdpbusd
+ * (bit-identical to xl_q8h_vnni_mv_g64). Falls back to full mv on NaN/Inf.
+ * ------------------------------------------------------------------------ */
+static inline uint16_t xl_q8h_f32_to_bf16_up(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    if (u == 0u || (u & 0x80000000u) != 0u) return 0u;
+    uint32_t hi = u >> 16;
+    if ((u & 0xFFFFu) != 0u && hi < 0x7F80u) hi += 1u;
+    return (uint16_t)hi;
+}
+
+static inline void xl_q8h_pack_split4_g64(
+    uint8_t *restrict whi_out, uint16_t *restrict res_g_bf16_out,
+    float *restrict w_q_norm_out, const int8_t *restrict wq,
+    const float *restrict ws, size_t M, size_t N) {
+    const size_t ng = N / 64;
+    const size_t row_hb = N / 2;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (size_t i = 0; i < M; ++i) {
+        const int8_t *wr = wq + i * N;
+        const float *sr = ws + i * ng;
+        uint8_t *wh = whi_out + i * row_hb;
+        uint16_t *rg = res_g_bf16_out + i * ng;
+        double wn2 = 0.0;
+        for (size_t g = 0; g < ng; ++g) {
+            const size_t kb = g * 64;
+            const size_t gb = g * 32;
+            const double sv = fabs((double)sr[g]);
+            double e2 = 0.0, q2 = 0.0;
+            for (size_t k = 0; k < 32; ++k) {
+                const int q0 = (int)wr[kb + k];
+                const int q1 = (int)wr[kb + 32 + k];
+                const uint8_t h0 = (uint8_t)(((uint32_t)(q0 + 128)) >> 4) & 0x0Fu;
+                const uint8_t h1 = (uint8_t)(((uint32_t)(q1 + 128)) >> 4) & 0x0Fu;
+                wh[gb + k] = (uint8_t)(h0 | (uint8_t)(h1 << 4));
+                const double d0 = (double)q0 - ((double)h0 * 16.0 - 120.5);
+                const double d1 = (double)q1 - ((double)h1 * 16.0 - 120.5);
+                e2 += d0 * d0 + d1 * d1;
+                q2 += (double)q0 * (double)q0 + (double)q1 * (double)q1;
+            }
+            const double res_d = sqrt(e2) * sv * (1.0 + 1e-6);
+            float res_f = (float)res_d;
+            if ((double)res_f < res_d && isfinite(res_f)) {
+                res_f = nextafterf(res_f, INFINITY);
+            }
+            rg[g] = xl_q8h_f32_to_bf16_up(res_f);
+            wn2 += q2 * sv * sv;
+        }
+        const double wn_d = sqrt(wn2) * (1.0 + 1e-6);
+        float wn_f = (float)wn_d;
+        if ((double)wn_f < wn_d && isfinite(wn_f)) {
+            wn_f = nextafterf(wn_f, INFINITY);
+        }
+        w_q_norm_out[i] = wn_f;
+    }
+}
+
+static inline float xl_q8h_vnni_row_g64(
+    const int8_t *restrict wq_row, const float *restrict ws_row,
+    const uint8_t *restrict xu, const float *restrict xs, size_t ng) {
+    const __m512i v128 = _mm512_set1_epi8((char)128);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 a = _mm512_setzero_ps();
+    for (size_t g = 0; g < ng; ++g) {
+        const size_t kb = g * 64;
+        const __m512i xv = _mm512_loadu_si512(xu + kb);
+        const __m512i wr = _mm512_loadu_si512(wq_row + kb);
+        a = _mm512_fmadd_ps(
+            _mm512_cvtepi32_ps(_mm512_sub_epi32(
+                _mm512_dpbusd_epi32(zero, xv, wr),
+                _mm512_dpbusd_epi32(zero, v128, wr))),
+            _mm512_set1_ps(ws_row[g] * xs[g]), a);
+    }
+    return _mm512_reduce_add_ps(a);
+}
+
+static inline size_t xl_q8h_vnni_split4_argmax_g64(
+    const uint8_t *restrict whi, const int8_t *restrict wq,
+    const float *restrict ws, const uint16_t *restrict res_g_bf16,
+    const float *restrict w_q_norm, const float *restrict x,
+    size_t M, size_t N, float *restrict hi_buf, size_t *restrict out_cands) {
+    if (M == 0) {
+        if (out_cands) *out_cands = 0;
+        return 0;
+    }
+    const size_t ng = N / 64;
+    const size_t row_hb = N / 2;
+    int x_ok = 1;
+    for (size_t k = 0; k < N; ++k) {
+        if (!isfinite(x[k])) { x_ok = 0; break; }
+    }
+    if (!x_ok) {
+        xl_q8h_vnni_mv_g64(hi_buf, wq, ws, x, M, N);
+        size_t bi = 0; float bv = hi_buf[0];
+        for (size_t i = 1; i < M; ++i) {
+            if (hi_buf[i] > bv) { bv = hi_buf[i]; bi = i; }
+        }
+        if (out_cands) *out_cands = M;
+        return bi;
+    }
+
+    static _Thread_local uint8_t *tl_xu = NULL;
+    static _Thread_local int8_t *tl_xi = NULL;
+    static _Thread_local float *tl_xs = NULL;
+    static _Thread_local float *tl_xgn = NULL;
+    static _Thread_local float *tl_vb = NULL;
+    static _Thread_local size_t tl_ncap = 0;
+    if (N > tl_ncap) {
+        uint8_t *pxu = (uint8_t *)realloc(tl_xu, N);
+        if (!pxu) abort();
+        tl_xu = pxu;
+        int8_t *pxi = (int8_t *)realloc(tl_xi, N);
+        if (!pxi) abort();
+        tl_xi = pxi;
+        float *pxs = (float *)realloc(tl_xs, ng * sizeof(float));
+        if (!pxs) abort();
+        tl_xs = pxs;
+        float *pxgn = (float *)realloc(tl_xgn, ng * sizeof(float));
+        if (!pxgn) abort();
+        tl_xgn = pxgn;
+        float *pvb = (float *)realloc(tl_vb, ng * 16 * sizeof(float));
+        if (!pvb) abort();
+        tl_vb = pvb;
+        tl_ncap = N;
+    }
+    uint8_t *const xu = tl_xu;
+    int8_t *const xi = tl_xi;
+    float *const xs = tl_xs;
+    float *const xgn = tl_xgn;
+    float *const vb_g = tl_vb;
+
+    xl_q8h_quant_u8_g64(xu, xs, x, N);
+    const __m512i v128 = _mm512_set1_epi8((char)128);
+    const __m512i v1 = _mm512_set1_epi8(1);
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512 v1205 = _mm512_set1_ps(120.5f);
+    double rn2 = 0.0;
+    int q_ok = 1;
+    for (size_t g = 0; g < ng; ++g) {
+        if (!isfinite(xs[g])) { q_ok = 0; break; }
+        const size_t kb = g * 64;
+        const __m512i u = _mm512_loadu_si512(xu + kb);
+        const __m512i s = _mm512_sub_epi8(u, v128);
+        _mm512_storeu_si512(xi + kb, s);
+        _mm512_storeu_ps(vb_g + g * 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, v1, s)), v1205));
+        const __m512i sa = _mm512_abs_epi8(s);
+        const __m512i sq = _mm512_dpbusd_epi32(zero, sa, sa);
+        const double gn2 = (double)_mm512_reduce_add_epi32(sq) * (double)xs[g] * (double)xs[g];
+        xgn[g] = (float)(sqrt(gn2) * (1.0 + 1e-6));
+        rn2 += gn2;
+        if (!isfinite(xgn[g])) { q_ok = 0; break; }
+    }
+    const double u32 = 5.960464477539063e-8;
+    const double rn_d = sqrt(rn2) * (1.0 + 1e-6);
+    const float x_rn = (float)rn_d;
+    const double nu_n = (double)N * u32;
+    const double gamma_n = (nu_n < 0.5) ? (nu_n / (1.0 - nu_n)) : 1.0;
+    const double nu_ng = (double)ng * u32;
+    const double gamma_ng = (nu_ng < 0.5) ? (nu_ng / (1.0 - nu_ng)) : 1.0;
+    const float slack_scale = (float)(4.0 * gamma_n * rn_d);
+    const float slack_floor = (float)N * 1e-36f;
+    const float ng_mul = (float)(1.0 + 2.0 * gamma_ng + 1e-6);
+    if (!q_ok || !isfinite(x_rn) || !isfinite(slack_scale) || !isfinite(ng_mul)) {
+        xl_q8h_vnni_mv_g64(hi_buf, wq, ws, x, M, N);
+        size_t bi = 0; float bv = hi_buf[0];
+        for (size_t i = 1; i < M; ++i) {
+            if (hi_buf[i] > bv) { bv = hi_buf[i]; bi = i; }
+        }
+        if (out_cands) *out_cands = M;
+        return bi;
+    }
+
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m512 v16 = _mm512_set1_ps(16.0f);
+    const size_t mg = M / 4;
+    const size_t n_main = mg * 4;
+    size_t seed_i = 0;
+    float seed_ap = -FLT_MAX;
+    int has_seed = 0;
+    int any_nonfinite = 0;
+
+    #ifdef _OPENMP
+    #pragma omp parallel reduction(||:any_nonfinite)
+    #endif
+    {
+        float lbv = -FLT_MAX;
+        size_t lbi = 0;
+        int lhas = 0;
+        #ifdef _OPENMP
+        #pragma omp for schedule(static)
+        #endif
+        for (size_t ig = 0; ig < mg; ++ig) {
+            const size_t i0 = ig * 4;
+            const uint8_t *w0 = whi + i0 * row_hb;
+            const uint8_t *w1 = w0 + row_hb;
+            const uint8_t *w2 = w1 + row_hb;
+            const uint8_t *w3 = w2 + row_hb;
+            const float *s0 = ws + i0 * ng;
+            const float *s1 = s0 + ng;
+            const float *s2 = s1 + ng;
+            const float *s3 = s2 + ng;
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            for (size_t g = 0; g < ng; ++g) {
+                const size_t gb = g * 32;
+                const __m512i xv = _mm512_loadu_si512(xi + g * 64);
+                const __m512 vb = _mm512_loadu_ps(vb_g + g * 16);
+                const float xsv = xs[g];
+                #define XL_S4_STEP(wk, sk, ak) do { \
+                    const __m256i p_ = _mm256_loadu_si256((const __m256i *)((wk) + gb)); \
+                    const __m512i hv_ = _mm512_inserti64x4( \
+                        _mm512_castsi256_si512(_mm256_and_si256(p_, m0f)), \
+                        _mm256_and_si256(_mm256_srli_epi16(p_, 4), m0f), 1); \
+                    const __m512 df_ = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, hv_, xv)), v16, vb); \
+                    (ak) = _mm512_fmadd_ps(df_, _mm512_set1_ps((sk)[g] * xsv), (ak)); \
+                } while (0)
+                XL_S4_STEP(w0, s0, a0);
+                XL_S4_STEP(w1, s1, a1);
+                XL_S4_STEP(w2, s2, a2);
+                XL_S4_STEP(w3, s3, a3);
+                #undef XL_S4_STEP
+            }
+            const float vals[4] = {
+                _mm512_reduce_add_ps(a0),
+                _mm512_reduce_add_ps(a1),
+                _mm512_reduce_add_ps(a2),
+                _mm512_reduce_add_ps(a3),
+            };
+            for (int r = 0; r < 4; ++r) {
+                const size_t idx = i0 + (size_t)r;
+                __m512 ev = _mm512_setzero_ps();
+                for (size_t g0 = 0; g0 < ng; g0 += 16) {
+                    const size_t rem = ng - g0;
+                    const __mmask16 gm = (rem >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+                    const __m256i b16 = _mm256_maskz_loadu_epi16(gm, res_g_bf16 + idx * ng + g0);
+                    const __m512 vr = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b16), 16));
+                    const __m512 vx = _mm512_maskz_loadu_ps(gm, xgn + g0);
+                    ev = _mm512_fmadd_ps(vr, vx, ev);
+                }
+                const float er = _mm512_reduce_add_ps(ev) * ng_mul + w_q_norm[idx] * slack_scale + slack_floor;
+                float hi = vals[r] + er;
+                hi += (fabsf(hi) + 1e-30f) * 2.4e-7f;
+                hi_buf[idx] = hi;
+                if (!isfinite(vals[r]) || !isfinite(er) || !isfinite(hi)) {
+                    any_nonfinite = 1;
+                } else if (!lhas || vals[r] > lbv || (vals[r] == lbv && idx < lbi)) {
+                    lbv = vals[r];
+                    lbi = idx;
+                    lhas = 1;
+                }
+            }
+        }
+        #ifdef _OPENMP
+        #pragma omp critical
+        #endif
+        {
+            if (lhas && (!has_seed || lbv > seed_ap || (lbv == seed_ap && lbi < seed_i))) {
+                seed_ap = lbv;
+                seed_i = lbi;
+                has_seed = 1;
+            }
+        }
+    }
+
+    if (any_nonfinite || (n_main > 0 && !has_seed)) {
+        xl_q8h_vnni_mv_g64(hi_buf, wq, ws, x, M, N);
+        size_t bi = 0; float bv = hi_buf[0];
+        for (size_t i = 1; i < M; ++i) {
+            if (hi_buf[i] > bv) { bv = hi_buf[i]; bi = i; }
+        }
+        if (out_cands) *out_cands = M;
+        return bi;
+    }
+
+    size_t best_i = 0;
+    float best_v = 0.0f;
+    int have_best = 0;
+    size_t total_cands = 0;
+    if (n_main > 0) {
+        best_v = xl_q8h_vnni_row_g64(wq + seed_i * N, ws + seed_i * ng, xu, xs, ng);
+        best_i = seed_i;
+        have_best = 1;
+        total_cands = 1;
+    }
+    for (size_t i = n_main; i < M; ++i) {
+        const float v = xl_q8h_vnni_row_g64(wq + i * N, ws + i * ng, xu, xs, ng);
+        total_cands++;
+        if (!have_best || v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+            have_best = 1;
+        }
+    }
+
+    if (n_main > 0) {
+        #ifdef _OPENMP
+        #pragma omp parallel reduction(+:total_cands)
+        #endif
+        {
+            float lbv = best_v;
+            size_t lbi = best_i;
+            #ifdef _OPENMP
+            #pragma omp for schedule(static)
+            #endif
+            for (size_t i = 0; i < n_main; ++i) {
+                if (i != seed_i && hi_buf[i] >= lbv) {
+                    const float v = xl_q8h_vnni_row_g64(wq + i * N, ws + i * ng, xu, xs, ng);
+                    total_cands++;
+                    if (v > lbv || (v == lbv && i < lbi)) {
+                        lbv = v;
+                        lbi = i;
+                    }
+                }
+            }
+            #ifdef _OPENMP
+            #pragma omp critical
+            #endif
+            {
+                if (lbv > best_v || (lbv == best_v && lbi < best_i)) {
+                    best_v = lbv;
+                    best_i = lbi;
+                }
+            }
+        }
+    }
+    if (out_cands) *out_cands = total_cands;
+    return best_i;
 }
 
 #endif /* __AVX512VNNI__ */
@@ -1358,6 +1701,909 @@ def dequantize_q8h_to_f32(c: Config, qw: Q8HWeights) -> np.ndarray:
     return out
 
 
+def _higham_gamma(n: int, u: float = 2.0 ** -24) -> float:
+    nu = float(n) * u
+    return nu / (1.0 - nu) if nu < 0.5 else 1.0
+
+
+def _f32_round_up(x: np.ndarray) -> np.ndarray:
+    """Round non-negative float64 values upward to float32 so out >= x."""
+    arr = np.asarray(x, dtype=np.float64)
+    out = arr.astype(np.float32)
+    mask = np.isfinite(out) & (out.astype(np.float64) < arr)
+    if np.any(mask):
+        out = out.copy()
+        out[mask] = np.nextafter(out[mask], np.float32(np.inf))
+    return out
+
+
+def _f32_to_bf16_round_up(x: np.ndarray) -> np.ndarray:
+    """Convert non-negative float32 values to uint16 BF16 rounding upward."""
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    u = arr.view(np.uint32)
+    hi = u >> 16
+    neg_or_zero = (u == 0) | ((u & 0x80000000) != 0)
+    carry = (~neg_or_zero) & ((u & 0xFFFF) != 0) & (hi < 0x7F80)
+    out = np.where(neg_or_zero, np.uint32(0), hi + carry.astype(np.uint32))
+    return out.astype(np.uint16)
+
+
+def _pack_nibbles_g64(arr_u8: np.ndarray) -> np.ndarray:
+    """Pack uint8 values [0..15] of shape [M, N] (N%64==0) into [M, N//2] for AVX-512 unpack."""
+    M, N = arr_u8.shape
+    if N % 64 != 0:
+        raise ValueError(f"N must be divisible by 64, got {N}")
+    a = np.asarray(arr_u8, dtype=np.uint8).reshape(M, N // 64, 2, 32)
+    packed = (a[:, :, 0, :] & np.uint8(0x0F)) | ((a[:, :, 1, :] & np.uint8(0x0F)) << np.uint8(4))
+    return np.ascontiguousarray(packed.reshape(M, N // 2), dtype=np.uint8)
+
+
+_Q8H_OMEGA_C = r"""/* Clean-room MIT C11 kernels for Q8HOmegaHead (exact FP32 top-1/top-k). */
+#include <float.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#if defined(__AVX512F__) || defined(__AVX512VNNI__)
+#include <immintrin.h>
+#endif
+
+static inline double xl_om_gamma(size_t n) {
+    const double u = 5.960464477539063e-8;
+    const double nu = (double)n * u;
+    return (nu < 0.5) ? (nu / (1.0 - nu)) : 1.0;
+}
+
+static inline void xl_om_fwht_f64_to_f32(
+    float *restrict dst, double *restrict tmp, const float *restrict x,
+    size_t N, size_t group) {
+    const size_t ng = N / group;
+    for (size_t i = 0; i < N; ++i) tmp[i] = (double)x[i];
+    for (size_t g = 0; g < ng; ++g) {
+        double *yg = tmp + g * group;
+        for (size_t step = 1; step < group; step *= 2) {
+            for (size_t base = 0; base < group; base += step * 2) {
+                for (size_t j = 0; j < step; ++j) {
+                    const double a = yg[base + j];
+                    const double b = yg[base + j + step];
+                    yg[base + j] = a + b;
+                    yg[base + j + step] = a - b;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < N; ++i) dst[i] = (float)tmp[i];
+}
+
+static inline float xl_om_row_f32(const float *restrict w, const float *restrict x, size_t N) {
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    size_t k = 0;
+    for (; k + 16 <= N; k += 16) {
+        acc = _mm512_fmadd_ps(_mm512_loadu_ps(w + k), _mm512_loadu_ps(x + k), acc);
+    }
+    float s = _mm512_reduce_add_ps(acc);
+    for (; k < N; ++k) s += w[k] * x[k];
+    return s;
+#else
+    float s = 0.0f;
+    for (size_t k = 0; k < N; ++k) s += w[k] * x[k];
+    return s;
+#endif
+}
+
+void xl_om_eval_all_f32(float *restrict out, const float *restrict W, const float *restrict x, size_t M, size_t N) {
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (size_t i = 0; i < M; ++i) {
+        out[i] = xl_om_row_f32(W + i * N, x, N);
+    }
+}
+
+void xl_om_eval_rows_f32(
+    float *restrict out, const float *restrict W, const float *restrict x,
+    const int64_t *restrict idxs, size_t n_idx, size_t N) {
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (n_idx >= 64)
+    #endif
+    for (size_t j = 0; j < n_idx; ++j) {
+        out[j] = xl_om_row_f32(W + (size_t)idxs[j] * N, x, N);
+    }
+}
+
+static inline int xl_om_all_finite(const float *x, size_t N) {
+    for (size_t k = 0; k < N; ++k) {
+        if (!isfinite(x[k])) return 0;
+    }
+    return 1;
+}
+
+/* Compute exact Q8H-FWHT-G tier-1 scores & sound Cauchy-Schwarz radii (int8 -> f32). */
+int xl_om_bounds_i8f32(
+    float *restrict ap_out, float *restrict err_out,
+    float *restrict lo_out, float *restrict hi_out,
+    const int8_t *restrict wq, const float *restrict ws,
+    const float *restrict w_err_g, const float *restrict w_norm,
+    const float *restrict w_err_row, const float *restrict x,
+    size_t M, size_t N, size_t group) {
+    if (!xl_om_all_finite(x, N)) return 0;
+    const size_t ng = N / group;
+    double *tmp64 = (double *)malloc(N * sizeof(double));
+    float *x_rot = (float *)malloc(N * sizeof(float));
+    float *x_gn = (float *)malloc(ng * sizeof(float));
+    if (!tmp64 || !x_rot || !x_gn) { free(tmp64); free(x_rot); free(x_gn); return 0; }
+
+    xl_om_fwht_f64_to_f32(x_rot, tmp64, x, N, group);
+    double xn2 = 0.0;
+    int ok = 1;
+    for (size_t g = 0; g < ng; ++g) {
+        double s = 0.0;
+        const size_t kb = g * group;
+        for (size_t k = 0; k < group; ++k) {
+            const double v = (double)x[kb + k];
+            s += v * v;
+            if (!isfinite(x_rot[kb + k])) ok = 0;
+        }
+        const double gn_d = sqrt(s) * (1.0 + 1e-6);
+        x_gn[g] = (float)gn_d;
+        xn2 += s;
+        if (!isfinite(x_gn[g])) ok = 0;
+    }
+    const double xrn_d = sqrt(xn2) * (1.0 + 1e-6);
+    const double slack_mul_d = (2.0 * xl_om_gamma(N) + xl_om_gamma(ng) + 2e-6) * xrn_d;
+    const float slack_mul = (float)slack_mul_d;
+    const float slack_floor = (float)N * 1e-36f;
+    const float ng_mul = (float)(1.0 + 2.0 * xl_om_gamma(ng) + 1e-6);
+    if (!ok || !isfinite((float)xrn_d) || !isfinite(slack_mul) || !isfinite(ng_mul)) {
+        free(tmp64); free(x_rot); free(x_gn);
+        return 0;
+    }
+
+    int any_nonfinite = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (group == 64) {
+        const size_t mg = M / 4;
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(||:any_nonfinite)
+        #endif
+        for (size_t ig = 0; ig < mg; ++ig) {
+            const size_t i0 = ig * 4;
+            const int8_t *w0 = wq + i0 * N, *w1 = w0 + N, *w2 = w1 + N, *w3 = w2 + N;
+            const float *s0 = ws + i0 * ng, *s1 = s0 + ng, *s2 = s1 + ng, *s3 = s2 + ng;
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            for (size_t g = 0; g < ng; ++g) {
+                const size_t kb = g * 64;
+                const __m512 x0 = _mm512_loadu_ps(x_rot + kb);
+                const __m512 x1 = _mm512_loadu_ps(x_rot + kb + 16);
+                const __m512 x2 = _mm512_loadu_ps(x_rot + kb + 32);
+                const __m512 x3 = _mm512_loadu_ps(x_rot + kb + 48);
+                #define XL_OM_DG(wi, si, ai) do { \
+                    __m512 d_ = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)((wi) + kb)))), x0); \
+                    d_ = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)((wi) + kb + 16)))), x1, d_); \
+                    d_ = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)((wi) + kb + 32)))), x2, d_); \
+                    d_ = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)((wi) + kb + 48)))), x3, d_); \
+                    (ai) = _mm512_fmadd_ps(d_, _mm512_set1_ps((si)[g]), (ai)); \
+                } while (0)
+                XL_OM_DG(w0, s0, a0); XL_OM_DG(w1, s1, a1); XL_OM_DG(w2, s2, a2); XL_OM_DG(w3, s3, a3);
+                #undef XL_OM_DG
+            }
+            const float vals[4] = {
+                _mm512_reduce_add_ps(a0), _mm512_reduce_add_ps(a1),
+                _mm512_reduce_add_ps(a2), _mm512_reduce_add_ps(a3),
+            };
+            for (int r = 0; r < 4; ++r) {
+                const size_t idx = i0 + (size_t)r;
+                __m512 ev = _mm512_setzero_ps();
+                for (size_t g0 = 0; g0 < ng; g0 += 16) {
+                    const size_t rem = ng - g0;
+                    const __mmask16 gm = (rem >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+                    ev = _mm512_fmadd_ps(
+                        _mm512_maskz_loadu_ps(gm, w_err_g + idx * ng + g0),
+                        _mm512_maskz_loadu_ps(gm, x_gn + g0), ev);
+                }
+                const float ap = vals[r];
+                const float er = _mm512_reduce_add_ps(ev) * ng_mul + (w_norm[idx] + w_err_row[idx]) * slack_mul + slack_floor;
+                float lo = ap - er;
+                float hi = ap + er;
+                lo -= (fabsf(lo) + 1e-30f) * 2.4e-7f;
+                hi += (fabsf(hi) + 1e-30f) * 2.4e-7f;
+                ap_out[idx] = ap; err_out[idx] = er; lo_out[idx] = lo; hi_out[idx] = hi;
+                if (!isfinite(ap) || !isfinite(er) || !isfinite(lo) || !isfinite(hi)) any_nonfinite = 1;
+            }
+        }
+        for (size_t i = mg * 4; i < M; ++i) {
+            const int8_t *wi = wq + i * N;
+            const float *si = ws + i * ng;
+            float ap = 0.0f, es = 0.0f;
+            for (size_t g = 0; g < ng; ++g) {
+                float d = 0.0f;
+                const size_t kb = g * group;
+                for (size_t k = 0; k < group; ++k) d += (float)wi[kb + k] * x_rot[kb + k];
+                ap += d * si[g];
+                es += w_err_g[i * ng + g] * x_gn[g];
+            }
+            const float er = es * ng_mul + (w_norm[i] + w_err_row[i]) * slack_mul + slack_floor;
+            float lo = ap - er;
+            float hi = ap + er;
+            lo -= (fabsf(lo) + 1e-30f) * 2.4e-7f;
+            hi += (fabsf(hi) + 1e-30f) * 2.4e-7f;
+            ap_out[i] = ap; err_out[i] = er; lo_out[i] = lo; hi_out[i] = hi;
+            if (!isfinite(ap) || !isfinite(er) || !isfinite(lo) || !isfinite(hi)) any_nonfinite = 1;
+        }
+    } else
+#endif
+    {
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(||:any_nonfinite)
+        #endif
+        for (size_t i = 0; i < M; ++i) {
+            const int8_t *wi = wq + i * N;
+            const float *si = ws + i * ng;
+            float ap = 0.0f, es = 0.0f;
+            for (size_t g = 0; g < ng; ++g) {
+                float d = 0.0f;
+                const size_t kb = g * group;
+                for (size_t k = 0; k < group; ++k) d += (float)wi[kb + k] * x_rot[kb + k];
+                ap += d * si[g];
+                es += w_err_g[i * ng + g] * x_gn[g];
+            }
+            const float er = es * ng_mul + (w_norm[i] + w_err_row[i]) * slack_mul + slack_floor;
+            float lo = ap - er;
+            float hi = ap + er;
+            lo -= (fabsf(lo) + 1e-30f) * 2.4e-7f;
+            hi += (fabsf(hi) + 1e-30f) * 2.4e-7f;
+            ap_out[i] = ap; err_out[i] = er; lo_out[i] = lo; hi_out[i] = hi;
+            if (!isfinite(ap) || !isfinite(er) || !isfinite(lo) || !isfinite(hi)) any_nonfinite = 1;
+        }
+    }
+
+    free(tmp64); free(x_rot); free(x_gn);
+    return any_nonfinite ? 0 : 1;
+}
+
+#if defined(__AVX512VNNI__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+/* VNNI-accelerated Q8H-FWHT-64 tier-1 bounds including exact activation-quantization radius. */
+int xl_om_bounds_vnni_g64(
+    float *restrict ap_out, float *restrict err_out,
+    float *restrict lo_out, float *restrict hi_out,
+    const int8_t *restrict wq, const float *restrict ws,
+    const float *restrict w_err_g, const float *restrict w_q_gn,
+    const float *restrict w_norm, const float *restrict w_err_row,
+    const float *restrict x, size_t M, size_t N) {
+    if (!xl_om_all_finite(x, N)) return 0;
+    const size_t ng = N / 64;
+    double *tmp64 = (double *)malloc(N * sizeof(double));
+    float *x_rot = (float *)malloc(N * sizeof(float));
+    uint8_t *xu = (uint8_t *)malloc(N);
+    float *xs = (float *)malloc(ng * sizeof(float));
+    float *x_gn = (float *)malloc(ng * sizeof(float));
+    float *x_en = (float *)malloc(ng * sizeof(float));
+    if (!tmp64 || !x_rot || !xu || !xs || !x_gn || !x_en) {
+        free(tmp64); free(x_rot); free(xu); free(xs); free(x_gn); free(x_en);
+        return 0;
+    }
+
+    xl_om_fwht_f64_to_f32(x_rot, tmp64, x, N, 64);
+    const __m512 vabs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512 v127 = _mm512_set1_ps(127.0f), vm127 = _mm512_set1_ps(-127.0f);
+    const __m512i v128i = _mm512_set1_epi32(128), v128b = _mm512_set1_epi8((char)128);
+    double xn2 = 0.0;
+    int ok = 1;
+    for (size_t g = 0; g < ng; ++g) {
+        const size_t kb = g * 64;
+        const __m512 x0 = _mm512_loadu_ps(x_rot + kb), x1 = _mm512_loadu_ps(x_rot + kb + 16);
+        const __m512 x2 = _mm512_loadu_ps(x_rot + kb + 32), x3 = _mm512_loadu_ps(x_rot + kb + 48);
+        const __m512 mx = _mm512_max_ps(
+            _mm512_max_ps(_mm512_and_ps(x0, vabs_mask), _mm512_and_ps(x1, vabs_mask)),
+            _mm512_max_ps(_mm512_and_ps(x2, vabs_mask), _mm512_and_ps(x3, vabs_mask)));
+        const float amax = _mm512_reduce_max_ps(mx);
+        if (!isfinite(amax)) { ok = 0; break; }
+        if (!(amax > 0.0f)) {
+            xs[g] = 0.0f;
+            _mm512_storeu_si512(xu + kb, v128b);
+        } else {
+            xs[g] = amax * (1.0f / 127.0f);
+            const __m512 vinv = _mm512_set1_ps(127.0f / amax);
+            _mm_storeu_si128((__m128i *)(xu + kb),      _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(_mm512_max_ps(vm127, _mm512_min_ps(v127, _mm512_mul_ps(x0, vinv)))), v128i)));
+            _mm_storeu_si128((__m128i *)(xu + kb + 16), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(_mm512_max_ps(vm127, _mm512_min_ps(v127, _mm512_mul_ps(x1, vinv)))), v128i)));
+            _mm_storeu_si128((__m128i *)(xu + kb + 32), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(_mm512_max_ps(vm127, _mm512_min_ps(v127, _mm512_mul_ps(x2, vinv)))), v128i)));
+            _mm_storeu_si128((__m128i *)(xu + kb + 48), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(_mm512_max_ps(vm127, _mm512_min_ps(v127, _mm512_mul_ps(x3, vinv)))), v128i)));
+        }
+        double s = 0.0, e = 0.0;
+        const double xsd = (double)xs[g];
+        for (size_t k = 0; k < 64; ++k) {
+            const double xv = (double)x[kb + k];
+            s += xv * xv;
+            const double d = tmp64[kb + k] - (double)((int)xu[kb + k] - 128) * xsd;
+            e += d * d;
+        }
+        x_gn[g] = (float)(sqrt(s) * (1.0 + 1e-6));
+        x_en[g] = (float)(sqrt(e) * (1.0 + 1e-6));
+        xn2 += s;
+        if (!isfinite(xs[g]) || !isfinite(x_gn[g]) || !isfinite(x_en[g])) { ok = 0; break; }
+    }
+    const double xrn_d = sqrt(xn2) * (1.0 + 1e-6);
+    const float slack_mul = (float)((2.0 * xl_om_gamma(N) + xl_om_gamma(ng) + 2e-6) * xrn_d);
+    const float slack_floor = (float)N * 1e-36f;
+    const float ng_mul = (float)(1.0 + 2.0 * xl_om_gamma(ng) + 1e-6);
+    if (!ok || !isfinite((float)xrn_d) || !isfinite(slack_mul) || !isfinite(ng_mul)) {
+        free(tmp64); free(x_rot); free(xu); free(xs); free(x_gn); free(x_en);
+        return 0;
+    }
+
+    const __m512i v128 = _mm512_set1_epi8((char)128);
+    const __m512i zero = _mm512_setzero_si512();
+    const size_t mg = M / 4;
+    int any_nonfinite = 0;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(||:any_nonfinite)
+    #endif
+    for (size_t ig = 0; ig < mg; ++ig) {
+        const size_t i0 = ig * 4;
+        const int8_t *w0 = wq + i0 * N, *w1 = w0 + N, *w2 = w1 + N, *w3 = w2 + N;
+        const float *s0 = ws + i0 * ng, *s1 = s0 + ng, *s2 = s1 + ng, *s3 = s2 + ng;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        for (size_t g = 0; g < ng; ++g) {
+            const size_t kb = g * 64;
+            const __m512i xv = _mm512_loadu_si512(xu + kb);
+            const float xsv = xs[g];
+            const __m512i wr0 = _mm512_loadu_si512(w0 + kb);
+            const __m512i wr1 = _mm512_loadu_si512(w1 + kb);
+            const __m512i wr2 = _mm512_loadu_si512(w2 + kb);
+            const __m512i wr3 = _mm512_loadu_si512(w3 + kb);
+            a0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr0), _mm512_dpbusd_epi32(zero, v128, wr0))), _mm512_set1_ps(s0[g] * xsv), a0);
+            a1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr1), _mm512_dpbusd_epi32(zero, v128, wr1))), _mm512_set1_ps(s1[g] * xsv), a1);
+            a2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr2), _mm512_dpbusd_epi32(zero, v128, wr2))), _mm512_set1_ps(s2[g] * xsv), a2);
+            a3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr3), _mm512_dpbusd_epi32(zero, v128, wr3))), _mm512_set1_ps(s3[g] * xsv), a3);
+        }
+        const float vals[4] = {
+            _mm512_reduce_add_ps(a0), _mm512_reduce_add_ps(a1),
+            _mm512_reduce_add_ps(a2), _mm512_reduce_add_ps(a3),
+        };
+        for (int r = 0; r < 4; ++r) {
+            const size_t idx = i0 + (size_t)r;
+            __m512 ev = _mm512_setzero_ps();
+            for (size_t g0 = 0; g0 < ng; g0 += 16) {
+                const size_t rem = ng - g0;
+                const __mmask16 gm = (rem >= 16) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+                ev = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(gm, w_err_g + idx * ng + g0), _mm512_maskz_loadu_ps(gm, x_gn + g0), ev);
+                ev = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(gm, w_q_gn + idx * ng + g0), _mm512_maskz_loadu_ps(gm, x_en + g0), ev);
+            }
+            const float ap = vals[r];
+            const float er = _mm512_reduce_add_ps(ev) * ng_mul + (w_norm[idx] + w_err_row[idx]) * slack_mul + slack_floor;
+            float lo = ap - er;
+            float hi = ap + er;
+            lo -= (fabsf(lo) + 1e-30f) * 2.4e-7f;
+            hi += (fabsf(hi) + 1e-30f) * 2.4e-7f;
+            ap_out[idx] = ap; err_out[idx] = er; lo_out[idx] = lo; hi_out[idx] = hi;
+            if (!isfinite(ap) || !isfinite(er) || !isfinite(lo) || !isfinite(hi)) any_nonfinite = 1;
+        }
+    }
+    for (size_t i = mg * 4; i < M; ++i) {
+        const int8_t *wi = wq + i * N;
+        const float *si = ws + i * ng;
+        __m512 a = _mm512_setzero_ps();
+        float es = 0.0f;
+        for (size_t g = 0; g < ng; ++g) {
+            const size_t kb = g * 64;
+            const __m512i xv = _mm512_loadu_si512(xu + kb);
+            const __m512i wr = _mm512_loadu_si512(wi + kb);
+            a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr), _mm512_dpbusd_epi32(zero, v128, wr))), _mm512_set1_ps(si[g] * xs[g]), a);
+            es += w_err_g[i * ng + g] * x_gn[g] + w_q_gn[i * ng + g] * x_en[g];
+        }
+        const float ap = _mm512_reduce_add_ps(a);
+        const float er = es * ng_mul + (w_norm[i] + w_err_row[i]) * slack_mul + slack_floor;
+        float lo = ap - er;
+        float hi = ap + er;
+        lo -= (fabsf(lo) + 1e-30f) * 2.4e-7f;
+        hi += (fabsf(hi) + 1e-30f) * 2.4e-7f;
+        ap_out[i] = ap; err_out[i] = er; lo_out[i] = lo; hi_out[i] = hi;
+        if (!isfinite(ap) || !isfinite(er) || !isfinite(lo) || !isfinite(hi)) any_nonfinite = 1;
+    }
+    free(tmp64); free(x_rot); free(xu); free(xs); free(x_gn); free(x_en);
+    return any_nonfinite ? 0 : 1;
+}
+#endif /* __AVX512VNNI__ */
+
+static inline void xl_om_insert_topk(
+    int64_t *best_idx, float *best_val, size_t k, size_t *filled, float v, int64_t idx) {
+    size_t n = *filled;
+    if (n < k) {
+        size_t p = n;
+        while (p > 0 && (v > best_val[p - 1] || (v == best_val[p - 1] && idx < best_idx[p - 1]))) {
+            best_val[p] = best_val[p - 1];
+            best_idx[p] = best_idx[p - 1];
+            --p;
+        }
+        best_val[p] = v;
+        best_idx[p] = idx;
+        *filled = n + 1;
+        return;
+    }
+    const float tv = best_val[k - 1];
+    const int64_t ti = best_idx[k - 1];
+    if (v < tv || (v == tv && idx > ti)) return;
+    size_t p = k - 1;
+    while (p > 0 && (v > best_val[p - 1] || (v == best_val[p - 1] && idx < best_idx[p - 1]))) {
+        best_val[p] = best_val[p - 1];
+        best_idx[p] = best_idx[p - 1];
+        --p;
+    }
+    best_val[p] = v;
+    best_idx[p] = idx;
+}
+
+int xl_om_argmax_exact(
+    int64_t *out_idx, float *out_val, size_t *out_cands,
+    const float *restrict W, const int8_t *restrict wq, const float *restrict ws,
+    const float *restrict w_err_g, const float *restrict w_q_gn,
+    const float *restrict w_norm, const float *restrict w_err_row,
+    const float *restrict x, size_t M, size_t N, size_t group,
+    int use_vnni, float *restrict ap_buf, float *restrict err_buf,
+    float *restrict lo_buf, float *restrict hi_buf) {
+    int ok = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    if (use_vnni && group == 64) {
+        ok = xl_om_bounds_vnni_g64(ap_buf, err_buf, lo_buf, hi_buf, wq, ws, w_err_g, w_q_gn, w_norm, w_err_row, x, M, N);
+    } else
+#endif
+    {
+        (void)use_vnni; (void)w_q_gn;
+        ok = xl_om_bounds_i8f32(ap_buf, err_buf, lo_buf, hi_buf, wq, ws, w_err_g, w_norm, w_err_row, x, M, N, group);
+    }
+    if (!ok) {
+        xl_om_eval_all_f32(hi_buf, W, x, M, N);
+        size_t bi = 0; float bv = hi_buf[0];
+        for (size_t i = 1; i < M; ++i) {
+            if (hi_buf[i] > bv) { bv = hi_buf[i]; bi = i; }
+        }
+        *out_idx = (int64_t)bi;
+        *out_val = bv;
+        *out_cands = M;
+        return 1; /* fallback_used */
+    }
+    size_t seed_i = 0; float seed_ap = ap_buf[0];
+    for (size_t i = 1; i < M; ++i) {
+        if (ap_buf[i] > seed_ap) { seed_ap = ap_buf[i]; seed_i = i; }
+    }
+    float best_v = xl_om_row_f32(W + seed_i * N, x, N);
+    size_t best_i = seed_i;
+    size_t cands = 1;
+    for (size_t i = 0; i < M; ++i) {
+        if (i != seed_i && hi_buf[i] >= best_v) {
+            const float v = xl_om_row_f32(W + i * N, x, N);
+            cands++;
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+    *out_idx = (int64_t)best_i;
+    *out_val = best_v;
+    *out_cands = cands;
+    return 0;
+}
+
+int xl_om_topk_seed_small(
+    int64_t *out_idx, float *out_val, size_t *out_cands, size_t k,
+    const float *restrict W, const int8_t *restrict wq, const float *restrict ws,
+    const float *restrict w_err_g, const float *restrict w_q_gn,
+    const float *restrict w_norm, const float *restrict w_err_row,
+    const float *restrict x, size_t M, size_t N, size_t group,
+    int use_vnni, float *restrict ap_buf, float *restrict err_buf,
+    float *restrict lo_buf, float *restrict hi_buf) {
+    int ok = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    if (use_vnni && group == 64) {
+        ok = xl_om_bounds_vnni_g64(ap_buf, err_buf, lo_buf, hi_buf, wq, ws, w_err_g, w_q_gn, w_norm, w_err_row, x, M, N);
+    } else
+#endif
+    {
+        (void)use_vnni; (void)w_q_gn;
+        ok = xl_om_bounds_i8f32(ap_buf, err_buf, lo_buf, hi_buf, wq, ws, w_err_g, w_norm, w_err_row, x, M, N, group);
+    }
+    if (!ok) {
+        xl_om_eval_all_f32(hi_buf, W, x, M, N);
+        size_t filled = 0;
+        for (size_t i = 0; i < M; ++i) {
+            xl_om_insert_topk(out_idx, out_val, k, &filled, hi_buf[i], (int64_t)i);
+        }
+        *out_cands = M;
+        return 1;
+    }
+    int64_t *seed_idx = (int64_t *)malloc(k * sizeof(int64_t));
+    float *seed_ap = (float *)malloc(k * sizeof(float));
+    if (!seed_idx || !seed_ap) { free(seed_idx); free(seed_ap); return -1; }
+    size_t sfilled = 0;
+    for (size_t i = 0; i < M; ++i) {
+        xl_om_insert_topk(seed_idx, seed_ap, k, &sfilled, ap_buf[i], (int64_t)i);
+    }
+    size_t bfilled = 0;
+    for (size_t s = 0; s < k; ++s) {
+        const int64_t idx = seed_idx[s];
+        const float v = xl_om_row_f32(W + (size_t)idx * N, x, N);
+        xl_om_insert_topk(out_idx, out_val, k, &bfilled, v, idx);
+    }
+    size_t cands = k;
+    for (size_t i = 0; i < M; ++i) {
+        const float tau = out_val[k - 1];
+        if (hi_buf[i] >= tau) {
+            int in_seed = 0;
+            for (size_t s = 0; s < k; ++s) {
+                if (seed_idx[s] == (int64_t)i) { in_seed = 1; break; }
+            }
+            if (!in_seed) {
+                const float v = xl_om_row_f32(W + i * N, x, N);
+                cands++;
+                xl_om_insert_topk(out_idx, out_val, k, &bfilled, v, (int64_t)i);
+            }
+        }
+    }
+    free(seed_idx); free(seed_ap);
+    *out_cands = cands;
+    return 0;
+}
+"""
+
+
+@dataclass
+class OmegaResult:
+    indices: np.ndarray
+    values: np.ndarray
+    candidates_eval: int
+    total_rows: int
+    pruned_pct: float
+    fallback_used: bool = False
+
+
+class Q8HOmegaHead:
+    """Exact FP32 top-1/top-k LM head via Q8H-FWHT-G + block Cauchy-Schwarz bound."""
+
+    def __init__(
+        self,
+        w_f32: np.ndarray,
+        *,
+        group: int = 64,
+        use_native: bool | None = None,
+        use_vnni: bool | None = None,
+        openmp: bool = True,
+        threads: int | None = None,
+        chunk_rows: int = 8192,
+    ) -> None:
+        w = np.ascontiguousarray(w_f32, dtype=np.float32)
+        if w.ndim != 2:
+            raise ValueError(f"expected 2D weight matrix, got shape {w.shape}")
+        M, N = w.shape
+        if M <= 0 or N <= 0:
+            raise ValueError(f"weight matrix must be non-empty, got shape {w.shape}")
+        if group < 2 or (group & (group - 1)) != 0:
+            raise ValueError(f"group must be a power of 2 >= 2, got {group}")
+        if N % group != 0:
+            raise ValueError(f"columns ({N}) must be divisible by group ({group})")
+
+        self.M = int(M)
+        self.N = int(N)
+        self.group = int(group)
+        self.ng = int(N // group)
+        self.w_f32 = w
+        self.wq = np.empty(M * N, dtype=np.int8)
+        self.ws = np.empty(M * self.ng, dtype=np.float32)
+        self.w_err_g = np.empty((M, self.ng), dtype=np.float32)
+        self.w_q_gn = np.empty((M, self.ng), dtype=np.float32)
+        self.w_norm = np.empty(M, dtype=np.float32)
+        self.w_err_row = np.empty(M, dtype=np.float32)
+        self._tmp = ""
+        self.lib = None
+
+        has_gcc = shutil.which("gcc") is not None
+        self.use_native = bool(has_gcc if use_native is None else use_native)
+        if self.use_native and not has_gcc:
+            raise RuntimeError("use_native=True requested, but gcc was not found on PATH")
+        if use_vnni is None:
+            self.use_vnni = bool(self.use_native and self.group == 64 and host_has_avx512_vnni())
+        else:
+            if use_vnni and self.group != 64:
+                raise ValueError(f"use_vnni=True requires group=64, got {self.group}")
+            if use_vnni and not self.use_native:
+                raise ValueError("use_vnni=True requires use_native=True")
+            if use_vnni and not host_has_avx512_vnni():
+                raise RuntimeError("use_vnni=True requested, but host/gcc lacks AVX-512 VNNI (or XL_VNNI=0)")
+            self.use_vnni = bool(use_vnni)
+        self.openmp = bool(openmp)
+        self.threads = int(threads) if threads is not None else max(1, os.cpu_count() or 1)
+
+        _pack_mat_q8h(w, group, self.wq, self.ws, 0, 0, chunk_rows=chunk_rows)
+        wq2 = self.wq.reshape(M, N)
+        ws2 = self.ws.reshape(M, self.ng)
+        inv_g = 1.0 / float(group)
+        sqrt_g = float(np.sqrt(float(group)))
+        for r0 in range(0, M, chunk_rows):
+            r1 = min(M, r0 + chunk_rows)
+            wc = w[r0:r1]
+            rot = _fwht_unnorm_f64(wc, group).reshape(r1 - r0, self.ng, group) * inv_g
+            wq_sc = wq2[r0:r1].reshape(r1 - r0, self.ng, group).astype(np.float64) * ws2[r0:r1].astype(np.float64)[:, :, None]
+            eg = sqrt_g * np.linalg.norm(rot - wq_sc, axis=2)
+            qg = np.linalg.norm(wq_sc, axis=2)
+            self.w_err_g[r0:r1] = _f32_round_up(eg)
+            self.w_q_gn[r0:r1] = _f32_round_up(qg)
+            self.w_err_row[r0:r1] = _f32_round_up(np.linalg.norm(eg, axis=1))
+            self.w_norm[r0:r1] = _f32_round_up(np.linalg.norm(wc.astype(np.float64), axis=1))
+
+        self._all_finite = bool(
+            np.isfinite(self.w_f32).all()
+            and np.isfinite(self.ws).all()
+            and np.isfinite(self.w_err_g).all()
+            and np.isfinite(self.w_q_gn).all()
+            and np.isfinite(self.w_norm).all()
+            and np.isfinite(self.w_err_row).all()
+        )
+        self._ap_buf = np.empty(M, dtype=np.float32)
+        self._err_buf = np.empty(M, dtype=np.float32)
+        self._lo_buf = np.empty(M, dtype=np.float32)
+        self._hi_buf = np.empty(M, dtype=np.float32)
+
+        if self.use_native:
+            self._compile_native()
+
+    def _compile_native(self) -> None:
+        self._tmp = tempfile.mkdtemp(prefix="models_xl_q8h_omega_")
+        c_path = os.path.join(self._tmp, "omega.c")
+        Path(c_path).write_text(_Q8H_OMEGA_C, encoding="utf-8")
+        ext = ".dll" if os.name == "nt" else ".so"
+        lib_path = os.path.join(self._tmp, "omega" + ext)
+        flags = list(xlc.default_c_flags(fast_math=False, openmp=self.openmp))
+        if self.use_vnni:
+            for fl in ("-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512vnni"):
+                if fl not in flags:
+                    flags.append(fl)
+        cmd = ["gcc", *flags, "-std=c11", "-shared", "-fPIC", c_path, "-lm", "-o", lib_path]
+        if os.name == "nt":
+            cmd = [x for x in cmd if x != "-fPIC"]
+        subprocess.check_call(cmd)
+        self.lib = ctypes.CDLL(lib_path)
+
+        F = ctypes.POINTER(ctypes.c_float)
+        I8 = ctypes.POINTER(ctypes.c_int8)
+        I64 = ctypes.POINTER(ctypes.c_int64)
+        SZ = ctypes.c_size_t
+        SZP = ctypes.POINTER(ctypes.c_size_t)
+
+        self.lib.xl_om_eval_all_f32.argtypes = [F, F, F, SZ, SZ]
+        self.lib.xl_om_eval_all_f32.restype = None
+        self.lib.xl_om_eval_rows_f32.argtypes = [F, F, F, I64, SZ, SZ]
+        self.lib.xl_om_eval_rows_f32.restype = None
+        self.lib.xl_om_bounds_i8f32.argtypes = [F, F, F, F, I8, F, F, F, F, F, SZ, SZ, SZ]
+        self.lib.xl_om_bounds_i8f32.restype = ctypes.c_int
+        if self.use_vnni:
+            self.lib.xl_om_bounds_vnni_g64.argtypes = [F, F, F, F, I8, F, F, F, F, F, F, SZ, SZ]
+            self.lib.xl_om_bounds_vnni_g64.restype = ctypes.c_int
+        self.lib.xl_om_argmax_exact.argtypes = [I64, F, SZP, F, I8, F, F, F, F, F, F, SZ, SZ, SZ, ctypes.c_int, F, F, F, F]
+        self.lib.xl_om_argmax_exact.restype = ctypes.c_int
+        self.lib.xl_om_topk_seed_small.argtypes = [I64, F, SZP, SZ, F, I8, F, F, F, F, F, F, SZ, SZ, SZ, ctypes.c_int, F, F, F, F]
+        self.lib.xl_om_topk_seed_small.restype = ctypes.c_int
+        if self.openmp:
+            try:
+                fn = getattr(self.lib, "omp_set_num_threads", None) or ctypes.CDLL("libgomp.so.1").omp_set_num_threads
+                fn.argtypes = [ctypes.c_int]
+                fn.restype = None
+                fn(self.threads)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        if self._tmp:
+            shutil.rmtree(self._tmp, ignore_errors=True)
+            self._tmp = ""
+
+    def __enter__(self) -> "Q8HOmegaHead":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def index_nbytes(self) -> int:
+        extra = int(self.w_q_gn.nbytes) if self.use_vnni else 0
+        return int(self.wq.nbytes + self.ws.nbytes + self.w_err_g.nbytes + self.w_norm.nbytes + self.w_err_row.nbytes + extra)
+
+    def _check_x(self, x: np.ndarray) -> np.ndarray:
+        xv = np.ascontiguousarray(x, dtype=np.float32)
+        if xv.shape != (self.N,):
+            raise ValueError(f"expected x shape ({self.N},), got {xv.shape}")
+        return xv
+
+    def exact_dots(self, x: np.ndarray) -> np.ndarray:
+        xv = self._check_x(x)
+        if self.lib is not None:
+            out = np.empty(self.M, dtype=np.float32)
+            F = ctypes.POINTER(ctypes.c_float)
+            self.lib.xl_om_eval_all_f32(
+                out.ctypes.data_as(F), self.w_f32.ctypes.data_as(F), xv.ctypes.data_as(F), self.M, self.N
+            )
+            return out
+        return np.ascontiguousarray(self.w_f32 @ xv, dtype=np.float32)
+
+    def _bounds_numpy(self, xv: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+        if not self._all_finite or not bool(np.isfinite(xv).all()):
+            z = np.zeros(self.M, dtype=np.float32)
+            return z, z, z, z, False
+        x64 = xv.astype(np.float64)
+        xr = _fwht_unnorm_f64(x64, self.group).reshape(self.ng, self.group).astype(np.float32).astype(np.float64)
+        x_gn = np.linalg.norm(x64.reshape(self.ng, self.group), axis=1) * (1.0 + 1e-6)
+        x_rn = float(np.linalg.norm(x64)) * (1.0 + 1e-6)
+        slack_mul = (2.0 * _higham_gamma(self.N) + _higham_gamma(self.ng) + 2e-6) * x_rn
+        slack_floor = float(self.N) * 1e-36
+        ng_mul = 1.0 + 2.0 * _higham_gamma(self.ng) + 1e-6
+        wq2 = self.wq.reshape(self.M, self.N)
+        ws2 = self.ws.reshape(self.M, self.ng)
+        ap = np.empty(self.M, dtype=np.float32)
+        er = np.empty(self.M, dtype=np.float32)
+        lo = np.empty(self.M, dtype=np.float32)
+        hi = np.empty(self.M, dtype=np.float32)
+        for r0 in range(0, self.M, 8192):
+            r1 = min(self.M, r0 + 8192)
+            qg = wq2[r0:r1].reshape(r1 - r0, self.ng, self.group).astype(np.float64)
+            d = ((qg * xr[None, :, :]).sum(axis=2) * ws2[r0:r1].astype(np.float64)).sum(axis=1)
+            e = (self.w_err_g[r0:r1].astype(np.float64) @ x_gn) * ng_mul + (
+                self.w_norm[r0:r1].astype(np.float64) + self.w_err_row[r0:r1].astype(np.float64)
+            ) * slack_mul + slack_floor
+            ap_c = d.astype(np.float32)
+            er_c = _f32_round_up(e)
+            lo_c = (ap_c - er_c).astype(np.float32)
+            hi_c = (ap_c + er_c).astype(np.float32)
+            lo_c = lo_c - (np.abs(lo_c) + np.float32(1e-30)) * np.float32(2.4e-7)
+            hi_c = hi_c + (np.abs(hi_c) + np.float32(1e-30)) * np.float32(2.4e-7)
+            ap[r0:r1] = ap_c
+            er[r0:r1] = er_c
+            lo[r0:r1] = lo_c
+            hi[r0:r1] = hi_c
+        ok = bool(np.isfinite(ap).all() and np.isfinite(er).all() and np.isfinite(lo).all() and np.isfinite(hi).all())
+        return ap, er, lo, hi, ok
+
+    def score_bounds(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return (dot_q8, err_radius, lo, hi) float32[M] covering exact FP32 W @ x."""
+        xv = self._check_x(x)
+        if not self._all_finite:
+            raise ValueError("weight matrix contains non-finite values; finite bounds unavailable")
+        if self.lib is not None:
+            F = ctypes.POINTER(ctypes.c_float)
+            I8 = ctypes.POINTER(ctypes.c_int8)
+            if self.use_vnni:
+                ok = self.lib.xl_om_bounds_vnni_g64(
+                    self._ap_buf.ctypes.data_as(F), self._err_buf.ctypes.data_as(F),
+                    self._lo_buf.ctypes.data_as(F), self._hi_buf.ctypes.data_as(F),
+                    self.wq.ctypes.data_as(I8), self.ws.ctypes.data_as(F),
+                    self.w_err_g.ctypes.data_as(F), self.w_q_gn.ctypes.data_as(F),
+                    self.w_norm.ctypes.data_as(F), self.w_err_row.ctypes.data_as(F),
+                    xv.ctypes.data_as(F), self.M, self.N,
+                )
+            else:
+                ok = self.lib.xl_om_bounds_i8f32(
+                    self._ap_buf.ctypes.data_as(F), self._err_buf.ctypes.data_as(F),
+                    self._lo_buf.ctypes.data_as(F), self._hi_buf.ctypes.data_as(F),
+                    self.wq.ctypes.data_as(I8), self.ws.ctypes.data_as(F),
+                    self.w_err_g.ctypes.data_as(F), self.w_norm.ctypes.data_as(F),
+                    self.w_err_row.ctypes.data_as(F), xv.ctypes.data_as(F),
+                    self.M, self.N, self.group,
+                )
+            if not ok:
+                raise ValueError("non-finite input or bound overflow detected")
+            return self._ap_buf.copy(), self._err_buf.copy(), self._lo_buf.copy(), self._hi_buf.copy()
+        ap, er, lo, hi, ok = self._bounds_numpy(xv)
+        if not ok:
+            raise ValueError("non-finite input or bound overflow detected")
+        return ap, er, lo, hi
+
+    def topk(self, x: np.ndarray, k: int = 5, *, strategy: str = "seed") -> OmegaResult:
+        xv = self._check_x(x)
+        k = int(k)
+        if k < 1 or k > self.M:
+            raise ValueError(f"k must be in 1..{self.M}, got {k}")
+        if strategy not in ("seed", "max_lo"):
+            raise ValueError(f"strategy must be 'seed' or 'max_lo', got {strategy!r}")
+
+        if not self._all_finite:
+            dots = self.exact_dots(xv)
+            order = np.argsort(-dots, kind="stable")[:k].astype(np.int64)
+            return OmegaResult(order, dots[order], self.M, self.M, 0.0, fallback_used=True)
+
+        if self.lib is not None and strategy == "seed" and k <= 64:
+            F = ctypes.POINTER(ctypes.c_float)
+            I8 = ctypes.POINTER(ctypes.c_int8)
+            I64 = ctypes.POINTER(ctypes.c_int64)
+            cands = ctypes.c_size_t(0)
+            if k == 1:
+                idx1 = ctypes.c_int64(0)
+                val1 = ctypes.c_float(0.0)
+                fb = self.lib.xl_om_argmax_exact(
+                    ctypes.byref(idx1), ctypes.byref(val1), ctypes.byref(cands),
+                    self.w_f32.ctypes.data_as(F), self.wq.ctypes.data_as(I8), self.ws.ctypes.data_as(F),
+                    self.w_err_g.ctypes.data_as(F), self.w_q_gn.ctypes.data_as(F),
+                    self.w_norm.ctypes.data_as(F), self.w_err_row.ctypes.data_as(F),
+                    xv.ctypes.data_as(F), self.M, self.N, self.group, int(self.use_vnni),
+                    self._ap_buf.ctypes.data_as(F), self._err_buf.ctypes.data_as(F),
+                    self._lo_buf.ctypes.data_as(F), self._hi_buf.ctypes.data_as(F),
+                )
+                idx_arr = np.array([idx1.value], dtype=np.int64)
+                val_arr = np.array([val1.value], dtype=np.float32)
+                ce = int(cands.value)
+                return OmegaResult(idx_arr, val_arr, ce, self.M, 100.0 * (1.0 - ce / float(self.M)), bool(fb))
+            out_idx = np.empty(k, dtype=np.int64)
+            out_val = np.empty(k, dtype=np.float32)
+            fb = self.lib.xl_om_topk_seed_small(
+                out_idx.ctypes.data_as(I64), out_val.ctypes.data_as(F), ctypes.byref(cands), k,
+                self.w_f32.ctypes.data_as(F), self.wq.ctypes.data_as(I8), self.ws.ctypes.data_as(F),
+                self.w_err_g.ctypes.data_as(F), self.w_q_gn.ctypes.data_as(F),
+                self.w_norm.ctypes.data_as(F), self.w_err_row.ctypes.data_as(F),
+                xv.ctypes.data_as(F), self.M, self.N, self.group, int(self.use_vnni),
+                self._ap_buf.ctypes.data_as(F), self._err_buf.ctypes.data_as(F),
+                self._lo_buf.ctypes.data_as(F), self._hi_buf.ctypes.data_as(F),
+            )
+            if fb < 0:
+                raise MemoryError("failed to allocate top-k seed buffers")
+            ce = int(cands.value)
+            return OmegaResult(out_idx, out_val, ce, self.M, 100.0 * (1.0 - ce / float(self.M)), bool(fb))
+
+        try:
+            ap, _er, lo, hi = self.score_bounds(xv)
+        except ValueError:
+            dots = self.exact_dots(xv)
+            order = np.argsort(-dots, kind="stable")[:k].astype(np.int64)
+            return OmegaResult(order, dots[order], self.M, self.M, 0.0, fallback_used=True)
+
+        if strategy == "max_lo":
+            thresh = float(np.partition(lo, self.M - k)[self.M - k])
+            cand = np.flatnonzero(hi >= thresh).astype(np.int64)
+        else:
+            if k == self.M:
+                cand = np.arange(self.M, dtype=np.int64)
+            else:
+                seeds = np.argpartition(ap, self.M - k)[self.M - k:].astype(np.int64)
+                seeds.sort()
+                s_vals = self._eval_rows(xv, seeds)
+                tau = float(np.min(s_vals))
+                in_seed = np.zeros(self.M, dtype=bool)
+                in_seed[seeds] = True
+                extra = np.flatnonzero((hi >= tau) & (~in_seed)).astype(np.int64)
+                cand = np.concatenate([seeds, extra])
+                cand.sort()
+        c_vals = self._eval_rows(xv, cand)
+        ord_k = np.argsort(-c_vals, kind="stable")[:k]
+        idx_arr = cand[ord_k]
+        val_arr = c_vals[ord_k]
+        ce = int(cand.size)
+        return OmegaResult(idx_arr, val_arr, ce, self.M, 100.0 * (1.0 - ce / float(self.M)), False)
+
+    def _eval_rows(self, xv: np.ndarray, idxs: np.ndarray) -> np.ndarray:
+        idx64 = np.ascontiguousarray(idxs, dtype=np.int64)
+        if self.lib is not None:
+            out = np.empty(idx64.size, dtype=np.float32)
+            F = ctypes.POINTER(ctypes.c_float)
+            I64 = ctypes.POINTER(ctypes.c_int64)
+            self.lib.xl_om_eval_rows_f32(
+                out.ctypes.data_as(F), self.w_f32.ctypes.data_as(F), xv.ctypes.data_as(F),
+                idx64.ctypes.data_as(I64), idx64.size, self.N,
+            )
+            return out
+        return np.ascontiguousarray(self.w_f32[idx64] @ xv, dtype=np.float32)
+
+    def argmax(self, x: np.ndarray, *, strategy: str = "seed") -> OmegaResult:
+        return self.topk(x, k=1, strategy=strategy)
+
+
 class XLQ8HModel:
     def __init__(
         self,
@@ -1368,6 +2614,7 @@ class XLQ8HModel:
         threads: int | None = None,
         fast_math: bool = False,
         use_vnni: bool | None = None,
+        omega_lm_head: bool = False,
     ) -> None:
         self.c = c
         self.weights = weights
@@ -1387,6 +2634,15 @@ class XLQ8HModel:
             if use_vnni and not host_has_avx512_vnni():
                 raise RuntimeError("use_vnni=True requested, but host/gcc lacks AVX-512 VNNI (or XL_VNNI=0)")
             self.use_vnni = bool(use_vnni)
+        self.omega_lm_head = bool(omega_lm_head)
+        if self.omega_lm_head and not self.use_vnni:
+            raise ValueError("omega_lm_head=True requires use_vnni=True (q8_group=64 + AVX-512 VNNI)")
+        self.last_omega_cands: int = 0
+        self._omega_whi: np.ndarray | None = None
+        self._omega_res_bf16: np.ndarray | None = None
+        self._omega_wq_norm: np.ndarray | None = None
+        self._omega_hi_buf: np.ndarray | None = None
+        self.omega_lm_head_nbytes: int = 0
 
         shards = (max(1, int(threads)) if threads is not None else max(1, os.cpu_count() or 1)) if self.openmp else 0
         src = xl_source_q8h(c, group=self.group, parallel_shards=shards)
@@ -1424,6 +2680,48 @@ class XLQ8HModel:
                 shutil.rmtree(self._tmp, ignore_errors=True)
                 self._tmp = ""
                 raise RuntimeError(f"failed to wire VNNI kernels (n_mv={n_mv}, n_mm={n_mm})")
+            if self.omega_lm_head:
+                lm_q = int(self.off["LM"])
+                lm_s = int(self.off["LM_S"])
+                c_src += f"""
+void xl_q8h_pack_lm_split4(
+    uint8_t *whi_out, uint16_t *res_g_bf16_out, float *w_q_norm_out,
+    const int8_t *wq, const float *ws) {{
+    xl_q8h_pack_split4_g64(whi_out, res_g_bf16_out, w_q_norm_out, wq + (size_t){lm_q}, ws + (size_t){lm_s}, (size_t){c.V}, (size_t){c.D});
+}}
+
+size_t xl_q8h_lm_split4_argmax(
+    const uint8_t *whi, const int8_t *wq, const float *ws,
+    const uint16_t *res_g_bf16, const float *w_q_norm,
+    const float *hn_rot, float *hi_buf, size_t *out_cands) {{
+    return xl_q8h_vnni_split4_argmax_g64(whi, wq + (size_t){lm_q}, ws + (size_t){lm_s}, res_g_bf16, w_q_norm, hn_rot, (size_t){c.V}, (size_t){c.D}, hi_buf, out_cands);
+}}
+
+void xl_generate_greedy_omega(
+    size_t *out_toks, float *hn_out, size_t seed_tok, size_t start_pos, size_t ngen,
+    int8_t *wq, float *ws, float *wf, float *kc, float *vc, float *cc,
+    const uint8_t *whi, const uint16_t *res_g_bf16, const float *w_q_norm,
+    float *hi_buf, size_t *last_cands) {{
+    size_t tb[1], pb[1];
+    size_t cur = seed_tok;
+    size_t cands = 0;
+    for (size_t step = 0; step < ngen; ++step) {{
+        if (step == 0) {{
+            out_toks[0] = cur;
+        }} else {{
+            tb[0] = cur;
+            pb[0] = start_pos + step - 1;
+            xl_forward_hidden(hn_out, tb, pb, wq, ws, wf, kc, vc, cc);
+            float hn_rot[{c.D}];
+            for (size_t d = 0; d < (size_t){c.D}; ++d) hn_rot[d] = hn_out[d];
+            xl_fwht_vec__gen_N{c.D}(hn_rot);
+            cur = xl_q8h_vnni_split4_argmax_g64(whi, wq + (size_t){lm_q}, ws + (size_t){lm_s}, res_g_bf16, w_q_norm, hn_rot, (size_t){c.V}, (size_t){c.D}, hi_buf, &cands);
+            out_toks[step] = cur;
+        }}
+    }}
+    if (last_cands) *last_cands = cands;
+}}
+"""
 
         c_path = os.path.join(self._tmp, "model.c")
         Path(c_path).write_text(c_src, encoding="utf-8")
@@ -1471,6 +2769,33 @@ class XLQ8HModel:
         self._out_toks = np.zeros(c.SMAX, np.uintp)
         if self.openmp and threads is not None:
             self.set_threads(int(threads))
+
+        if self.omega_lm_head:
+            U8 = ctypes.POINTER(ctypes.c_uint8)
+            U16 = ctypes.POINTER(ctypes.c_uint16)
+            SZP = ctypes.POINTER(ctypes.c_size_t)
+            self.lib.xl_q8h_pack_lm_split4.argtypes = [U8, U16, F, I8, F]
+            self.lib.xl_q8h_pack_lm_split4.restype = None
+            self.lib.xl_q8h_lm_split4_argmax.argtypes = [U8, I8, F, U16, F, F, F, SZP]
+            self.lib.xl_q8h_lm_split4_argmax.restype = SZ
+            self.lib.xl_generate_greedy_omega.argtypes = [U, F, SZ, SZ, SZ, I8, F, F, F, F, F, U8, U16, F, F, SZP]
+            self.lib.xl_generate_greedy_omega.restype = None
+
+            ng_d = c.D // self.group
+            self._omega_whi = np.empty((c.V, c.D // 2), dtype=np.uint8)
+            self._omega_res_bf16 = np.empty((c.V, ng_d), dtype=np.uint16)
+            self._omega_wq_norm = np.empty(c.V, dtype=np.float32)
+            self._omega_hi_buf = np.empty(c.V, dtype=np.float32)
+            self.lib.xl_q8h_pack_lm_split4(
+                self._omega_whi.ctypes.data_as(U8),
+                self._omega_res_bf16.ctypes.data_as(U16),
+                self._omega_wq_norm.ctypes.data_as(F),
+                self.weights.wq.ctypes.data_as(I8),
+                self.weights.ws.ctypes.data_as(F),
+            )
+            self.omega_lm_head_nbytes = int(
+                self._omega_whi.nbytes + self._omega_res_bf16.nbytes + self._omega_wq_norm.nbytes
+            )
 
     def _ensure_prefill_ws(self) -> tuple[np.ndarray, ...]:
         if self._ws is None:
@@ -1577,24 +2902,71 @@ class XLQ8HModel:
             out = self.step(t, start_pos + i)
         return out
 
+    def lm_head_split4_argmax(self, hn_rot: np.ndarray) -> tuple[int, int]:
+        """Return exact (argmax_idx, cands_eval) for Q8H-VNNI LM head using Split-4bit pruning."""
+        if not self.omega_lm_head:
+            raise RuntimeError("lm_head_split4_argmax requires omega_lm_head=True")
+        x = np.ascontiguousarray(hn_rot, dtype=np.float32)
+        if x.shape != (self.c.D,):
+            raise ValueError(f"expected hn_rot shape ({self.c.D},), got {x.shape}")
+        F = ctypes.POINTER(ctypes.c_float)
+        I8 = ctypes.POINTER(ctypes.c_int8)
+        U8 = ctypes.POINTER(ctypes.c_uint8)
+        U16 = ctypes.POINTER(ctypes.c_uint16)
+        cands = ctypes.c_size_t(0)
+        idx = int(self.lib.xl_q8h_lm_split4_argmax(
+            self._omega_whi.ctypes.data_as(U8),
+            self.weights.wq.ctypes.data_as(I8),
+            self.weights.ws.ctypes.data_as(F),
+            self._omega_res_bf16.ctypes.data_as(U16),
+            self._omega_wq_norm.ctypes.data_as(F),
+            x.ctypes.data_as(F),
+            self._omega_hi_buf.ctypes.data_as(F),
+            ctypes.byref(cands),
+        ))
+        self.last_omega_cands = int(cands.value)
+        return idx, self.last_omega_cands
+
     def generate_greedy(self, seed_tok: int, start_pos: int, ngen: int) -> list[int]:
         if ngen <= 0:
             return []
         if ngen <= self.c.SMAX and (ngen == 1 or start_pos + ngen - 1 <= self.c.SMAX):
             F = ctypes.POINTER(ctypes.c_float)
             U = ctypes.POINTER(ctypes.c_size_t)
-            self.lib.xl_generate_greedy(
-                self._out_toks.ctypes.data_as(U),
-                self.logits.ctypes.data_as(F),
-                self.hn.ctypes.data_as(F),
-                int(seed_tok),
-                int(start_pos),
-                int(ngen),
-                *self._w_ptrs(),
-                self.kc.ctypes.data_as(F),
-                self.vc.ctypes.data_as(F),
-                self.cc.ctypes.data_as(F),
-            )
+            if self.omega_lm_head:
+                U8 = ctypes.POINTER(ctypes.c_uint8)
+                U16 = ctypes.POINTER(ctypes.c_uint16)
+                cands = ctypes.c_size_t(0)
+                self.lib.xl_generate_greedy_omega(
+                    self._out_toks.ctypes.data_as(U),
+                    self.hn.ctypes.data_as(F),
+                    int(seed_tok),
+                    int(start_pos),
+                    int(ngen),
+                    *self._w_ptrs(),
+                    self.kc.ctypes.data_as(F),
+                    self.vc.ctypes.data_as(F),
+                    self.cc.ctypes.data_as(F),
+                    self._omega_whi.ctypes.data_as(U8),
+                    self._omega_res_bf16.ctypes.data_as(U16),
+                    self._omega_wq_norm.ctypes.data_as(F),
+                    self._omega_hi_buf.ctypes.data_as(F),
+                    ctypes.byref(cands),
+                )
+                self.last_omega_cands = int(cands.value)
+            else:
+                self.lib.xl_generate_greedy(
+                    self._out_toks.ctypes.data_as(U),
+                    self.logits.ctypes.data_as(F),
+                    self.hn.ctypes.data_as(F),
+                    int(seed_tok),
+                    int(start_pos),
+                    int(ngen),
+                    *self._w_ptrs(),
+                    self.kc.ctypes.data_as(F),
+                    self.vc.ctypes.data_as(F),
+                    self.cc.ctypes.data_as(F),
+                )
             return [int(self._out_toks[i]) for i in range(ngen)]
         out = [int(seed_tok)]
         for step in range(ngen - 1):
