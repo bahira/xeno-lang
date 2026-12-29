@@ -4,6 +4,20 @@ All notable changes to XL (Xeno-AI Language) are recorded here.
 Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Native `@parallel_det` OpenMP (`--openmp`/`--threads`, `XLModel.set_threads`/`close`) and native `u16` BF16 weight mode (`--dtype bf16`, AVX-512 `_mm512_cvtepu16_epi32` unpack with `f32` activations/KV-cache and bounded-RAM chunked RNE `f32_to_bf16_u16` packer) in `notebooks/models_xl.py`.
+- `forward_hidden()` factoring in `notebooks/models_xl.py` so `prefill_tokens()` computes the LM head only once after the prompt loop (`-21.1%` 5-token prefill latency on `Qwen/Qwen2.5-0.5B-Instruct`).
+- Unit tests in `tests/test_models_xl_parity.py` (`pytest.importorskip("numpy")`) covering tied-weight detection, prefill LM-head skip, OpenMP `1T == 4T` bit-exact parity, BF16 attention/conv parity, `repetition_penalty=1.0`, and chunked BF16 RNE/NaN/inf/overflow edge cases.
+
+### Fixed
+- `hf_run()` in `notebooks/models_xl.py` now passes `repetition_penalty=1.0` to `hf.generate(..., do_sample=False)`, preventing `generation_config.json` defaults (e.g., `1.1` in `Qwen/Qwen2.5-0.5B-Instruct`) from breaking greedy parity.
+- `config_from_state_dict()` in `notebooks/models_xl.py` now checks `_tensors_tied()` when `lm_head.weight` is present in `state_dict` under `transformers 5.x`, saving `519.3 MiB` on `Qwen/Qwen2.5-0.5B-Instruct` (`2403.9 -> 1884.6 MiB` FP32, `942.3 MiB` BF16).
+
+### Verified
+- `Qwen/Qwen2.5-0.5B-Instruct` on 4-core Intel Xeon Platinum 8581C (CPU-only, `torch 2.16.0+cpu`, `transformers 5.27.1`): `XL BF16 4T` hits **`27.23 ms/tok` (`36.72 tok/s`)** (`1.83x` PyTorch BF16 4T, `2.17x` PyTorch FP32 4T, `6.63x` PyTorch FP32 1T, `942.3 MiB`, `cos=1.000000000`, `13/13` greedy tokens exact, `max |xl - hf| = 2.098e-05`).
+
 ## [2.1.0] - 2026-12-28
 
 ### Added
