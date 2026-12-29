@@ -219,3 +219,101 @@ def test_f32_to_bf16_u16_chunked_and_edge_cases():
     got_empty = models_xl.f32_to_bf16_u16(empty, chunk=7)
     assert got_empty.shape == (0, 4)
     assert got_empty.dtype == np.uint16
+
+
+@pytest.mark.parametrize(
+    "cfg,toks,dtype",
+    [
+        (models_xl.Config(name="bat-attn", SMAX=16), [3, 1, 4, 2, 5], "f32"),
+        (models_xl.Config(name="bat-attn-bf16", SMAX=16), [3, 1, 4, 2, 5, 7, 0, 6, 2], "bf16"),
+        (
+            models_xl.Config(
+                name="bat-odd-m-smax",
+                D=12, NH=2, NKV=1, HD=6, FF=19, V=11, NL=2, SMAX=10, bias=True,
+            ),
+            [1, 3, 5, 7, 2, 4, 6, 8, 9],
+            "f32",
+        ),
+        (
+            models_xl.Config(
+                name="bat-odd-bf16",
+                D=12, NH=2, NKV=1, HD=6, FF=19, V=11, NL=2, SMAX=10, bias=False, tied=True,
+            ),
+            [1, 3, 5, 7, 2, 4, 6, 8, 9],
+            "bf16",
+        ),
+        (
+            models_xl.Config(
+                name="bat-lfm2",
+                NL=4,
+                layer_types=("conv", "attn", "conv", "attn"),
+                conv_k=3,
+                conv_bias=True,
+                qk_norm=True,
+                SMAX=16,
+            ),
+            [3, 0, 6, 2, 4, 1, 7],
+            "bf16",
+        ),
+    ],
+)
+def test_prefill_batched_parity_and_odd_shapes(cfg: models_xl.Config, toks: list[int], dtype: str):
+    w_f32 = models_xl.random_weights(cfg, seed=29)
+    w_xl = models_xl.f32_to_bf16_u16(w_f32) if dtype == "bf16" else w_f32
+    w_ref = models_xl.bf16_u16_to_f32(w_xl) if dtype == "bf16" else w_f32
+
+    xl_1t = models_xl.XLModel(cfg, w_xl, dtype=dtype, openmp=False)
+    xl_4t = models_xl.XLModel(cfg, w_xl, dtype=dtype, openmp=True, threads=4)
+    xl_seq = models_xl.XLModel(cfg, w_xl, dtype=dtype, openmp=False)
+    try:
+        c_src = Path(os.path.join(xl_4t._tmp, "model.c")).read_text(encoding="utf-8")
+        assert "void xl_prefill_batched(" in c_src
+        mm_bodies = list(
+            re.finditer(
+                r"static inline void xl_mm_batch__\w+\([^)]*\)\s*\{(.*?)\n\}",
+                c_src,
+                flags=re.DOTALL,
+            )
+        )
+        assert mm_bodies
+        assert all("#pragma omp parallel for" in mm.group(1) for mm in mm_bodies)
+
+        lg_b1 = xl_1t.prefill(toks, batched=True)
+        lg_b4 = xl_4t.prefill(toks, batched=True)
+        lg_nb = xl_seq.prefill(toks, batched=False)
+
+        assert np.array_equal(lg_b1, lg_b4)
+        np.testing.assert_allclose(lg_b1, lg_nb, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(xl_1t.kc, xl_seq.kc, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(xl_1t.vc, xl_seq.vc, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(xl_1t.cc, xl_seq.cc, rtol=1e-6, atol=1e-6)
+
+        # Incremental chunked prefill (start_pos > 0) matches single-shot prefill.
+        split = max(2, len(toks) // 2)
+        xl_b4_inc_kc = xl_4t.kc.copy()
+        xl_4t.kc.fill(0.0)
+        xl_4t.vc.fill(0.0)
+        xl_4t.cc.fill(0.0)
+        _ = xl_4t.prefill(toks[:split], start_pos=0, batched=True)
+        lg_inc = xl_4t.prefill(toks[split:], start_pos=split, batched=True)
+        np.testing.assert_allclose(lg_inc, lg_b1, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(xl_4t.kc, xl_b4_inc_kc, rtol=1e-6, atol=1e-6)
+
+        # Compare against float64 reference.
+        kc = np.zeros_like(xl_1t.kc, dtype=np.float64)
+        vc = np.zeros_like(xl_1t.vc, dtype=np.float64)
+        cc = np.zeros_like(xl_1t.cc, dtype=np.float64)
+        ref = None
+        for pos, tk in enumerate(toks):
+            ref = models_xl.reference_step(cfg, w_ref, kc, vc, cc, tk, pos)
+        assert float(np.abs(lg_b1 - ref).max()) < 1e-4
+
+        # Follow-up greedy decode after batched prefill matches sequential prefill.
+        if len(toks) < cfg.SMAX:
+            g_b = xl_1t.generate_greedy(int(lg_b1.argmax()), len(toks), min(3, cfg.SMAX - len(toks) + 1))
+            g_s = xl_seq.generate_greedy(int(lg_nb.argmax()), len(toks), min(3, cfg.SMAX - len(toks) + 1))
+            assert g_b == g_s
+    finally:
+        xl_1t.close()
+        xl_4t.close()
+        xl_seq.close()

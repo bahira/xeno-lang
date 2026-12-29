@@ -270,7 +270,7 @@ Modular `xlc_core/` refactor + thin `xlc.py` façade, dynamic shapes (`f32[n]`, 
 | C sanitizers (`-std=c11 -O2 -Wall -Wextra -Werror`) | `test_runtime.c`, `test_v04_bucket_xpv4.c`, `test_plato.c` PASS (GCC ASan+UBSan & Clang, **no `-Wno-parentheses-equality`**) |
 | Header macro-hygiene (`xl_runtime.h`) | PASS GCC (`-DA,-DB,-DC,-DD,-DK,-DQ,-DU,-DW`) & Clang (`-DC,-DD,-DK,-DQ,-DU,-DW`) |
 | Wheel (`xl_lang-2.1.0-py3-none-any.whl`) + isolated venv | `xlc info` (`2.1.0`), `xlc build --target python`, `--target js` (`imports: 0`, Node `loadModule`), `xlc run`, `xlc fmt`, `xlc bench`, `xlc.jit` |
-| `notebooks/models_xl.py` (`Qwen/Qwen2.5-0.5B-Instruct`, 4-core Xeon Platinum 8581C) | `XL BF16 4T`: **`27.23 ms/tok` (`36.72 tok/s`)**, **`1.83x`** vs PyTorch BF16 4T, **`2.17x`** vs PyTorch FP32 4T, `942.3 MiB`, `cos=1.000000000`, `13/13` greedy match (`max \|xl-hf\| = 2.098e-05`) |
+| `notebooks/models_xl.py` (`Qwen/Qwen2.5-0.5B-Instruct`, 4-vCPU Xeon Platinum 8581C, `ROUNDS=3`) | `XL BF16 4T` (batched `4×6` + `silu_tpose_batch` + `attention_batch`): decode **`29.82 ms/tok`** (`33.53 tok/s`, C-loop `28.92 ms/tok`, **`1.47x`** vs PT BF16 4T, **`1.82x`** vs PT FP32 4T); prefill **`70.34`** (`P=5`, `1.04x` PT BF16 / `1.36x` PT FP32), **`153.27`** (`P=32`), **`215.60`** (`P=64`, **`1.33x`** PT BF16), **`409.02 ms`** (`P=128`, **`1.05x`** PT BF16 / `0.87x` PT FP32; `XL FP32 4T` `65.85`/`86.66`/`140.02 ms` at `P=5/16/32`), `942.3 MiB`, `cos=1.000000000`, `13/13` greedy match (`max \|xl-hf\| = 2.289e-05` `P=5`, `3.147e-05` `P=128`) |
 
 ## `v1.8.0` Max-Perf Activation & Pure-XL Batch Loops
 

@@ -7,16 +7,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 ## [Unreleased]
 
 ### Added
+- Pure-XL Order-B tiled batched prefill (`xl_prefill_batched`, `XLModel.prefill(..., batched=True)`) in `notebooks/models_xl.py`: `MR=4 × TB=6` `mm_batch` (`_smax_pad` breaks power-of-2 4K-aliasing strides, e.g. `128 -> 132`, single weight pass across prompt blocks, lazy heap workspace with zero C-stack growth), `@parallel_det` `silu_tpose_batch` (`16×16` unit-stride AVX-512 `xl_vsilu_fast_512` transpose), `@parallel_det` `attention_batch`, hoisted RoPE `inv_freq`, and unit-stride `t`-outer/`d`-inner `vc` accumulation with `exp_fast`/`inv_sum` in `attention()`. Existing `xl_forward`, `xl_prefill_tokens`, and `xl_generate_greedy` ABIs stay unchanged.
+- `MR`-row register-blocked `matvec` (`MR=2` BF16, `MR=4` FP32 with exact remainder tail) and SIMD `swiglu_fast` in `MLP_LAYER` for faster `batch=1` decode (`XL FP32 4T`: `52.52 -> 36.33 ms/tok`, `-30.8%`).
 - Native `@parallel_det` OpenMP (`--openmp`/`--threads`, `XLModel.set_threads`/`close`) and native `u16` BF16 weight mode (`--dtype bf16`, AVX-512 `_mm512_cvtepu16_epi32` unpack with `f32` activations/KV-cache and bounded-RAM chunked RNE `f32_to_bf16_u16` packer) in `notebooks/models_xl.py`.
 - `forward_hidden()` factoring in `notebooks/models_xl.py` so `prefill_tokens()` computes the LM head only once after the prompt loop (`-21.1%` 5-token prefill latency on `Qwen/Qwen2.5-0.5B-Instruct`).
-- Unit tests in `tests/test_models_xl_parity.py` (`pytest.importorskip("numpy")`) covering tied-weight detection, prefill LM-head skip, OpenMP `1T == 4T` bit-exact parity, BF16 attention/conv parity, `repetition_penalty=1.0`, and chunked BF16 RNE/NaN/inf/overflow edge cases.
+- Unit tests in `tests/test_models_xl_parity.py` (`pytest.importorskip("numpy")`) covering tied-weight detection, prefill LM-head skip, OpenMP `1T == 4T` bit-exact parity, BF16 attention/conv parity, `repetition_penalty=1.0`, chunked BF16 RNE/NaN/inf/overflow edge cases, and `test_prefill_batched_parity_and_odd_shapes` (5 cases: `f32`/`bf16`, odd `D=12, FF=19, V=11, SMAX=10`, tied no-bias, hybrid `LFM2` conv+attn+`qk_norm`, `start_pos > 0`, strict `#pragma omp parallel for` inside every `xl_mm_batch__*`).
 
 ### Fixed
 - `hf_run()` in `notebooks/models_xl.py` now passes `repetition_penalty=1.0` to `hf.generate(..., do_sample=False)`, preventing `generation_config.json` defaults (e.g., `1.1` in `Qwen/Qwen2.5-0.5B-Instruct`) from breaking greedy parity.
 - `config_from_state_dict()` in `notebooks/models_xl.py` now checks `_tensors_tied()` when `lm_head.weight` is present in `state_dict` under `transformers 5.x`, saving `519.3 MiB` on `Qwen/Qwen2.5-0.5B-Instruct` (`2403.9 -> 1884.6 MiB` FP32, `942.3 MiB` BF16).
 
 ### Verified
-- `Qwen/Qwen2.5-0.5B-Instruct` on 4-core Intel Xeon Platinum 8581C (CPU-only, `torch 2.16.0+cpu`, `transformers 5.27.1`): `XL BF16 4T` hits **`27.23 ms/tok` (`36.72 tok/s`)** (`1.83x` PyTorch BF16 4T, `2.17x` PyTorch FP32 4T, `6.63x` PyTorch FP32 1T, `942.3 MiB`, `cos=1.000000000`, `13/13` greedy tokens exact, `max |xl - hf| = 2.098e-05`).
+- `Qwen/Qwen2.5-0.5B-Instruct` on 4-vCPU Intel Xeon Platinum 8581C (CPU-only, `torch 2.16.0+cpu`, `transformers 5.27.1`, `ROUNDS=3` median, `cos=1.000000000`, `13/13` greedy exact, `max |xl - hf| = 2.289e-05` at `P=5` / `3.147e-05` at `P=128`, vs PyTorch BF16 `max|d|=4.203e-01`, `cos=0.999733250`, `greedy13=False`):
+  - Prefill (`XL BF16 4T` batched vs `PT BF16 4T` / `PT FP32 4T`): `P=5`: `70.34 ms` (`1.04x` / `1.36x`, `seq_P5=117.18 ms`), `P=16`: `119.64 ms` (`0.85x` / `0.94x`; noisy spike vs `80.34 ms` pre-hoist; `XL FP32 4T`: `86.66 ms` = `1.29x` `PT FP32 4T`), `P=32`: `153.27 ms` (`1.01x` / `0.93x`), `P=64`: `215.60 ms` (`1.33x` / `0.91x`), `P=128`: `409.02 ms` (`1.05x` / `0.87x`; `XL FP32 4T`: `428.95 ms` vs `PT FP32 4T` `354.70 ms`, `0.83x`). `XL FP32 1T` beats `PT FP32 1T` across all `P=5..128` (`1.83x`..`1.06x`).
+  - Decode (`batch=1`, 12 steps): `XL BF16 4T`: **`29.82 ms/tok` (`33.53 tok/s`, C-loop `28.92 ms/tok` = `34.57 tok/s`)** (`1.47x` PyTorch BF16 4T `43.91 ms`, `1.82x` PyTorch FP32 4T `54.17 ms`, `942.3 MiB`); `XL FP32 4T`: **`36.33 ms/tok` (`27.52 tok/s`)** (`1.49x` PyTorch FP32 4T).
 
 ## [2.1.0] - 2026-12-28
 
