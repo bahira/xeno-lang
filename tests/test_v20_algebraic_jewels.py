@@ -256,8 +256,46 @@ def test_kulisch92_kulisch32_welford_rbf_and_hist_lse():
                 "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
                 "const ex = instance.exports;\n"
                 "const uc = ex.xl_rbf_cut(1e-4);\n"
-                "console.log(ex.xl_rbf_keep(0.5, uc), ex.xl_rbf_keep(6.0, uc));\n"
+                "const mem = ex.memory;\n"
+                "const codesPtr = 1024, lutPtr = 2048;\n"
+                "new Uint8Array(mem.buffer, codesPtr, 4).set([0, 1, 2, 0]);\n"
+                "const lut = new Float32Array(mem.buffer, lutPtr, 256);\n"
+                "lut.set([0.0, 1.0, 2.0]);\n"
+                "const l0 = ex.xl_h_lse(codesPtr, 0, lutPtr, 1.0);\n"
+                "lut[1] = NaN;\n"
+                "const ln = ex.xl_h_lse(codesPtr, 4, lutPtr, 1.0);\n"
+                "lut[1] = Infinity;\n"
+                "const lp = ex.xl_h_lse(codesPtr, 4, lutPtr, 1.0);\n"
+                "lut[0] = -Infinity; lut[1] = -Infinity; lut[2] = -Infinity;\n"
+                "const lm = ex.xl_h_lse(codesPtr, 4, lutPtr, 1.0);\n"
+                "lut[0] = 0.0; lut[1] = 1.0; lut[2] = 2.0;\n"
+                "const lv = ex.xl_h_lse(codesPtr, 4, lutPtr, 1.0);\n"
+                "const ref = Math.log(2 + Math.exp(1) + Math.exp(2));\n"
+                "console.log(ex.xl_rbf_keep(0.5, uc), ex.xl_rbf_keep(6.0, uc), "
+                "l0 === -Infinity, Number.isNaN(ln), lp === Infinity, lm === -Infinity, "
+                "Math.abs(lv - ref) < 1e-11);\n"
             )
             nr = subprocess.run(["node", "--input-type=module", "-e", js], capture_output=True, text=True)
             assert nr.returncode == 0, nr.stderr
-            assert nr.stdout.strip() == "1 0"
+            assert nr.stdout.strip() == "1 0 true true true true true", nr.stdout.strip()
+            # Check generated WASM preamble directly for NULL pointer & special-value guards
+            from xlc_core.codegen_c import WASM_PREAMBLE
+            w_test = Path(td) / "test_wasm_hlse_null.c"
+            w_exe = Path(td) / "test_wasm_hlse_null"
+            w_test.write_text(
+                "#include <stddef.h>\n#include <stdint.h>\n#include <assert.h>\n#include <math.h>\n"
+                + "\n".join(WASM_PREAMBLE)
+                + "\nint main(void) { float lut[256] = {0}; uint8_t c[4] = {0}; "
+                "assert(isinf(xl_hist_logsumexp_u8(NULL, 4, lut, 1.0)) && xl_hist_logsumexp_u8(NULL, 4, lut, 1.0) < 0); "
+                "assert(isinf(xl_hist_logsumexp_u8(c, 4, NULL, 1.0)) && xl_hist_logsumexp_u8(c, 4, NULL, 1.0) < 0); "
+                "assert(isinf(xl_hist_logsumexp_u8(c, 0, lut, 1.0)) && xl_hist_logsumexp_u8(c, 0, lut, 1.0) < 0); "
+                "lut[0] = NAN; assert(isnan(xl_hist_logsumexp_u8(c, 4, lut, 1.0))); "
+                "lut[0] = INFINITY; assert(isinf(xl_hist_logsumexp_u8(c, 4, lut, 1.0)) && xl_hist_logsumexp_u8(c, 4, lut, 1.0) > 0); "
+                "lut[0] = -INFINITY; assert(isinf(xl_hist_logsumexp_u8(c, 4, lut, 1.0)) && xl_hist_logsumexp_u8(c, 4, lut, 1.0) < 0); "
+                "return 0; }\n",
+                encoding="utf-8",
+            )
+            cr = subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(w_test), "-o", str(w_exe), "-lm"], capture_output=True, text=True)
+            assert cr.returncode == 0, cr.stderr
+            rr = subprocess.run([str(w_exe)], capture_output=True, text=True)
+            assert rr.returncode == 0, rr.stderr

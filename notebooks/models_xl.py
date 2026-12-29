@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -1269,12 +1270,16 @@ def hf_run(
     dtype: str = "f32",
     openmp: bool = False,
     threads: int | None = None,
-    q8_group: int = 64,
+    q8_group: int | None = None,
     q8_cache: str | None = None,
     no_vnni: bool = False,
+    omega_lm_head: bool = False,
 ) -> int:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if omega_lm_head and dtype != "q8h":
+        raise ValueError("omega_lm_head=True requires dtype='q8h'")
 
     tok = AutoTokenizer.from_pretrained(model_id)
     try:
@@ -1293,18 +1298,26 @@ def hf_run(
         import models_xl_q8h
         if q8_cache and Path(q8_cache).is_file():
             qw = models_xl_q8h.load_q8h(q8_cache, c)
+            if q8_group is not None and qw.group != q8_group:
+                raise ValueError(
+                    f"q8h cache group mismatch in {q8_cache}: cache has group={qw.group}, "
+                    f"requested q8_group={q8_group}"
+                )
             print(f"  loaded q8h cache: {q8_cache} ({qw.nbytes / 1024**2:.1f} MiB)")
         else:
+            eff_group = 64 if q8_group is None else q8_group
             w_f32 = hf_weights(c, sd, dtype="f32")
-            qw = models_xl_q8h.f32_to_q8h(c, w_f32, group=q8_group)
+            qw = models_xl_q8h.f32_to_q8h(c, w_f32, group=eff_group)
             del w_f32
             if q8_cache:
                 models_xl_q8h.save_q8h(q8_cache, c, qw)
                 print(f"  saved q8h cache: {q8_cache} ({qw.nbytes / 1024**2:.1f} MiB)")
         xl = models_xl_q8h.XLQ8HModel(
-            c, qw, openmp=openmp, threads=threads, use_vnni=False if no_vnni else None,
+            c, qw, openmp=openmp, threads=threads,
+            use_vnni=False if no_vnni else None,
+            omega_lm_head=omega_lm_head,
         )
-        print(f"  q8h vnni={xl.use_vnni}, group={xl.group}")
+        print(f"  q8h vnni={xl.use_vnni}, group={xl.group}, omega_lm_head={xl.omega_lm_head}")
     else:
         w = hf_weights(c, sd, dtype=dtype)
         xl = XLModel(c, w, dtype=dtype, openmp=openmp, threads=threads)
@@ -1381,12 +1394,15 @@ def main() -> int:
     ap.add_argument("--hf-tiny", action="store_true", help="tiny random Lfm2 vs transformers, no download")
     ap.add_argument("--gen", type=int, default=5)
     ap.add_argument("--dtype", choices=("f32", "bf16", "q8h"), default="f32")
-    ap.add_argument("--q8-group", type=int, default=64)
+    ap.add_argument("--q8-group", type=int, default=None, help="Q8H group size (default: 64 when packing, verified when loading --q8-cache)")
     ap.add_argument("--q8-cache", default=None, help="path to .q8h SHA-256 verified weight cache")
     ap.add_argument("--no-vnni", action="store_true", help="disable AVX-512 VNNI dispatch in q8h mode")
+    ap.add_argument("--omega-lm-head", action="store_true", help="enable opt-in Split-4bit Q8H-VNNI LM-head pruning (+13.9%% RAM)")
     ap.add_argument("--openmp", action="store_true")
     ap.add_argument("--threads", type=int, default=None)
     args = ap.parse_args()
+    if args.omega_lm_head and args.dtype != "q8h":
+        ap.error("--omega-lm-head requires --dtype q8h")
     if args.hf_tiny:
         return hf_tiny()
     if args.hf:
@@ -1394,6 +1410,7 @@ def main() -> int:
             args.hf, args.gen, dtype=args.dtype, openmp=args.openmp,
             threads=args.threads, q8_group=args.q8_group,
             q8_cache=args.q8_cache, no_vnni=args.no_vnni,
+            omega_lm_head=args.omega_lm_head,
         )
     if args.dtype == "q8h":
         ap.error("--dtype q8h is supported with --hf or via notebooks/models_xl_q8h.py")

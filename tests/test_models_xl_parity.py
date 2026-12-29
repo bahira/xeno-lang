@@ -531,3 +531,41 @@ def test_q8h_cache_roundtrip_and_tamper(tmp_path: Path):
     with pytest.raises(ValueError):
         models_xl_q8h.load_q8h(p_short, c)
 
+
+def test_models_xl_cli_omega_and_group_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+    import types
+    import models_xl_q8h
+
+    # --omega-lm-head without --dtype q8h fails fast via argparse.
+    r = subprocess.run(
+        [sys.executable, str(Path(models_xl.__file__)), "--omega-lm-head"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 2
+    assert "--omega-lm-head requires --dtype q8h" in r.stderr
+
+    # hf_run rejects omega_lm_head=True when dtype != "q8h" before touching HF.
+    fake_torch = types.SimpleNamespace(float32="f32")
+    fake_tf = types.SimpleNamespace(AutoModelForCausalLM=None, AutoTokenizer=None)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    with pytest.raises(ValueError, match="requires dtype='q8h'"):
+        models_xl.hf_run("unused", dtype="f32", omega_lm_head=True)
+
+    # hf_run rejects explicit q8_group differing from .q8h cache group.
+    c = models_xl.Config(name="grp-check", D=64, NH=4, NKV=2, HD=16, FF=128, V=35, NL=2, SMAX=16)
+    qw = models_xl_q8h.f32_to_q8h(c, models_xl.random_weights(c, seed=11), group=64)
+    cache_path = tmp_path / "g64.q8h"
+    models_xl_q8h.save_q8h(cache_path, c, qw)
+
+    class _FakeHF:
+        def eval(self): return self
+        def state_dict(self): return {}
+
+    monkeypatch.setattr(models_xl, "config_from_hf", lambda _hf: models_xl.Config(**vars(c)))
+    monkeypatch.setattr(models_xl, "config_from_state_dict", lambda cfg, _sd: cfg)
+    fake_tf.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda _id: object())
+    fake_tf.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=lambda _id, **_kw: _FakeHF())
+    with pytest.raises(ValueError, match="cache group mismatch"):
+        models_xl.hf_run("fake", dtype="q8h", q8_group=128, q8_cache=str(cache_path))
