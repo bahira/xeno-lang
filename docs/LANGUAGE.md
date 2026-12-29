@@ -1,4 +1,4 @@
-# XL v2.1.0 - Xeno-AI Language reference
+# XL v2.2.0 - Xeno-AI Language reference
 
 XL is a statically and dynamically shaped, fast-math array language that compiles to C99 (with AVX-512F/AVX2/NEON SIMD), freestanding 0-import WASM32 SIMD128, CUDA, and WGSL.
 Everything is a scalar, a flat row-major array, a fixed-size record, or an

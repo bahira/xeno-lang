@@ -1160,7 +1160,7 @@ def _find_key(d, key):
 
 def config_from_hf(m) -> Config:
     h = m.config
-    SUPPORTED = {"qwen2", "llama", "lfm2"}
+    SUPPORTED = {"qwen2", "qwen3", "llama", "lfm2"}
     mt = getattr(h, "model_type", "?")
     if mt not in SUPPORTED:
         raise SystemExit(
@@ -1173,16 +1173,23 @@ def config_from_hf(m) -> Config:
     D = h.hidden_size
     NH = h.num_attention_heads
     NKV = getattr(h, "num_key_value_heads", NH) or NH
+    HD = getattr(h, "head_dim", D // NH) or D // NH
+    if D != NH * HD:
+        raise SystemExit(
+            f"architecture {mt!r} has D={D} != NH*HD={NH}*{HD}={NH * HD}; "
+            f"this decoder template currently requires hidden_size == num_attention_heads * head_dim.")
     c = Config(
         name=m.config.name_or_path if hasattr(m.config, "name_or_path") else "hf",
-        D=D, NH=NH, NKV=NKV, HD=getattr(h, "head_dim", D // NH) or D // NH,
+        D=D, NH=NH, NKV=NKV, HD=HD,
         FF=h.intermediate_size, V=h.vocab_size, NL=h.num_hidden_layers,
         SMAX=64, theta=float(theta) if theta else 10000.0,
         bias=False,  # corrected from the state dict in hf_run
         tied=bool(_find_key(raw, "tie_word_embeddings") or False),
         eps=float(getattr(h, "norm_eps", None) or getattr(h, "rms_norm_eps", 1e-6)),
     )
-    if mt == "lfm2":
+    if mt == "qwen3":
+        c.qk_norm = True
+    elif mt == "lfm2":
         lt = getattr(h, "layer_types", None) or ()
         c.layer_types = tuple("attn" if t == "full_attention" else "conv" for t in lt)
         c.conv_k = int(getattr(h, "conv_L_cache", 3) or 3)
@@ -1200,8 +1207,10 @@ def config_from_state_dict(c: Config, sd: dict) -> Config:
         c.tied = _tensors_tied(sd["lm_head.weight"], sd["model.embed_tokens.weight"])
     else:
         c.tied = False
+    c.qk_norm = any(
+        k.endswith(("self_attn.q_layernorm.weight", "self_attn.q_norm.weight")) for k in sd
+    )
     if c.layer_types:
-        c.qk_norm = any(k.endswith("self_attn.q_layernorm.weight") for k in sd)
         c.conv_bias = any(k.endswith("conv.conv.bias") for k in sd)
     ff = [k for k in sd if k.endswith(("mlp.gate_proj.weight", "feed_forward.w1.weight", "mlp.w1.weight"))]
     if ff:  # the MLP width is adjusted by the model, not by the raw config value
@@ -1244,8 +1253,8 @@ def hf_weights(c: Config, sd: dict, *, dtype: str = "f32") -> np.ndarray:
                 if bname in sd and "B" + field[1] in li:
                     put(bname, li["B" + field[1]])
             if c.qk_norm:
-                put(f"{p}.self_attn.q_layernorm.weight", li["QN"])
-                put(f"{p}.self_attn.k_layernorm.weight", li["KN"])
+                put(_first(sd, f"{p}.self_attn.q_layernorm.weight", f"{p}.self_attn.q_norm.weight"), li["QN"])
+                put(_first(sd, f"{p}.self_attn.k_layernorm.weight", f"{p}.self_attn.k_norm.weight"), li["KN"])
         else:
             put(f"{p}.conv.in_proj.weight", li["WIN"])
             put(f"{p}.conv.conv.weight", li["WCV"])

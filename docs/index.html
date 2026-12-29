@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="XL v2.1.0 compiler: dynamic shapes, xlc build/fmt/bench/test, 70/79 SIMD kernels, Algebraic Jewels (Mersenne-61 Freivalds, Kulisch92/32, Welford-Bucket, Valuation RBF, Hist-LSE), Ed25519 @certified Bernstein proofs, 52/63 GPU parallelism, xl_lsp Phase 2, and 0-import WASM32 Studio.">
-  <title>XL v2.1.0 — AI-Native Language Compiling to C99, AVX-512, WASM32 &amp; CUDA</title>
+  <meta name="description" content="XL v2.2.0 compiler: dynamic shapes, xlc build/fmt/bench/test, Q8H+AVX-512 VNNI LLM runtime (51.79-53.48 tok/s Qwen2.5-0.5B), Q8HOmegaHead, Freivalds OS CSPRNG, DISK_SVD/MMR, MoEExpertPager, XLVKS001 KV snapshots & O(1) COW fork.">
+  <title>XL v2.2.0 — AI-Native Language Compiling to C99, AVX-512, WASM32 &amp; CUDA</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
 :root {
@@ -410,7 +410,7 @@ footer a { color: var(--text-muted); }
   <main class="wrap" id="top">
     
 <section class="hero" style="margin-top:0">
-  <div class="eyebrow">XL v2.1.0 &middot; AI-Native Compiler &middot; C99 / AVX-512F+FMA / WASM32 / CUDA 2D / WGSL</div>
+  <div class="eyebrow">XL v2.2.0 &middot; AI-Native Compiler &middot; C99 / AVX-512F+FMA / WASM32 / CUDA 2D / WGSL</div>
   <h1>Compile Static &amp; Dynamic <span class="grad">AI Kernels</span> to Fast C99 &amp; Silicon</h1>
   <p class="hero-sub">
     79-kernel parity suite, dynamic shapes (<code>f32[n]</code>, <code>f32[m][n]</code>), <code>xlc build --target python|js|c</code>,
@@ -419,7 +419,7 @@ footer a { color: var(--text-muted); }
   </p>
   <div class="cta-row">
     <a class="btn btn-primary" href="playground.html">Live WASM Studio</a>
-    <a class="btn" href="https://pypi.org/project/xl-lang/">PyPI: xl-lang (2.1.0)</a>
+    <a class="btn" href="https://pypi.org/project/xl-lang/">PyPI: xl-lang (2.2.0)</a>
     <a class="btn" href="xeno-stack.html">XENO Stack</a>
     <a class="btn" href="monetization_showcase.html">Services &amp; B2B</a>
     <a class="btn" href="https://doi.org/10.5281/zenodo.25120894">DOI 25120894</a>
@@ -476,7 +476,7 @@ footer a { color: var(--text-muted); }
 </section>
 
 <section id="features">
-  <h2>New in v2.1.0 + PR #60 Verification</h2>
+  <h2>New in v2.2.0 + PR #60 Verification</h2>
   <div class="grid-3">
     <div class="card">
       <h3><code>xlc_core</code>, Capabilities &amp; <code>@prop</code></h3>

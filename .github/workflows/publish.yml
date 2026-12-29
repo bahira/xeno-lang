@@ -43,6 +43,7 @@ jobs:
           test -f /tmp/venv/share/xl/runtime/xl_runtime.h
           test -f /tmp/venv/share/xl/runtime/xl_v04.h
           test -f /tmp/venv/share/xl/runtime/xl_v04_bucket_xpv4.h
+          test -f /tmp/venv/share/xl/runtime/xl_quad_mmr.h
           test -f /tmp/venv/share/xl/lib/xeno.xl
           test -f /tmp/venv/share/xl/lib/ternlog.xl
           test -f /tmp/venv/share/xl/lib/kan.xl

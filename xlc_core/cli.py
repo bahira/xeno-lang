@@ -32,7 +32,7 @@ from .propcheck import check_xl_properties
 from .superspear import lower_superspear_to_xl
 from .wasm import has_wasm_toolchain
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 SUBCOMMANDS = {"build", "run", "check", "test", "cert", "info", "fmt", "bench"}
 
 
