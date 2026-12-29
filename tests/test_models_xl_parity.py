@@ -357,9 +357,9 @@ def test_q8h_parity_omp_batched_and_hybrid(cfg: models_xl.Config, toks: list[int
     qw = models_xl_q8h.f32_to_q8h(cfg, w_f32, group=group)
     w_ref = models_xl_q8h.dequantize_q8h_to_f32(cfg, qw)
 
-    xl_1t = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False)
-    xl_4t = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=True, threads=4)
-    xl_seq = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False)
+    xl_1t = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False, use_vnni=False)
+    xl_4t = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=True, threads=4, use_vnni=False)
+    xl_seq = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False, use_vnni=False)
     try:
         c_src = Path(os.path.join(xl_4t._tmp, "model.c")).read_text(encoding="utf-8")
         for pat in (
@@ -417,4 +417,117 @@ def test_q8h_rejects_bad_group():
     c_ok = models_xl.Config(name="bad-g", D=64, NH=4, NKV=2, HD=16, FF=128, V=16, NL=1, SMAX=8)
     with pytest.raises(ValueError):
         models_xl_q8h.layout_q8h(c_ok, group=48)
+
+
+@pytest.mark.parametrize(
+    "cfg,toks",
+    [
+        (
+            models_xl.Config(
+                name="q8h-vnni-odd-v",
+                D=64, NH=4, NKV=2, HD=16, FF=128, V=67, NL=2, SMAX=18, bias=True, tied=True,
+            ),
+            [1, 5, 9, 2, 7, 13, 0, 11, 4, 15, 3, 8, 6, 12, 10, 14, 16],
+        ),
+        (
+            models_xl.Config(
+                name="q8h-vnni-lfm2",
+                D=64, NH=4, NKV=2, HD=16, FF=128, V=35, NL=4,
+                layer_types=("conv", "attn", "conv", "attn"),
+                conv_k=3, conv_bias=True, qk_norm=True, SMAX=18,
+            ),
+            [3, 0, 6, 2, 4, 1],
+        ),
+    ],
+)
+def test_q8h_vnni_parity(cfg: models_xl.Config, toks: list[int]):
+    import models_xl_q8h
+
+    if not models_xl_q8h.host_has_avx512_vnni():
+        pytest.skip("host/gcc lacks AVX-512 VNNI")
+
+    w_f32 = models_xl.random_weights(cfg, seed=53)
+    qw = models_xl_q8h.f32_to_q8h(cfg, w_f32, group=64)
+    xl_1t = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False, use_vnni=True)
+    xl_4t = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=True, threads=4, use_vnni=True)
+    xl_seq = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False, use_vnni=True)
+    xl_ref = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False, use_vnni=False)
+    try:
+        c_src = Path(os.path.join(xl_4t._tmp, "model.c")).read_text(encoding="utf-8")
+        assert '#include "q8h_vnni.h"' in c_src
+        assert "xl_q8h_vnni_mv_g64(" in c_src
+        assert "xl_q8h_vnni_mm_g64(" in c_src
+
+        lg_b1 = xl_1t.prefill(toks, batched=True)
+        lg_b4 = xl_4t.prefill(toks, batched=True)
+        lg_nb = xl_seq.prefill(toks, batched=False)
+        lg_xl = xl_ref.prefill(toks, batched=True)
+
+        assert np.array_equal(lg_b1, lg_b4)
+        np.testing.assert_allclose(lg_b1, lg_nb, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xl_1t.kc, xl_seq.kc, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xl_1t.vc, xl_seq.vc, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xl_1t.cc, xl_seq.cc, rtol=1e-5, atol=1e-5)
+
+        split = max(2, len(toks) // 2)
+        kc_ref = xl_4t.kc.copy()
+        xl_4t.kc.fill(0.0)
+        xl_4t.vc.fill(0.0)
+        xl_4t.cc.fill(0.0)
+        _ = xl_4t.prefill(toks[:split], start_pos=0, batched=True)
+        lg_inc = xl_4t.prefill(toks[split:], start_pos=split, batched=True)
+        np.testing.assert_allclose(lg_inc, lg_b1, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xl_4t.kc, kc_ref, rtol=1e-5, atol=1e-5)
+
+        a64, b64 = lg_b1.astype(np.float64), lg_xl.astype(np.float64)
+        cos = float(np.dot(a64, b64) / (np.linalg.norm(a64) * np.linalg.norm(b64)))
+        assert cos > 0.9995, f"VNNI vs pure-XL cos too low: {cos}"
+        assert int(lg_b1.argmax()) == int(lg_xl.argmax())
+
+        if len(toks) < cfg.SMAX:
+            g_v = xl_1t.generate_greedy(int(lg_b1.argmax()), len(toks), min(3, cfg.SMAX - len(toks) + 1))
+            g_s = xl_seq.generate_greedy(int(lg_nb.argmax()), len(toks), min(3, cfg.SMAX - len(toks) + 1))
+            assert g_v == g_s
+    finally:
+        xl_1t.close()
+        xl_4t.close()
+        xl_seq.close()
+        xl_ref.close()
+
+
+def test_q8h_cache_roundtrip_and_tamper(tmp_path: Path):
+    import models_xl_q8h
+
+    c = models_xl.Config(name="cache-a", D=64, NH=4, NKV=2, HD=16, FF=128, V=35, NL=2, SMAX=16)
+    w_f32 = models_xl.random_weights(c, seed=7)
+    qw = models_xl_q8h.f32_to_q8h(c, w_f32, group=64)
+    p = tmp_path / "model.q8h"
+    models_xl_q8h.save_q8h(p, c, qw)
+
+    # Reusable across different name and SMAX.
+    c_other_smax = models_xl.Config(name="cache-b", D=64, NH=4, NKV=2, HD=16, FF=128, V=35, NL=2, SMAX=64)
+    loaded = models_xl_q8h.load_q8h(p, c_other_smax)
+    assert loaded.group == qw.group
+    assert np.array_equal(loaded.wq, qw.wq)
+    assert np.array_equal(loaded.ws, qw.ws)
+    assert np.array_equal(loaded.wf, qw.wf)
+
+    # Reject structural config mismatch.
+    c_bad = models_xl.Config(name="cache-c", D=64, NH=4, NKV=2, HD=16, FF=128, V=35, NL=3, SMAX=16)
+    with pytest.raises(ValueError, match="config mismatch"):
+        models_xl_q8h.load_q8h(p, c_bad)
+
+    # Reject 1-bit payload tamper via SHA-256.
+    raw = bytearray(p.read_bytes())
+    raw[-1] ^= 0x01
+    p_bad = tmp_path / "tampered.q8h"
+    p_bad.write_bytes(raw)
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        models_xl_q8h.load_q8h(p_bad, c)
+
+    # Reject bad magic / truncation.
+    p_short = tmp_path / "short.q8h"
+    p_short.write_bytes(b"NOPE")
+    with pytest.raises(ValueError):
+        models_xl_q8h.load_q8h(p_short, c)
 

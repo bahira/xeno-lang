@@ -1270,6 +1270,8 @@ def hf_run(
     openmp: bool = False,
     threads: int | None = None,
     q8_group: int = 64,
+    q8_cache: str | None = None,
+    no_vnni: bool = False,
 ) -> int:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1289,10 +1291,20 @@ def hf_run(
     print(f"  theta={c.theta} (config), bias={c.bias}, tied={c.tied}, dtype={dtype}, openmp={openmp}")
     if dtype == "q8h":
         import models_xl_q8h
-        w_f32 = hf_weights(c, sd, dtype="f32")
-        qw = models_xl_q8h.f32_to_q8h(c, w_f32, group=q8_group)
-        del w_f32
-        xl = models_xl_q8h.XLQ8HModel(c, qw, openmp=openmp, threads=threads)
+        if q8_cache and Path(q8_cache).is_file():
+            qw = models_xl_q8h.load_q8h(q8_cache, c)
+            print(f"  loaded q8h cache: {q8_cache} ({qw.nbytes / 1024**2:.1f} MiB)")
+        else:
+            w_f32 = hf_weights(c, sd, dtype="f32")
+            qw = models_xl_q8h.f32_to_q8h(c, w_f32, group=q8_group)
+            del w_f32
+            if q8_cache:
+                models_xl_q8h.save_q8h(q8_cache, c, qw)
+                print(f"  saved q8h cache: {q8_cache} ({qw.nbytes / 1024**2:.1f} MiB)")
+        xl = models_xl_q8h.XLQ8HModel(
+            c, qw, openmp=openmp, threads=threads, use_vnni=False if no_vnni else None,
+        )
+        print(f"  q8h vnni={xl.use_vnni}, group={xl.group}")
     else:
         w = hf_weights(c, sd, dtype=dtype)
         xl = XLModel(c, w, dtype=dtype, openmp=openmp, threads=threads)
@@ -1370,6 +1382,8 @@ def main() -> int:
     ap.add_argument("--gen", type=int, default=5)
     ap.add_argument("--dtype", choices=("f32", "bf16", "q8h"), default="f32")
     ap.add_argument("--q8-group", type=int, default=64)
+    ap.add_argument("--q8-cache", default=None, help="path to .q8h SHA-256 verified weight cache")
+    ap.add_argument("--no-vnni", action="store_true", help="disable AVX-512 VNNI dispatch in q8h mode")
     ap.add_argument("--openmp", action="store_true")
     ap.add_argument("--threads", type=int, default=None)
     args = ap.parse_args()
@@ -1379,6 +1393,7 @@ def main() -> int:
         return hf_run(
             args.hf, args.gen, dtype=args.dtype, openmp=args.openmp,
             threads=args.threads, q8_group=args.q8_group,
+            q8_cache=args.q8_cache, no_vnni=args.no_vnni,
         )
     if args.dtype == "q8h":
         ap.error("--dtype q8h is supported with --hf or via notebooks/models_xl_q8h.py")

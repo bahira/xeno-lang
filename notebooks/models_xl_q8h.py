@@ -16,13 +16,18 @@ folding 1/group so runtime FWHT butterflies require zero multiplications:
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import json
 import os
+import re
 import shutil
+import struct
 import subprocess
-import tempfile
-from dataclasses import dataclass
-from pathlib import Path
 import sys
+import tempfile
+from dataclasses import asdict, dataclass
+from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 
@@ -40,6 +45,400 @@ from models_xl import (  # noqa: E402
     layer_types,
     layout,
 )
+
+_CACHE_MAGIC = b"XLQ8H001"
+_CACHE_HDR_LEN = struct.Struct("<I")
+_STRUCTURAL_CFG_SKIP = ("name", "SMAX")
+
+_Q8H_VNNI_H = r"""/* Clean-room MIT AVX-512 VNNI (vpdpbusd) helper for models_xl_q8h.py.
+ * Zero extra weight bytes: subtracts dpbusd(v128, w) once per weight group
+ * and reuses across all TB tokens. Guarded by __AVX512VNNI__ for portability.
+ */
+#ifndef XL_Q8H_VNNI_H
+#define XL_Q8H_VNNI_H
+
+#include <immintrin.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#if defined(__AVX512VNNI__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+
+static inline void xl_q8h_quant_u8_g64(
+    uint8_t *restrict xu, float *restrict xs,
+    const float *restrict x, size_t N) {
+    const size_t ng = N / 64;
+    const __m512 vabs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512 v127 = _mm512_set1_ps(127.0f);
+    const __m512 vm127 = _mm512_set1_ps(-127.0f);
+    const __m512i v128i = _mm512_set1_epi32(128);
+    const __m512i v128b = _mm512_set1_epi8((char)128);
+    for (size_t g = 0; g < ng; ++g) {
+        const size_t kb = g * 64;
+        const __m512 x0 = _mm512_loadu_ps(x + kb);
+        const __m512 x1 = _mm512_loadu_ps(x + kb + 16);
+        const __m512 x2 = _mm512_loadu_ps(x + kb + 32);
+        const __m512 x3 = _mm512_loadu_ps(x + kb + 48);
+        const __m512 mx = _mm512_max_ps(
+            _mm512_max_ps(_mm512_and_ps(x0, vabs_mask), _mm512_and_ps(x1, vabs_mask)),
+            _mm512_max_ps(_mm512_and_ps(x2, vabs_mask), _mm512_and_ps(x3, vabs_mask)));
+        const float amax = _mm512_reduce_max_ps(mx);
+        if (!(amax > 0.0f)) {
+            xs[g] = 0.0f;
+            _mm512_storeu_si512(xu + kb, v128b);
+            continue;
+        }
+        xs[g] = amax * (1.0f / 127.0f);
+        const __m512 vinv = _mm512_set1_ps(127.0f / amax);
+        const __m512i q0 = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_max_ps(vm127, _mm512_min_ps(v127, _mm512_mul_ps(x0, vinv)))), v128i);
+        const __m512i q1 = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_max_ps(vm127, _mm512_min_ps(v127, _mm512_mul_ps(x1, vinv)))), v128i);
+        const __m512i q2 = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_max_ps(vm127, _mm512_min_ps(v127, _mm512_mul_ps(x2, vinv)))), v128i);
+        const __m512i q3 = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_max_ps(vm127, _mm512_min_ps(v127, _mm512_mul_ps(x3, vinv)))), v128i);
+        _mm_storeu_si128((__m128i *)(xu + kb),      _mm512_cvtepi32_epi8(q0));
+        _mm_storeu_si128((__m128i *)(xu + kb + 16), _mm512_cvtepi32_epi8(q1));
+        _mm_storeu_si128((__m128i *)(xu + kb + 32), _mm512_cvtepi32_epi8(q2));
+        _mm_storeu_si128((__m128i *)(xu + kb + 48), _mm512_cvtepi32_epi8(q3));
+    }
+}
+
+static inline void xl_q8h_vnni_mv_g64(
+    float *restrict out, const int8_t *restrict wq, const float *restrict ws,
+    const float *restrict x, size_t M, size_t N) {
+    const size_t ng = N / 64;
+    static _Thread_local uint8_t *tl_xu = NULL;
+    static _Thread_local size_t tl_xu_cap = 0;
+    static _Thread_local float *tl_xs = NULL;
+    static _Thread_local size_t tl_xs_cap = 0;
+    if (N > tl_xu_cap) {
+        uint8_t *p = (uint8_t *)realloc(tl_xu, N);
+        if (!p) abort();
+        tl_xu = p; tl_xu_cap = N;
+    }
+    if (ng > tl_xs_cap) {
+        float *p = (float *)realloc(tl_xs, ng * sizeof(float));
+        if (!p) abort();
+        tl_xs = p; tl_xs_cap = ng;
+    }
+    uint8_t *const xu = tl_xu;
+    float *const xs = tl_xs;
+    xl_q8h_quant_u8_g64(xu, xs, x, N);
+
+    const __m512i v128 = _mm512_set1_epi8((char)128);
+    const __m512i zero = _mm512_setzero_si512();
+    const size_t mg = M / 4;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (size_t ig = 0; ig < mg; ++ig) {
+        const size_t i0 = ig * 4;
+        const int8_t *w0 = wq + i0 * N;
+        const int8_t *w1 = w0 + N;
+        const int8_t *w2 = w1 + N;
+        const int8_t *w3 = w2 + N;
+        const float *s0 = ws + i0 * ng;
+        const float *s1 = s0 + ng;
+        const float *s2 = s1 + ng;
+        const float *s3 = s2 + ng;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        for (size_t g = 0; g < ng; ++g) {
+            const size_t kb = g * 64;
+            const __m512i xv = _mm512_loadu_si512(xu + kb);
+            const float xsv = xs[g];
+            const __m512i wr0 = _mm512_loadu_si512(w0 + kb);
+            const __m512i wr1 = _mm512_loadu_si512(w1 + kb);
+            const __m512i wr2 = _mm512_loadu_si512(w2 + kb);
+            const __m512i wr3 = _mm512_loadu_si512(w3 + kb);
+            a0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr0), _mm512_dpbusd_epi32(zero, v128, wr0))), _mm512_set1_ps(s0[g] * xsv), a0);
+            a1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr1), _mm512_dpbusd_epi32(zero, v128, wr1))), _mm512_set1_ps(s1[g] * xsv), a1);
+            a2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr2), _mm512_dpbusd_epi32(zero, v128, wr2))), _mm512_set1_ps(s2[g] * xsv), a2);
+            a3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr3), _mm512_dpbusd_epi32(zero, v128, wr3))), _mm512_set1_ps(s3[g] * xsv), a3);
+        }
+        out[i0]     = _mm512_reduce_add_ps(a0);
+        out[i0 + 1] = _mm512_reduce_add_ps(a1);
+        out[i0 + 2] = _mm512_reduce_add_ps(a2);
+        out[i0 + 3] = _mm512_reduce_add_ps(a3);
+    }
+    const size_t rem = mg * 4;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (size_t i = rem; i < M; ++i) {
+        const int8_t *wi = wq + i * N;
+        const float *si = ws + i * ng;
+        __m512 a = _mm512_setzero_ps();
+        for (size_t g = 0; g < ng; ++g) {
+            const size_t kb = g * 64;
+            const __m512i xv = _mm512_loadu_si512(xu + kb);
+            const __m512i wr = _mm512_loadu_si512(wi + kb);
+            a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr), _mm512_dpbusd_epi32(zero, v128, wr))), _mm512_set1_ps(si[g] * xs[g]), a);
+        }
+        out[i] = _mm512_reduce_add_ps(a);
+    }
+}
+
+static inline void xl_q8h_vnni_mm_g64(
+    float *restrict out, const int8_t *restrict wq, const float *restrict ws,
+    const float *restrict x, size_t M, size_t N, size_t ntok_p, size_t sp) {
+    if (ntok_p == 0) return;
+    const size_t ng = N / 64;
+    const size_t xu_need = ntok_p * N;
+    const size_t xs_need = ntok_p * ng;
+    static _Thread_local uint8_t *tl_xub = NULL;
+    static _Thread_local size_t tl_xub_cap = 0;
+    static _Thread_local float *tl_xsb = NULL;
+    static _Thread_local size_t tl_xsb_cap = 0;
+    if (xu_need > tl_xub_cap) {
+        uint8_t *p = (uint8_t *)realloc(tl_xub, xu_need);
+        if (!p) abort();
+        tl_xub = p; tl_xub_cap = xu_need;
+    }
+    if (xs_need > tl_xsb_cap) {
+        float *p = (float *)realloc(tl_xsb, xs_need * sizeof(float));
+        if (!p) abort();
+        tl_xsb = p; tl_xsb_cap = xs_need;
+    }
+    uint8_t *const xu_b = tl_xub;
+    float *const xs_b = tl_xsb;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (ntok_p >= 8)
+    #endif
+    for (size_t t = 0; t < ntok_p; ++t) {
+        xl_q8h_quant_u8_g64(xu_b + t * N, xs_b + t * ng, x + t * N, N);
+    }
+
+    const __m512i v128 = _mm512_set1_epi8((char)128);
+    const __m512i zero = _mm512_setzero_si512();
+    const size_t mg = M / 4;
+    const size_t nblk4 = ntok_p / 4;
+    const size_t t_rem = nblk4 * 4;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (size_t ig = 0; ig < mg; ++ig) {
+        const size_t i0 = ig * 4;
+        const int8_t *w0 = wq + i0 * N;
+        const int8_t *w1 = w0 + N;
+        const int8_t *w2 = w1 + N;
+        const int8_t *w3 = w2 + N;
+        const float *s0 = ws + i0 * ng;
+        const float *s1 = s0 + ng;
+        const float *s2 = s1 + ng;
+        const float *s3 = s2 + ng;
+        for (size_t blk = 0; blk < nblk4; ++blk) {
+            const size_t b = blk * 4;
+            __m512 a00=_mm512_setzero_ps(), a01=_mm512_setzero_ps(), a02=_mm512_setzero_ps(), a03=_mm512_setzero_ps();
+            __m512 a10=_mm512_setzero_ps(), a11=_mm512_setzero_ps(), a12=_mm512_setzero_ps(), a13=_mm512_setzero_ps();
+            __m512 a20=_mm512_setzero_ps(), a21=_mm512_setzero_ps(), a22=_mm512_setzero_ps(), a23=_mm512_setzero_ps();
+            __m512 a30=_mm512_setzero_ps(), a31=_mm512_setzero_ps(), a32=_mm512_setzero_ps(), a33=_mm512_setzero_ps();
+            for (size_t g = 0; g < ng; ++g) {
+                const size_t kb = g * 64;
+                const __m512i wr0 = _mm512_loadu_si512(w0 + kb);
+                const __m512i wr1 = _mm512_loadu_si512(w1 + kb);
+                const __m512i wr2 = _mm512_loadu_si512(w2 + kb);
+                const __m512i wr3 = _mm512_loadu_si512(w3 + kb);
+                const __m512i wb0 = _mm512_dpbusd_epi32(zero, v128, wr0);
+                const __m512i wb1 = _mm512_dpbusd_epi32(zero, v128, wr1);
+                const __m512i wb2 = _mm512_dpbusd_epi32(zero, v128, wr2);
+                const __m512i wb3 = _mm512_dpbusd_epi32(zero, v128, wr3);
+                const float ws0 = s0[g], ws1 = s1[g], ws2 = s2[g], ws3 = s3[g];
+                #define XL_VNNI_STEP(t) do { \
+                    const __m512i xv = _mm512_loadu_si512(xu_b + (b + (t)) * N + kb); \
+                    const float xsv = xs_b[(b + (t)) * ng + g]; \
+                    a0##t = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr0), wb0)), _mm512_set1_ps(ws0 * xsv), a0##t); \
+                    a1##t = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr1), wb1)), _mm512_set1_ps(ws1 * xsv), a1##t); \
+                    a2##t = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr2), wb2)), _mm512_set1_ps(ws2 * xsv), a2##t); \
+                    a3##t = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr3), wb3)), _mm512_set1_ps(ws3 * xsv), a3##t); \
+                } while (0)
+                XL_VNNI_STEP(0); XL_VNNI_STEP(1); XL_VNNI_STEP(2); XL_VNNI_STEP(3);
+                #undef XL_VNNI_STEP
+            }
+            out[(i0+0)*sp+b+0]=_mm512_reduce_add_ps(a00); out[(i0+0)*sp+b+1]=_mm512_reduce_add_ps(a01); out[(i0+0)*sp+b+2]=_mm512_reduce_add_ps(a02); out[(i0+0)*sp+b+3]=_mm512_reduce_add_ps(a03);
+            out[(i0+1)*sp+b+0]=_mm512_reduce_add_ps(a10); out[(i0+1)*sp+b+1]=_mm512_reduce_add_ps(a11); out[(i0+1)*sp+b+2]=_mm512_reduce_add_ps(a12); out[(i0+1)*sp+b+3]=_mm512_reduce_add_ps(a13);
+            out[(i0+2)*sp+b+0]=_mm512_reduce_add_ps(a20); out[(i0+2)*sp+b+1]=_mm512_reduce_add_ps(a21); out[(i0+2)*sp+b+2]=_mm512_reduce_add_ps(a22); out[(i0+2)*sp+b+3]=_mm512_reduce_add_ps(a23);
+            out[(i0+3)*sp+b+0]=_mm512_reduce_add_ps(a30); out[(i0+3)*sp+b+1]=_mm512_reduce_add_ps(a31); out[(i0+3)*sp+b+2]=_mm512_reduce_add_ps(a32); out[(i0+3)*sp+b+3]=_mm512_reduce_add_ps(a33);
+        }
+        for (size_t t = t_rem; t < ntok_p; ++t) {
+            const uint8_t *xt = xu_b + t * N;
+            const float *xst = xs_b + t * ng;
+            __m512 a0=_mm512_setzero_ps(), a1=_mm512_setzero_ps(), a2=_mm512_setzero_ps(), a3=_mm512_setzero_ps();
+            for (size_t g = 0; g < ng; ++g) {
+                const size_t kb = g * 64;
+                const __m512i xv = _mm512_loadu_si512(xt + kb);
+                const float xsv = xst[g];
+                const __m512i wr0 = _mm512_loadu_si512(w0 + kb);
+                const __m512i wr1 = _mm512_loadu_si512(w1 + kb);
+                const __m512i wr2 = _mm512_loadu_si512(w2 + kb);
+                const __m512i wr3 = _mm512_loadu_si512(w3 + kb);
+                a0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr0), _mm512_dpbusd_epi32(zero, v128, wr0))), _mm512_set1_ps(s0[g] * xsv), a0);
+                a1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr1), _mm512_dpbusd_epi32(zero, v128, wr1))), _mm512_set1_ps(s1[g] * xsv), a1);
+                a2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr2), _mm512_dpbusd_epi32(zero, v128, wr2))), _mm512_set1_ps(s2[g] * xsv), a2);
+                a3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr3), _mm512_dpbusd_epi32(zero, v128, wr3))), _mm512_set1_ps(s3[g] * xsv), a3);
+            }
+            out[(i0+0)*sp+t]=_mm512_reduce_add_ps(a0);
+            out[(i0+1)*sp+t]=_mm512_reduce_add_ps(a1);
+            out[(i0+2)*sp+t]=_mm512_reduce_add_ps(a2);
+            out[(i0+3)*sp+t]=_mm512_reduce_add_ps(a3);
+        }
+    }
+    const size_t rem = mg * 4;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (size_t i = rem; i < M; ++i) {
+        const int8_t *wi = wq + i * N;
+        const float *si = ws + i * ng;
+        for (size_t t = 0; t < ntok_p; ++t) {
+            const uint8_t *xt = xu_b + t * N;
+            const float *xst = xs_b + t * ng;
+            __m512 a = _mm512_setzero_ps();
+            for (size_t g = 0; g < ng; ++g) {
+                const size_t kb = g * 64;
+                const __m512i xv = _mm512_loadu_si512(xt + kb);
+                const __m512i wr = _mm512_loadu_si512(wi + kb);
+                a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, xv, wr), _mm512_dpbusd_epi32(zero, v128, wr))), _mm512_set1_ps(si[g] * xst[g]), a);
+            }
+            out[i * sp + t] = _mm512_reduce_add_ps(a);
+        }
+    }
+}
+
+#endif /* __AVX512VNNI__ */
+#endif /* XL_Q8H_VNNI_H */
+"""
+
+
+@lru_cache(maxsize=1)
+def host_has_avx512_vnni() -> bool:
+    """Return True iff host CPU flags and gcc both support AVX-512 VNNI (opt-out: XL_VNNI=0)."""
+    if os.environ.get("XL_VNNI", "1") == "0":
+        return False
+    if os.name == "nt" or sys.platform == "darwin":
+        return False
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    m = re.search(r"^flags\s*:\s*(.*)$", cpuinfo, flags=re.MULTILINE)
+    if not m:
+        return False
+    flags = set(m.group(1).split())
+    if not {"avx512f", "avx512bw", "avx512vl", "avx512_vnni"}.issubset(flags):
+        return False
+    try:
+        rc = subprocess.run(
+            ["gcc", "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512vnni", "-E", "-x", "c", "/dev/null"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return rc.returncode == 0
+    except OSError:
+        return False
+
+
+def _structural_cfg(c: Config) -> dict:
+    d = asdict(c)
+    for k in _STRUCTURAL_CFG_SKIP:
+        d.pop(k, None)
+    if d.get("layer_types") is not None:
+        d["layer_types"] = list(d["layer_types"])
+    return d
+
+
+def _weights_sha256(qw: "Q8HWeights") -> str:
+    h = hashlib.sha256()
+    for arr in (qw.wq, qw.ws, qw.wf):
+        h.update(memoryview(arr))
+    return h.hexdigest()
+
+
+def save_q8h(path: str | os.PathLike[str], c: Config, qw: "Q8HWeights") -> Path:
+    """Atomically write Q8HWeights with JSON header and SHA-256 checksum (zero pickle)."""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    hdr_obj = {
+        "format": "xlq8h-v1",
+        "group": int(qw.group),
+        "config": _structural_cfg(c),
+        "wq_bytes": int(qw.wq.nbytes),
+        "ws_bytes": int(qw.ws.nbytes),
+        "wf_bytes": int(qw.wf.nbytes),
+        "sha256": _weights_sha256(qw),
+    }
+    hdr = json.dumps(hdr_obj, sort_keys=True).encode("utf-8")
+    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(_CACHE_MAGIC)
+            f.write(_CACHE_HDR_LEN.pack(len(hdr)))
+            f.write(hdr)
+            f.write(memoryview(np.ascontiguousarray(qw.wq, dtype=np.int8)))
+            f.write(memoryview(np.ascontiguousarray(qw.ws, dtype=np.float32)))
+            f.write(memoryview(np.ascontiguousarray(qw.wf, dtype=np.float32)))
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return dst
+
+
+def load_q8h(
+    path: str | os.PathLike[str],
+    c: Config | None = None,
+    *,
+    verify_sha256: bool = True,
+) -> "Q8HWeights":
+    """Load and validate a .q8h cache file (magic, format, config, size, SHA-256)."""
+    p = Path(path)
+    fsize = p.stat().st_size
+    if fsize < len(_CACHE_MAGIC) + _CACHE_HDR_LEN.size:
+        raise ValueError(f"truncated q8h cache: {p}")
+    with open(p, "rb") as f:
+        magic = f.read(len(_CACHE_MAGIC))
+        if magic != _CACHE_MAGIC:
+            raise ValueError(f"invalid q8h magic in {p}: {magic!r}")
+        (hdr_len,) = _CACHE_HDR_LEN.unpack(f.read(_CACHE_HDR_LEN.size))
+        if hdr_len > 1_048_576 or len(_CACHE_MAGIC) + _CACHE_HDR_LEN.size + hdr_len > fsize:
+            raise ValueError(f"corrupt q8h header length in {p}: {hdr_len}")
+        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        if hdr.get("format") != "xlq8h-v1":
+            raise ValueError(f"unsupported q8h format in {p}: {hdr.get('format')!r}")
+        group = int(hdr["group"])
+        if c is not None:
+            want_cfg = _structural_cfg(c)
+            if hdr.get("config") != want_cfg:
+                raise ValueError(f"q8h cache config mismatch in {p}")
+            off = layout_q8h(c, group=group)
+            if (
+                int(hdr["wq_bytes"]) != off["WT_Q"]
+                or int(hdr["ws_bytes"]) != off["WT_S"] * 4
+                or int(hdr["wf_bytes"]) != off["WT_F"] * 4
+            ):
+                raise ValueError(f"q8h cache layout size mismatch in {p}")
+        wq_b, ws_b, wf_b = int(hdr["wq_bytes"]), int(hdr["ws_bytes"]), int(hdr["wf_bytes"])
+        expected_total = len(_CACHE_MAGIC) + _CACHE_HDR_LEN.size + hdr_len + wq_b + ws_b + wf_b
+        if fsize != expected_total:
+            raise ValueError(f"q8h cache size mismatch in {p}: got {fsize}, expected {expected_total}")
+        if ws_b % 4 != 0 or wf_b % 4 != 0:
+            raise ValueError(f"q8h cache unaligned float arrays in {p}")
+        wq = np.empty(wq_b, dtype=np.int8)
+        ws = np.empty(ws_b // 4, dtype=np.float32)
+        wf = np.empty(wf_b // 4, dtype=np.float32)
+        for arr in (wq, ws, wf):
+            view = memoryview(arr).cast("B")
+            got = f.readinto(view)
+            if got != len(view):
+                raise ValueError(f"short read in {p}: got {got}, expected {len(view)}")
+    qw = Q8HWeights(wq=wq, ws=ws, wf=wf, group=group)
+    if verify_sha256:
+        digest = _weights_sha256(qw)
+        if digest != hdr.get("sha256"):
+            raise ValueError(f"q8h cache sha256 mismatch in {p}: got {digest}, expected {hdr.get('sha256')}")
+    return qw
 
 
 def _check_q8_cfg(c: Config, group: int) -> None:
@@ -968,6 +1367,7 @@ class XLQ8HModel:
         openmp: bool = False,
         threads: int | None = None,
         fast_math: bool = False,
+        use_vnni: bool | None = None,
     ) -> None:
         self.c = c
         self.weights = weights
@@ -979,18 +1379,66 @@ class XLQ8HModel:
         self._has_conv = any(t == "conv" for t in layer_types(c))
         self._smax_p = _smax_pad(c.SMAX)
         self._ws: tuple[np.ndarray, ...] | None = None
+        if use_vnni is None:
+            self.use_vnni = (self.group == 64) and host_has_avx512_vnni()
+        else:
+            if use_vnni and self.group != 64:
+                raise ValueError(f"use_vnni=True requires q8_group=64, got {self.group}")
+            if use_vnni and not host_has_avx512_vnni():
+                raise RuntimeError("use_vnni=True requested, but host/gcc lacks AVX-512 VNNI (or XL_VNNI=0)")
+            self.use_vnni = bool(use_vnni)
 
         shards = (max(1, int(threads)) if threads is not None else max(1, os.cpu_count() or 1)) if self.openmp else 0
         src = xl_source_q8h(c, group=self.group, parallel_shards=shards)
         c_src, _ = xlc.compile_source(src)
         self._tmp = tempfile.mkdtemp(prefix="models_xl_q8h_")
+        if self.use_vnni:
+            Path(os.path.join(self._tmp, "q8h_vnni.h")).write_text(_Q8H_VNNI_H, encoding="utf-8")
+            c_src = '#include "q8h_vnni.h"\n' + c_src
+            c_src, n_mv = re.subn(
+                r"static inline void xl_mv_q8h__gen_M(\d+)_N(\d+)\([^;{]*\)\s*\{.*?\n\}",
+                lambda m: (
+                    f"static inline void xl_mv_q8h__gen_M{m.group(1)}_N{m.group(2)}"
+                    "(float *restrict out, int8_t *restrict wq, float *restrict ws, "
+                    "size_t qoff, size_t soff, float *restrict x) {\n"
+                    f"    xl_q8h_vnni_mv_g64(out, wq + qoff, ws + soff, x, (size_t){m.group(1)}, (size_t){m.group(2)});\n"
+                    "}"
+                ),
+                c_src,
+                flags=re.DOTALL,
+            )
+            c_src, n_mm = re.subn(
+                r"static inline void xl_mm_q8h__gen_M(\d+)_N(\d+)\([^;{]*\)\s*\{.*?\n\}",
+                lambda m: (
+                    f"static inline void xl_mm_q8h__gen_M{m.group(1)}_N{m.group(2)}"
+                    "(float *restrict out, int8_t *restrict wq, float *restrict ws, "
+                    "size_t qoff, size_t soff, float *restrict x, size_t nblk) {\n"
+                    f"    xl_q8h_vnni_mm_g64(out, wq + qoff, ws + soff, x, (size_t){m.group(1)}, "
+                    f"(size_t){m.group(2)}, nblk * (size_t){_PREFILL_TB}, (size_t){self._smax_p});\n"
+                    "}"
+                ),
+                c_src,
+                flags=re.DOTALL,
+            )
+            if n_mv == 0 or n_mm == 0:
+                shutil.rmtree(self._tmp, ignore_errors=True)
+                self._tmp = ""
+                raise RuntimeError(f"failed to wire VNNI kernels (n_mv={n_mv}, n_mm={n_mm})")
+
         c_path = os.path.join(self._tmp, "model.c")
         Path(c_path).write_text(c_src, encoding="utf-8")
         ext = ".dll" if os.name == "nt" else ".so"
         lib_path = os.path.join(self._tmp, "model" + ext)
         rt = xlc.find_runtime_dir()
-        flags = xlc.default_c_flags(fast_math=self.fast_math, openmp=self.openmp)
-        cmd = ["gcc", *flags, "-std=c11", "-shared", "-fPIC", "-I", str(rt), c_path, "-lm", "-o", lib_path]
+        flags = list(xlc.default_c_flags(fast_math=self.fast_math, openmp=self.openmp))
+        if self.use_vnni:
+            for fl in ("-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512vnni"):
+                if fl not in flags:
+                    flags.append(fl)
+        cmd = [
+            "gcc", *flags, "-std=c11", "-shared", "-fPIC",
+            "-I", str(rt), "-I", self._tmp, c_path, "-lm", "-o", lib_path,
+        ]
         if os.name == "nt":
             cmd = [x for x in cmd if x != "-fPIC"]
         subprocess.check_call(cmd)
