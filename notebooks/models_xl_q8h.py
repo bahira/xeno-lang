@@ -792,6 +792,12 @@ def _check_q8_cfg(c: Config, group: int) -> None:
             f"q8h requires D ({c.D}) and FF ({c.FF}) divisible by q8_group ({group}); "
             "use dtype='bf16' or a smaller q8_group"
         )
+    qd = c.NH * c.HD
+    if any(t == "attn" for t in layer_types(c)) and qd % group != 0:
+        raise ValueError(
+            f"q8h requires NH*HD ({qd}) divisible by q8_group ({group}) for attention layers; "
+            "use dtype='bf16' or a smaller q8_group"
+        )
 
 
 def _fwht_unnorm_f64(x: np.ndarray, group: int) -> np.ndarray:
@@ -825,6 +831,7 @@ class Q8HWeights:
 def layout_q8h(c: Config, group: int = 64) -> dict:
     """Compute separate flat offsets for wq (i8), ws (f32), and wf (f32)."""
     _check_q8_cfg(c, group)
+    QD = c.NH * c.HD
     KV = c.NKV * c.HD
     q_cur = 0
     f_cur = 0
@@ -848,12 +855,12 @@ def layout_q8h(c: Config, group: int = 64) -> dict:
     for t in layer_types(c):
         li: dict[str, int] = {"R1": take_f(c.D)}
         if t == "attn":
-            li["WQ"], li["WQ_S"] = take_q(c.D, c.D)
+            li["WQ"], li["WQ_S"] = take_q(QD, c.D)
             li["WK"], li["WK_S"] = take_q(KV, c.D)
             li["WV"], li["WV_S"] = take_q(KV, c.D)
-            li["WO"], li["WO_S"] = take_q(c.D, c.D)
+            li["WO"], li["WO_S"] = take_q(c.D, QD)
             if c.bias:
-                li["BQ"] = take_f(c.D)
+                li["BQ"] = take_f(QD)
                 li["BK"] = take_f(KV)
                 li["BV"] = take_f(KV)
             if c.qk_norm:
@@ -880,6 +887,7 @@ def layout_q8h(c: Config, group: int = 64) -> dict:
     return {
         "G": c.NH // c.NKV,
         "CK": c.conv_k,
+        "QD": QD,
         "SCALE": 1.0 / float(np.sqrt(c.HD)),
         "QG": group,
         "EMB": emb_q,
@@ -915,7 +923,7 @@ def f32_to_q8h(c: Config, w_f32: np.ndarray, group: int = 64) -> Q8HWeights:
     """Pack a flat models_xl f32 weight array into Q8HWeights (int8 + FWHT-G + f32 scales)."""
     off_f = layout(c)
     off_q = layout_q8h(c, group=group)
-    D, KV, FF, V = c.D, c.NKV * c.HD, c.FF, c.V
+    D, QD, KV, FF, V = c.D, c.NH * c.HD, c.NKV * c.HD, c.FF, c.V
     wq = np.empty(off_q["WT_Q"], dtype=np.int8)
     ws = np.empty(off_q["WT_S"], dtype=np.float32)
     wf = np.empty(off_q["WT_F"], dtype=np.float32)
@@ -935,10 +943,10 @@ def f32_to_q8h(c: Config, w_f32: np.ndarray, group: int = 64) -> Q8HWeights:
         lq = off_q["L"][i]
         copy_f(lq["R1"], lf["R1"], D)
         if t == "attn":
-            for k, M, N in (("WQ", D, D), ("WK", KV, D), ("WV", KV, D), ("WO", D, D)):
+            for k, M, N in (("WQ", QD, D), ("WK", KV, D), ("WV", KV, D), ("WO", D, QD)):
                 _pack_mat_q8h(w_f32[lf[k]:lf[k] + M * N].reshape(M, N), group, wq, ws, lq[k], lq[k + "_S"])
             if c.bias:
-                copy_f(lq["BQ"], lf["BQ"], D)
+                copy_f(lq["BQ"], lf["BQ"], QD)
                 copy_f(lq["BK"], lf["BK"], KV)
                 copy_f(lq["BV"], lf["BV"], KV)
             if c.qk_norm:
@@ -1087,7 +1095,7 @@ def xl_source_q8h(c: Config, *, group: int = 64, parallel_shards: int = 0) -> st
   let n_{i}: f32[D]
   rmsnorm(n_{i}, h, wf, {li['R1']})
   fwht_vec(n_{i})
-  let q_{i}: f32[D]
+  let q_{i}: f32[QD]
   let k_{i}: f32[KV]
   let v_{i}: f32[KV]
   mv_q8h(q_{i}, wq, ws, {li['WQ']}, {li['WQ_S']}, n_{i})
@@ -1101,7 +1109,7 @@ def xl_source_q8h(c: Config, *, group: int = 64, parallel_shards: int = 0) -> st
     kc[{i}][pos[0]][d] = k_{i}[d]
     vc[{i}][pos[0]][d] = v_{i}[d]
   }}
-  let att_{i}: f32[D]
+  let att_{i}: f32[QD]
   attention(att_{i}, q_{i}, kc, vc, {i}, pos[0] + 1)
   fwht_vec(att_{i})
   let o_{i}: f32[D]
@@ -1153,7 +1161,7 @@ def xl_source_q8h(c: Config, *, group: int = 64, parallel_shards: int = 0) -> st
             pre_calls.append(
                 f"  prefill_conv_layer(usize({i}), ntok, nblk, npad, wq, ws, wf, "
                 f"{li['R1']}, {li['WIN']}, {li['WIN_S']}, {li['WCV']}, {li['WOUT']}, {li['WOUT_S']}{extra_cargs}, "
-                f"cc, h_b, n_b, bc_b, att_b, o_b)"
+                f"cc, h_b, n_b, bc_b, cv_b, o_b)"
             )
         dec_parts.append(f"""
   let n2_{i}: f32[D]
@@ -1193,15 +1201,15 @@ def xl_source_q8h(c: Config, *, group: int = 64, parallel_shards: int = 0) -> st
             extra_sig += ", qn: usize, kn: usize"
         attn_fn = f"""
 {matvec_attr}fn attention_batch(
-    out: f32[SMAX_P][D], q_b: f32[D][SMAX_P],
+    out: f32[SMAX_P][QD], q_b: f32[QD][SMAX_P],
     kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV],
     layer: usize, ntok: usize, start_pos: usize) -> void {{
   for t in 0..ntok {{
-    let qt: f32[D]
-    let attt: f32[D]
-    for d in 0..D {{ qt[d] = q_b[d, t] }}
+    let qt: f32[QD]
+    let attt: f32[QD]
+    for d in 0..QD {{ qt[d] = q_b[d, t] }}
     attention(attt, qt, kc, vc, layer, start_pos + t + 1)
-    for d in 0..D {{ out[t, d] = attt[d] }}
+    for d in 0..QD {{ out[t, d] = attt[d] }}
   }}
 }}
 
@@ -1212,14 +1220,14 @@ fn prefill_attn_layer(
     wvo: usize, wvs: usize, woo: usize, wos: usize{extra_sig},
     kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV],
     h_b: f32[SMAX_P][D], n_b: f32[SMAX_P][D],
-    q_b: f32[D][SMAX_P], k_b: f32[KV][SMAX_P], v_b: f32[KV][SMAX_P],
-    att_b: f32[SMAX_P][D], o_b: f32[D][SMAX_P]) -> void {{
+    q_b: f32[QD][SMAX_P], k_b: f32[KV][SMAX_P], v_b: f32[KV][SMAX_P],
+    att_b: f32[SMAX_P][QD], o_b: f32[D][SMAX_P]) -> void {{
   rmsnorm_batch(n_b, h_b, wf, r1, ntok, npad)
   fwht_batch(n_b, ntok)
   mm_q8h(q_b, wq, ws, wqo, wqs, n_b, nblk)
   mm_q8h(k_b, wq, ws, wko, wks, n_b, nblk)
   mm_q8h(v_b, wq, ws, wvo, wvs, n_b, nblk)
-  let qt: f32[D]
+  let qt: f32[QD]
   let kt: f32[KV]
   let vt: f32[KV]
   let rcos: f32[HALF]
@@ -1234,14 +1242,14 @@ fn prefill_attn_layer(
       rcos[d] = cos(ang)
       rsin[d] = sin(ang)
     }}
-    for d in 0..D {{ qt[d] = q_b[d, t] }}
+    for d in 0..QD {{ qt[d] = q_b[d, t] }}
     for d in 0..KV {{
       kt[d] = k_b[d, t]
       vt[d] = v_b[d, t]
     }}
 {bias_qkv}{qkn_blk}    for hh in 0..NH {{ rope(qt, rcos, rsin, hh * HD) }}
     for hh in 0..NKV {{ rope(kt, rcos, rsin, hh * HD) }}
-    for d in 0..D {{ q_b[d, t] = qt[d] }}
+    for d in 0..QD {{ q_b[d, t] = qt[d] }}
     for d in 0..KV {{
       kc[layer][pos][d] = kt[d]
       vc[layer][pos][d] = vt[d]
@@ -1250,7 +1258,7 @@ fn prefill_attn_layer(
   attention_batch(att_b, q_b, kc, vc, layer, ntok, start_pos)
   fwht_batch(att_b, ntok)
   for t in ntok..npad {{
-    for d in 0..D {{ att_b[t, d] = 0.0 }}
+    for d in 0..QD {{ att_b[t, d] = 0.0 }}
   }}
   mm_q8h(o_b, wq, ws, woo, wos, att_b, nblk)
   for t in 0..ntok {{
@@ -1301,10 +1309,11 @@ fn prefill_conv_layer(
 }}
 """
 
-    bc_param = ", bc_b: f32[W3][SMAX_P]" if has_conv else ""
+    bc_param = ", bc_b: f32[W3][SMAX_P], cv_b: f32[SMAX_P][D]" if has_conv else ""
     return f"""
 // generated by notebooks/models_xl_q8h.py - Q8 + FWHT-{group} for {c.name}
 const D: usize = {c.D}
+const QD: usize = {c.NH * c.HD}
 const NH: usize = {c.NH}
 const NKV: usize = {c.NKV}
 const HD: usize = {c.HD}
@@ -1427,7 +1436,7 @@ fn rope<S: usize>(x: f32[S], rcos: f32[HALF], rsin: f32[HALF], off: usize) -> vo
   }}
 }}
 
-fn attention(out: f32[D], q: f32[D], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV],
+fn attention(out: f32[QD], q: f32[QD], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV],
              layer: usize, npos: usize) -> void {{
   let s: f32[SMAX]
   for hh in 0..NH {{
@@ -1595,8 +1604,8 @@ fn prefill_batched(
     wq: i8[WT_Q], ws: f32[WT_S], wf: f32[WT_F],
     kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D],
     h_b: f32[SMAX_P][D], n_b: f32[SMAX_P][D],
-    q_b: f32[D][SMAX_P], k_b: f32[KV][SMAX_P], v_b: f32[KV][SMAX_P],
-    att_b: f32[SMAX_P][D], o_b: f32[D][SMAX_P],
+    q_b: f32[QD][SMAX_P], k_b: f32[KV][SMAX_P], v_b: f32[KV][SMAX_P],
+    att_b: f32[SMAX_P][QD], o_b: f32[D][SMAX_P],
     g_b: f32[FF][SMAX_P], u_b: f32[FF][SMAX_P],
     act_b: f32[SMAX_P][FF], m_b: f32[D][SMAX_P]{bc_param}) -> void {{
   if ntok == 0 {{ return }}
@@ -1656,7 +1665,7 @@ def dequantize_q8h_to_f32(c: Config, qw: Q8HWeights) -> np.ndarray:
     """Reconstruct flat models_xl f32 weight array from Q8HWeights (for float64 reference tests)."""
     off_f = layout(c)
     off_q = layout_q8h(c, group=qw.group)
-    D, KV, FF, V = c.D, c.NKV * c.HD, c.FF, c.V
+    D, QD, KV, FF, V = c.D, c.NH * c.HD, c.NKV * c.HD, c.FF, c.V
     out = np.zeros(off_f["WT"], dtype=np.float32)
 
     def unq(dst: int, qoff: int, soff: int, M: int, N: int) -> None:
@@ -1678,10 +1687,10 @@ def dequantize_q8h_to_f32(c: Config, qw: Q8HWeights) -> np.ndarray:
         lq = off_q["L"][i]
         copy_f(lf["R1"], lq["R1"], D)
         if t == "attn":
-            for k, M, N in (("WQ", D, D), ("WK", KV, D), ("WV", KV, D), ("WO", D, D)):
+            for k, M, N in (("WQ", QD, D), ("WK", KV, D), ("WV", KV, D), ("WO", D, QD)):
                 unq(lf[k], lq[k], lq[k + "_S"], M, N)
             if c.bias:
-                copy_f(lf["BQ"], lq["BQ"], D)
+                copy_f(lf["BQ"], lq["BQ"], QD)
                 copy_f(lf["BK"], lq["BK"], KV)
                 copy_f(lf["BV"], lq["BV"], KV)
             if c.qk_norm:
@@ -2751,7 +2760,7 @@ void xl_generate_greedy_omega(
         self.lib.xl_forward.restype = None
         self.lib.xl_prefill_tokens.argtypes = [F, F, U, SZ, SZ, I8, F, F, F, F, F]
         self.lib.xl_prefill_tokens.restype = None
-        ws_n = 12 if self._has_conv else 11
+        ws_n = 13 if self._has_conv else 11
         self.lib.xl_prefill_batched.argtypes = [F, F, U, SZ, SZ, I8, F, F, F, F, F, *([F] * ws_n)]
         self.lib.xl_prefill_batched.restype = None
         self.lib.xl_generate_greedy.argtypes = [U, F, F, SZ, SZ, SZ, I8, F, F, F, F, F]
@@ -2801,14 +2810,15 @@ void xl_generate_greedy_omega(
         if self._ws is None:
             c = self.c
             sp = self._smax_p
+            qd = c.NH * c.HD
             kv = c.NKV * c.HD
             bufs = [
                 np.zeros((sp, c.D), np.float32),
                 np.zeros((sp, c.D), np.float32),
-                np.zeros((c.D, sp), np.float32),
+                np.zeros((qd, sp), np.float32),
                 np.zeros((kv, sp), np.float32),
                 np.zeros((kv, sp), np.float32),
-                np.zeros((sp, c.D), np.float32),
+                np.zeros((sp, qd), np.float32),
                 np.zeros((c.D, sp), np.float32),
                 np.zeros((c.FF, sp), np.float32),
                 np.zeros((c.FF, sp), np.float32),
@@ -2817,6 +2827,7 @@ void xl_generate_greedy_omega(
             ]
             if self._has_conv:
                 bufs.append(np.zeros((3 * c.D, sp), np.float32))
+                bufs.append(np.zeros((sp, c.D), np.float32))
             self._ws = tuple(bufs)
         return self._ws
 

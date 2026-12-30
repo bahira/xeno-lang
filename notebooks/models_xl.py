@@ -111,19 +111,20 @@ def layout(c: Config) -> dict:
     tok_emb [V][D]
     per layer (type-dependent order, L[i] holds the absolute offsets):
       common  rms1 [D] ... rms2 [D], wgate [FF][D], wup [FF][D], wdown [D][FF]
-      attn    wq [D][D], wk [KV][D], wv [KV][D], wo [D][D],
-              (bq [D], bk [KV], bv [KV]) if bias, (qn [HD], kn [HD]) if qk_norm
+      attn    wq [QD][D], wk [KV][D], wv [KV][D], wo [D][QD],
+              (bq [QD], bk [KV], bv [KV]) if bias, (qn [HD], kn [HD]) if qk_norm
       conv    win [3D][D], wcv [D][K], wout [D][D],
               (bin [3D], bcv [D], bout [D]) if conv_bias
     rms [D], lm_head [V][D] (absent when tied: it reuses tok_emb)
     """
+    QD = c.NH * c.HD
     KV = c.NKV * c.HD
-    assert c.D == c.NH * c.HD, "D must be NH * HD"
+    assert c.D > 0 and QD > 0 and KV > 0 and c.HD > 0 and c.HD % 2 == 0, "invalid D/NH/NKV/HD"
     assert 0 < c.NKV <= c.NH and c.NH % c.NKV == 0, "NH must be a multiple of NKV"
     B = 1 if c.bias else 0
     CB = 1 if c.conv_bias else 0
     K = max(c.conv_k, 1)
-    off: dict = {"CK": K}
+    off: dict = {"CK": K, "QD": QD}
     o = c.V * c.D
     off["EMB"] = 0
     layers = []
@@ -131,8 +132,8 @@ def layout(c: Config) -> dict:
         li = {"R1": o}
         o += c.D
         if t == "attn":
-            for name, n in (("WQ", c.D * c.D), ("WK", KV * c.D), ("WV", KV * c.D), ("WO", c.D * c.D),
-                            ("BQ", B * c.D), ("BK", B * KV), ("BV", B * KV),
+            for name, n in (("WQ", QD * c.D), ("WK", KV * c.D), ("WV", KV * c.D), ("WO", c.D * QD),
+                            ("BQ", B * QD), ("BK", B * KV), ("BV", B * KV),
                             ("QN", c.HD if c.qk_norm else 0), ("KN", c.HD if c.qk_norm else 0)):
                 li[name] = o
                 o += n
@@ -175,6 +176,7 @@ TEMPLATE = r"""
 // one token at a time, KV cache in kc/vc, weights in one flat {wty} array w
 
 const D: usize = {D}
+const QD: usize = {QD}
 const NH: usize = {NH}
 const NKV: usize = {NKV}
 const HD: usize = {HD}
@@ -248,7 +250,7 @@ fn rope<S: usize>(x: f32[S], rcos: f32[HALF], rsin: f32[HALF], off: usize) -> vo
   }}
 }}
 
-fn attention(out: f32[D], q: f32[D], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV],
+fn attention(out: f32[QD], q: f32[QD], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV],
              layer: usize, npos: usize) -> void {{
   let s: f32[SMAX]
   for hh in 0..NH {{
@@ -349,7 +351,7 @@ ATTN_LAYER = """
   // layer {i}: attention
   let n_{i}: f32[D]
   rmsnorm(n_{i}, h, w, {R1})
-  let q_{i}: f32[D]
+  let q_{i}: f32[QD]
   let k_{i}: f32[KV]
   let v_{i}: f32[KV]
   matvec(q_{i}, w, {WQ}, n_{i})
@@ -363,7 +365,7 @@ ATTN_LAYER = """
     kc[{i}][pos[0]][d] = k_{i}[d]
     vc[{i}][pos[0]][d] = v_{i}[d]
   }}
-  let att_{i}: f32[D]
+  let att_{i}: f32[QD]
   attention(att_{i}, q_{i}, kc, vc, {i}, pos[0] + 1)
   let o_{i}: f32[D]
   matvec(o_{i}, w, {WO}, att_{i})
@@ -510,15 +512,15 @@ def _prefill_batched_xl(c: Config, off: dict, wty: str, wr, matvec_attr: str) ->
             extra_sig += ", qn: usize, kn: usize"
         attn_fn = f"""
 {matvec_attr}fn attention_batch(
-    out: f32[SMAX_P][D], q_b: f32[D][SMAX_P],
+    out: f32[SMAX_P][QD], q_b: f32[QD][SMAX_P],
     kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV],
     layer: usize, ntok: usize, start_pos: usize) -> void {{
   for t in 0..ntok {{
-    let qt: f32[D]
-    let attt: f32[D]
-    for d in 0..D {{ qt[d] = q_b[d, t] }}
+    let qt: f32[QD]
+    let attt: f32[QD]
+    for d in 0..QD {{ qt[d] = q_b[d, t] }}
     attention(attt, qt, kc, vc, layer, start_pos + t + 1)
-    for d in 0..D {{ out[t, d] = attt[d] }}
+    for d in 0..QD {{ out[t, d] = attt[d] }}
   }}
 }}
 
@@ -527,13 +529,13 @@ fn prefill_attn_layer(
     w: {wty}[WT], r1: usize, wq: usize, wk: usize, wv: usize, wo: usize{extra_sig},
     kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV],
     h_b: f32[SMAX_P][D], n_b: f32[SMAX_P][D],
-    q_b: f32[D][SMAX_P], k_b: f32[KV][SMAX_P], v_b: f32[KV][SMAX_P],
-    att_b: f32[SMAX_P][D], o_b: f32[D][SMAX_P]) -> void {{
+    q_b: f32[QD][SMAX_P], k_b: f32[KV][SMAX_P], v_b: f32[KV][SMAX_P],
+    att_b: f32[SMAX_P][QD], o_b: f32[D][SMAX_P]) -> void {{
   rmsnorm_batch(n_b, h_b, w, r1, ntok, npad)
   mm_batch(q_b, w, wq, n_b, nblk)
   mm_batch(k_b, w, wk, n_b, nblk)
   mm_batch(v_b, w, wv, n_b, nblk)
-  let qt: f32[D]
+  let qt: f32[QD]
   let kt: f32[KV]
   let vt: f32[KV]
   let rcos: f32[HALF]
@@ -548,14 +550,14 @@ fn prefill_attn_layer(
       rcos[d] = cos(ang)
       rsin[d] = sin(ang)
     }}
-    for d in 0..D {{ qt[d] = q_b[d, t] }}
+    for d in 0..QD {{ qt[d] = q_b[d, t] }}
     for d in 0..KV {{
       kt[d] = k_b[d, t]
       vt[d] = v_b[d, t]
     }}
 {bias_qkv}{qkn_blk}    for hh in 0..NH {{ rope(qt, rcos, rsin, hh * HD) }}
     for hh in 0..NKV {{ rope(kt, rcos, rsin, hh * HD) }}
-    for d in 0..D {{ q_b[d, t] = qt[d] }}
+    for d in 0..QD {{ q_b[d, t] = qt[d] }}
     for d in 0..KV {{
       kc[layer][pos][d] = kt[d]
       vc[layer][pos][d] = vt[d]
@@ -563,7 +565,7 @@ fn prefill_attn_layer(
   }}
   attention_batch(att_b, q_b, kc, vc, layer, ntok, start_pos)
   for t in ntok..npad {{
-    for d in 0..D {{ att_b[t, d] = 0.0 }}
+    for d in 0..QD {{ att_b[t, d] = 0.0 }}
   }}
   mm_batch(o_b, w, wo, att_b, nblk)
   for t in 0..ntok {{
@@ -630,7 +632,7 @@ fn prefill_conv_layer(
             calls.append(
                 f"  prefill_conv_layer(usize({i}), ntok, nblk, npad, w, "
                 f"{li['R1']}, {li['WIN']}, {li['WCV']}, {li['WOUT']}{extra_cargs}, "
-                f"cc, h_b, n_b, bc_b, att_b, o_b)"
+                f"cc, h_b, n_b, bc_b, cv_b, o_b)"
             )
         calls.append(
             f"  prefill_mlp_layer(ntok, nblk, npad, w, "
@@ -638,7 +640,7 @@ fn prefill_conv_layer(
             f"h_b, n_b, g_b, u_b, act_b, m_b)"
         )
 
-    bc_param = ", bc_b: f32[W3][SMAX_P]" if has_conv else ""
+    bc_param = ", bc_b: f32[W3][SMAX_P], cv_b: f32[SMAX_P][D]" if has_conv else ""
     return f"""
 {mm_fn}
 
@@ -721,8 +723,8 @@ fn prefill_batched(
     logits: f32[V], hn_out: f32[D], toks: usize[SMAX], ntok: usize, start_pos: usize,
     w: {wty}[WT], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D],
     h_b: f32[SMAX_P][D], n_b: f32[SMAX_P][D],
-    q_b: f32[D][SMAX_P], k_b: f32[KV][SMAX_P], v_b: f32[KV][SMAX_P],
-    att_b: f32[SMAX_P][D], o_b: f32[D][SMAX_P],
+    q_b: f32[QD][SMAX_P], k_b: f32[KV][SMAX_P], v_b: f32[KV][SMAX_P],
+    att_b: f32[SMAX_P][QD], o_b: f32[D][SMAX_P],
     g_b: f32[FF][SMAX_P], u_b: f32[FF][SMAX_P],
     act_b: f32[SMAX_P][FF], m_b: f32[D][SMAX_P]{bc_param}) -> void {{
   if ntok == 0 {{ return }}
@@ -783,7 +785,7 @@ def xl_source(c: Config, *, parallel_shards: int = 0, dtype: str = "f32") -> str
             parts.append(CONV_LAYER.format(i=i, bin=bin_, bcv=bcv, bout=bout, wcv_expr=wcv_expr, **li))
         parts.append(MLP_LAYER.format(i=i, **li))
     return TEMPLATE.format(
-        name=c.name, D=c.D, NH=c.NH, NKV=c.NKV, HD=c.HD, KV=c.NKV * c.HD, FF=c.FF,
+        name=c.name, D=c.D, QD=c.NH * c.HD, NH=c.NH, NKV=c.NKV, HD=c.HD, KV=c.NKV * c.HD, FF=c.FF,
         V=c.V, NL=c.NL, SMAX=c.SMAX, SMAX_P=smax_p,
         theta=repr(float(c.theta)), scale=repr(float(off["SCALE"])),
         G=off["G"], eps=repr(float(c.eps)), CK=off["CK"], body="\n".join(parts),
@@ -864,7 +866,7 @@ class XLModel:
         self.lib.xl_forward.restype = None
         self.lib.xl_prefill_tokens.argtypes = [F, F, U, ctypes.c_size_t, ctypes.c_size_t, W, F, F, F]
         self.lib.xl_prefill_tokens.restype = None
-        ws_n = 12 if self._has_conv else 11
+        ws_n = 13 if self._has_conv else 11
         self.lib.xl_prefill_batched.argtypes = [
             F, F, U, ctypes.c_size_t, ctypes.c_size_t, W, F, F, F, *([F] * ws_n)
         ]
@@ -884,14 +886,15 @@ class XLModel:
         if self._ws is None:
             c = self.c
             sp = self._smax_p
+            qd = c.NH * c.HD
             kv = c.NKV * c.HD
             bufs = [
                 np.zeros((sp, c.D), np.float32),    # h_b
                 np.zeros((sp, c.D), np.float32),    # n_b
-                np.zeros((c.D, sp), np.float32),    # q_b
+                np.zeros((qd, sp), np.float32),     # q_b
                 np.zeros((kv, sp), np.float32),     # k_b
                 np.zeros((kv, sp), np.float32),     # v_b
-                np.zeros((sp, c.D), np.float32),    # att_b
+                np.zeros((sp, qd), np.float32),     # att_b
                 np.zeros((c.D, sp), np.float32),    # o_b
                 np.zeros((c.FF, sp), np.float32),   # g_b
                 np.zeros((c.FF, sp), np.float32),   # u_b
@@ -900,6 +903,7 @@ class XLModel:
             ]
             if self._has_conv:
                 bufs.append(np.zeros((3 * c.D, sp), np.float32))  # bc_b
+                bufs.append(np.zeros((sp, c.D), np.float32))      # cv_b
             self._ws = tuple(bufs)
         return self._ws
 
@@ -1009,7 +1013,7 @@ class XLModel:
 def reference_step(c: Config, w: np.ndarray, kc: np.ndarray, vc: np.ndarray, cc: np.ndarray,
                    token: int, pos: int) -> np.ndarray:
     off = layout(c)
-    D, KV, FF, V = c.D, c.NKV * c.HD, c.FF, c.V
+    D, QD, KV, FF, V = c.D, c.NH * c.HD, c.NKV * c.HD, c.FF, c.V
     h = w[token * D:(token + 1) * D].astype(np.float64).copy()
     npos = pos + 1
     for layer, t in enumerate(layer_types(c)):
@@ -1024,11 +1028,11 @@ def reference_step(c: Config, w: np.ndarray, kc: np.ndarray, vc: np.ndarray, cc:
 
         n = rmsnorm(h, li["R1"])
         if t == "attn":
-            q = matvec(li["WQ"], n, D, D)
+            q = matvec(li["WQ"], n, QD, D)
             k = matvec(li["WK"], n, KV, D)
             v = matvec(li["WV"], n, KV, D)
             if c.bias:
-                q += w[li["BQ"]:li["BQ"] + D]
+                q += w[li["BQ"]:li["BQ"] + QD]
                 k += w[li["BK"]:li["BK"] + KV]
                 v += w[li["BV"]:li["BV"] + KV]
             if c.qk_norm:
@@ -1056,7 +1060,7 @@ def reference_step(c: Config, w: np.ndarray, kc: np.ndarray, vc: np.ndarray, cc:
             kc[layer, pos] = k
             vc[layer, pos] = v
 
-            att = np.zeros(D)
+            att = np.zeros(QD)
             for hh in range(c.NH):
                 kvh = hh // off["G"]
                 ho, ko = hh * c.HD, kvh * c.HD
@@ -1065,7 +1069,7 @@ def reference_step(c: Config, w: np.ndarray, kc: np.ndarray, vc: np.ndarray, cc:
                 p = np.exp(s - s.max())
                 p /= p.sum()
                 att[ho:ho + c.HD] = sum(p[tt] * vc[layer, tt, ko:ko + c.HD] for tt in range(npos))
-            h = h + matvec(li["WO"], att, D, D)
+            h = h + matvec(li["WO"], att, D, QD)
         else:
             bc = matvec(li["WIN"], n, 3 * D, D)
             if c.conv_bias:
@@ -1174,10 +1178,10 @@ def config_from_hf(m) -> Config:
     NH = h.num_attention_heads
     NKV = getattr(h, "num_key_value_heads", NH) or NH
     HD = getattr(h, "head_dim", D // NH) or D // NH
-    if D != NH * HD:
+    if D <= 0 or NH <= 0 or NKV <= 0 or HD <= 0 or HD % 2 != 0 or NH % NKV != 0:
         raise SystemExit(
-            f"architecture {mt!r} has D={D} != NH*HD={NH}*{HD}={NH * HD}; "
-            f"this decoder template currently requires hidden_size == num_attention_heads * head_dim.")
+            f"architecture {mt!r} has invalid attention dims D={D}, NH={NH}, NKV={NKV}, HD={HD} "
+            f"(requires positive dims, even HD, and NH divisible by NKV).")
     c = Config(
         name=m.config.name_or_path if hasattr(m.config, "name_or_path") else "hf",
         D=D, NH=NH, NKV=NKV, HD=HD,

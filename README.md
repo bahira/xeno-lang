@@ -56,6 +56,23 @@ Incremental Llama KV-cache decoding is available separately:
 It compares each generated-token logit vector and greedy token with CPU PyTorch,
 then reports prefill and steady-state decode latency. See the same integration guide.
 
+#### `Qwen/Qwen3-0.6B` (`QD=2048 != D=1024`, Q8H-VNNI)
+
+`notebooks/models_xl.py` and `notebooks/models_xl_q8h.py` support `QD = NH * HD != D` (with dedicated `cv_b` buffer for hybrid conv+attn models). Verified on 4 vCPU (`torch 2.16.0+cpu`, `transformers 5.27.1`, `SMAX=144`, `ROUNDS=3` median, 12 decode steps from `P=5`, all variants `13/13` greedy exact vs `PT FP32`):
+
+| Backend | Weights (MiB) | Decode (tok/s) | Prefill `P=5 / 32 / 128` (tok/s) | `cos` vs FP32 (`P=5 / 128`) |
+|---|---:|---:|---:|---:|
+| `PT FP32 4T` | 2273.75 | 13.05 | 38.25 / 116.77 / 260.41 | ref |
+| `PT BF16 4T` | 1136.88 | 15.63 | 55.36 / 147.92 / 216.82 | 0.999876 / 0.999931 |
+| `XL BF16 4T` | 1136.88 | 25.88 | 74.41 / 204.14 / 254.39 | 1.000000 / 1.000000 |
+| `XL Q8H-XL 4T` (`--no-vnni`) | 604.15 | 28.65 | 71.21 / 155.04 / 193.70 | 0.999669 / 0.999812 |
+| **`XL Q8H-VNNI 4T`** | **604.15** | **43.41** | **79.65 / 204.41 / 280.31** | 0.999703 / 0.999679 |
+| **`XL Q8H-VNNI 4T --omega-lm-head`** | 604.15 (+79.4) | **46.31** | 74.93 / 201.08 / 247.77 | 0.999703 / 0.999679 |
+
+- `.q8h` cache (`604.15 MiB`): `pack=24.65s`, `save=0.68s`, `reload=0.75s` (**`33.07x`** vs pack).
+- 512-token teacher-forced PPL (`n_pred=511`): `PT FP32` `5.0489` vs **`XL Q8H-VNNI 4T`** **`5.0480`** (`506/511` = `99.02%` top-1 agreement).
+- At `P=64`, `XL BF16` (`252.57 tok/s`) slightly edges `XL Q8H-VNNI` (`247.94 tok/s`); both beat `PT FP32` (`179.58`) and `PT BF16` (`190.36`).
+
 ## Dashboard
 
 Every number below comes from GitHub Actions runs (`ubuntu-latest`, 4 vCPUs, `gcc 15.2.0`), not from this file.

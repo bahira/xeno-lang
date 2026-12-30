@@ -172,7 +172,7 @@ def test_kv_cow_fork_zero_copy_and_branch_isolation():
         m.close()
 
 
-def test_qwen3_config_and_parity_if_transformers():
+def test_qwen3_config_and_parity_if_transformers(tmp_path: Path):
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "Qwen3Config"):
@@ -205,12 +205,50 @@ def test_qwen3_config_and_parity_if_transformers():
     finally:
         xl.close()
 
-    # Non-D == NH*HD Qwen3 configs (e.g. Qwen3-0.6B D=1024, NH=16, HD=128) fail clearly.
+    # Non-D == NH*HD Qwen3 configs (e.g. Qwen3-0.6B D=1024, NH=16, HD=128) now run end-to-end.
     hc_wide = transformers.Qwen3Config(
-        vocab_size=48, hidden_size=64, intermediate_size=96, num_hidden_layers=1,
+        vocab_size=48, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
         num_attention_heads=4, num_key_value_heads=2, head_dim=32,
-        max_position_embeddings=64,
+        max_position_embeddings=64, tie_word_embeddings=True,
     )
     hf_wide = transformers.Qwen3ForCausalLM(hc_wide).eval()
-    with pytest.raises(SystemExit, match="D=64 != NH\\*HD=4\\*32=128"):
-        models_xl.config_from_hf(hf_wide)
+    cw = models_xl.config_from_hf(hf_wide)
+    cw.SMAX = 16
+    sdw = hf_wide.state_dict()
+    cw = models_xl.config_from_state_dict(cw, sdw)
+    assert cw.NH * cw.HD == 128 and cw.D == 64
+    ww = models_xl.hf_weights(cw, sdw)
+    ids_w = [3, 9, 1, 14, 6, 2, 8]
+    with torch.no_grad():
+        ref_w = hf_wide(torch.tensor([ids_w])).logits[0, -1].numpy()
+    scale_w = float(np.abs(ref_w).max())
+
+    xl_w = models_xl.XLModel(cw, ww, dtype="f32")
+    xl_w2 = models_xl.XLModel(cw, ww, dtype="f32")
+    try:
+        got_w = xl_w.prefill(ids_w, batched=True)
+        d_w = float(np.abs(got_w - ref_w).max())
+        assert d_w < 2e-3 * max(scale_w, 1.0), (d_w, scale_w)
+        assert int(got_w.argmax()) == int(ref_w.argmax())
+
+        snap_p = tmp_path / "qwen3_wide.xlvks"
+        xl_kv_snap.save_kv_snap(snap_p, xl_w, len(ids_w), compress="zlib")
+        want_next = xl_w.step(12, len(ids_w)).copy()
+        xl_kv_snap.load_kv_snap(snap_p, xl_w2)
+        got_next = xl_w2.step(12, len(ids_w))
+        assert np.array_equal(got_next, want_next)
+    finally:
+        xl_w.close()
+        xl_w2.close()
+
+    qww = models_xl_q8h.f32_to_q8h(cw, ww, group=64)
+    vnni_modes = [False, True] if models_xl_q8h.host_has_avx512_vnni() else [False]
+    for use_vnni in vnni_modes:
+        qw_m = models_xl_q8h.XLQ8HModel(cw, qww, use_vnni=use_vnni)
+        try:
+            got_q = qw_m.prefill(ids_w, batched=True)
+            cos_q = float(np.dot(got_q, ref_w) / (np.linalg.norm(got_q) * np.linalg.norm(ref_w)))
+            assert cos_q > 0.998, (use_vnni, cos_q)
+            assert int(got_q.argmax()) == int(ref_w.argmax())
+        finally:
+            qw_m.close()

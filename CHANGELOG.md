@@ -6,6 +6,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+### Added
+- **Generalized `QD = NH * HD` (`QD != D`) attention support** in [`notebooks/models_xl.py`](notebooks/models_xl.py) and [`notebooks/models_xl_q8h.py`](notebooks/models_xl_q8h.py) (enabling real `Qwen/Qwen3-0.6B` where `D=1024, NH=16, HD=128, QD=2048`, plus `f32`/`bf16`/`q8h`/VNNI/`omega_lm_head`/`.q8h` cache/`xl_kv_snap`):
+  - `layout()` / `layout_q8h()`, `f32_to_q8h()`, `dequantize_q8h_to_f32()`, `reference_step()`, `TEMPLATE`, `ATTN_LAYER`, `_prefill_batched_xl()`, `xl_source_q8h()`, and `_ensure_prefill_ws()` now size `WQ`/`WO`/`BQ`/`q_b`/`att_b`/`attention()` using `QD = NH * HD`; `config_from_hf()` validates positive dims, even `HD`, and `NH % NKV == 0`; `_check_q8_cfg()` checks `QD % group == 0` when attention layers exist.
+  - Tests in [`tests/test_models_xl_parity.py`](tests/test_models_xl_parity.py) (`test_qd_ne_d_parity_f32_bf16_q8h_and_hybrid`) and [`tests/test_xl_kv_snap.py`](tests/test_xl_kv_snap.py) (`hc_wide` upgraded from expected rejection to full HF `Qwen3ForCausalLM` parity + VNNI + `XLVKS001` snapshot round-trip).
+
+### Fixed
+- **Hybrid conv+attn workspace aliasing when `QD != D`** in `notebooks/models_xl.py` and `notebooks/models_xl_q8h.py`: `prefill_conv_layer` previously aliased `att_b` as `cv_b`; once `att_b` becomes `[SMAX_P][QD]`, hybrid models now allocate a dedicated `cv_b: f32[SMAX_P][D]` buffer (`ws_n = 13` when `has_conv`, `11` otherwise).
+
+### Verified
+- **`Qwen/Qwen3-0.6B` (`D=1024, NH=16, NKV=8, HD=128, QD=2048, FF=3072, V=151936, NL=28, qk_norm=True, bias=False, tied=True`, `SMAX=144`) on 4-vCPU Intel Xeon (`torch 2.16.0+cpu`, `transformers 5.27.1`, `ROUNDS=3` median, `12` decode steps from `P=5`)**:
+  - Weights RAM: `f32=2273.75 MiB`, `bf16=1136.88 MiB`, **`q8h=604.15 MiB` (`-46.9%` vs BF16, `-73.4%` vs FP32)**; `.q8h` cache `pack=24.65s`, `save=0.68s`, **`reload=0.75s` (`33.07x` vs pack)**.
+  - All 6 runs matched **13/13 greedy tokens** with `PT FP32` (`greedy_match=True`), `argmax_match=True` across all `P in {5, 16, 32, 64, 128}`:
+    - `PT FP32 4T`: decode `13.05 tok/s`, prefill `38.25 / 68.62 / 116.77 / 179.58 / 260.41 tok/s` (`P=5..128`).
+    - `PT BF16 4T`: decode `15.63 tok/s`, prefill `55.36 / 121.07 / 147.92 / 190.36 / 216.82 tok/s`.
+    - `XL BF16 4T` (`compile=4.96s`, `cos=1.0`, `max_abs=0.0000` rounded to 4dp): decode `25.88 tok/s`, prefill `74.41 / 152.05 / 204.14 / 252.57 / 254.39 tok/s`.
+    - **`XL Q8H-VNNI 4T`** (`compile=4.93s`, `cos=0.999679..0.999834`): decode **`43.41 tok/s`** (`3.33x` PT FP32, `2.78x` PT BF16, `1.68x` XL BF16), prefill **`79.65 / 161.75 / 204.41 / 247.94 / 280.31 tok/s`** (wins vs both PyTorch baselines across all 5 lengths; `XL BF16` edges `P=64` at `252.57` vs `247.94`).
+    - **`XL Q8H-VNNI 4T --omega-lm-head`** (`compile=5.56s`, `+79.4 MiB`): decode **`46.31 tok/s`** (`3.55x` PT FP32, `1.067x` vs standard Q8H-VNNI), prefill `74.93 / 152.72 / 201.08 / 241.40 / 247.77 tok/s`.
+    - `XL Q8H-XL 4T` (`--no-vnni`, `compile=5.71s`, `cos=0.999669..0.999909`): decode `28.65 tok/s`, prefill `71.21 / 125.35 / 155.04 / 187.38 / 193.70 tok/s`.
+  - **512-token teacher-forced PPL** (`PROSE` passage, `n_pred=511`): `PT FP32` **`5.0489`** vs **`XL Q8H-VNNI 4T`** **`5.0480`** (`-0.0009`), **`506/511` (`99.02%`)** top-1 agreement (`eval=18.02s`, `28.35 tok/s`).
+
 ## [2.2.0] - 2026-12-29
 
 ### Added

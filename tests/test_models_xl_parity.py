@@ -569,3 +569,119 @@ def test_models_xl_cli_omega_and_group_mismatch(tmp_path: Path, monkeypatch: pyt
     fake_tf.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=lambda _id, **_kw: _FakeHF())
     with pytest.raises(ValueError, match="cache group mismatch"):
         models_xl.hf_run("fake", dtype="q8h", q8_group=128, q8_cache=str(cache_path))
+
+
+def test_qd_ne_d_parity_f32_bf16_q8h_and_hybrid(tmp_path: Path):
+    import models_xl_q8h
+
+    # Pure attention QD = 4 * 32 = 128 != D = 64 (Qwen3-style with qk_norm + bias).
+    c_attn = models_xl.Config(
+        name="qd-wide-attn",
+        D=64, NH=4, NKV=2, HD=32, FF=128, V=48, NL=2, SMAX=20,
+        bias=True, tied=True, qk_norm=True,
+    )
+    toks = [1, 7, 3, 12, 5, 9, 2, 11, 4]
+    w_f32 = models_xl.random_weights(c_attn, seed=71)
+    w_bf16 = models_xl.f32_to_bf16_u16(w_f32)
+    w_bf16_ref = models_xl.bf16_u16_to_f32(w_bf16)
+
+    for dtype, w_xl, w_ref, tol in (
+        ("f32", w_f32, w_f32, 1e-4),
+        ("bf16", w_bf16, w_bf16_ref, 1e-4),
+    ):
+        m_b = models_xl.XLModel(c_attn, w_xl, dtype=dtype, openmp=False)
+        m_s = models_xl.XLModel(c_attn, w_xl, dtype=dtype, openmp=False)
+        try:
+            lg_b = m_b.prefill(toks, batched=True)
+            lg_s = m_s.prefill(toks, batched=False)
+            np.testing.assert_allclose(lg_b, lg_s, rtol=1e-5, atol=1e-5)
+            kc = np.zeros_like(m_b.kc, dtype=np.float64)
+            vc = np.zeros_like(m_b.vc, dtype=np.float64)
+            cc = np.zeros_like(m_b.cc, dtype=np.float64)
+            ref = None
+            for pos, tk in enumerate(toks):
+                ref = models_xl.reference_step(c_attn, w_ref, kc, vc, cc, tk, pos)
+            assert float(np.abs(lg_b - ref).max()) < tol
+        finally:
+            m_b.close()
+            m_s.close()
+
+    # Q8H pack/cache roundtrip + pure XL + VNNI + omega_lm_head.
+    qw = models_xl_q8h.f32_to_q8h(c_attn, w_f32, group=64)
+    w_qref = models_xl_q8h.dequantize_q8h_to_f32(c_attn, qw)
+    cache_p = tmp_path / "qd_wide.q8h"
+    models_xl_q8h.save_q8h(cache_p, c_attn, qw)
+    qw2 = models_xl_q8h.load_q8h(cache_p, c_attn)
+    assert np.array_equal(qw2.wq, qw.wq)
+    assert np.array_equal(qw2.ws, qw.ws)
+    assert np.array_equal(qw2.wf, qw.wf)
+
+    kc = np.zeros((c_attn.NL, c_attn.SMAX, c_attn.NKV * c_attn.HD), dtype=np.float64)
+    vc = np.zeros_like(kc)
+    cc = np.zeros((c_attn.NL, c_attn.conv_k, c_attn.D), dtype=np.float64)
+    ref_q = None
+    for pos, tk in enumerate(toks):
+        ref_q = models_xl.reference_step(c_attn, w_qref, kc, vc, cc, tk, pos)
+
+    modes = [(False, False)]
+    if models_xl_q8h.host_has_avx512_vnni():
+        modes.extend([(True, False), (True, True)])
+    for use_vnni, omega in modes:
+        qm_b = models_xl_q8h.XLQ8HModel(c_attn, qw2, use_vnni=use_vnni, omega_lm_head=omega)
+        qm_s = models_xl_q8h.XLQ8HModel(c_attn, qw2, use_vnni=use_vnni, omega_lm_head=False)
+        try:
+            lg_qb = qm_b.prefill(toks, batched=True)
+            lg_qs = qm_s.prefill(toks, batched=False)
+            np.testing.assert_allclose(lg_qb, lg_qs, rtol=1e-4, atol=1e-4)
+            if not use_vnni:
+                assert float(np.abs(lg_qb - ref_q).max()) < 5e-4
+            else:
+                a64, b64 = lg_qb.astype(np.float64), ref_q.astype(np.float64)
+                cos = float(np.dot(a64, b64) / (np.linalg.norm(a64) * np.linalg.norm(b64)))
+                assert cos > 0.9995, f"VNNI vs f64 ref cos too low: {cos}"
+                assert int(lg_qb.argmax()) == int(ref_q.argmax())
+            if omega:
+                g_om = qm_b.generate_greedy(int(lg_qb.argmax()), len(toks), 4)
+                g_std = qm_s.generate_greedy(int(lg_qs.argmax()), len(toks), 4)
+                assert g_om == g_std
+        finally:
+            qm_b.close()
+            qm_s.close()
+
+    # Hybrid conv+attn with QD = 128 != D = 64 exercises the dedicated cv_b workspace buffer.
+    c_hyb = models_xl.Config(
+        name="qd-wide-hybrid",
+        D=64, NH=4, NKV=2, HD=32, FF=128, V=36, NL=2,
+        layer_types=("conv", "attn"), conv_k=3, conv_bias=True, qk_norm=True, SMAX=18,
+    )
+    wh = models_xl.random_weights(c_hyb, seed=83)
+    hm_b = models_xl.XLModel(c_hyb, wh, dtype="f32")
+    hm_s = models_xl.XLModel(c_hyb, wh, dtype="f32")
+    try:
+        lg_hb = hm_b.prefill(toks, batched=True)
+        lg_hs = hm_s.prefill(toks, batched=False)
+        np.testing.assert_allclose(lg_hb, lg_hs, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(hm_b.cc, hm_s.cc, rtol=1e-5, atol=1e-5)
+    finally:
+        hm_b.close()
+        hm_s.close()
+
+    qwh = models_xl_q8h.f32_to_q8h(c_hyb, wh, group=64)
+    hq_b = models_xl_q8h.XLQ8HModel(c_hyb, qwh, use_vnni=False)
+    hq_s = models_xl_q8h.XLQ8HModel(c_hyb, qwh, use_vnni=False)
+    try:
+        lg_hqb = hq_b.prefill(toks, batched=True)
+        lg_hqs = hq_s.prefill(toks, batched=False)
+        np.testing.assert_allclose(lg_hqb, lg_hqs, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(hq_b.cc, hq_s.cc, rtol=1e-4, atol=1e-4)
+    finally:
+        hq_b.close()
+        hq_s.close()
+
+    # _check_q8_cfg rejects attn QD not divisible by q8_group (D=64, FF=128 divisible, QD=4*24=96 % 64 != 0).
+    c_bad_qd = models_xl.Config(
+        name="bad-qd-g64", D=64, NH=4, NKV=2, HD=24, FF=128, V=32, NL=1, SMAX=8,
+    )
+    with pytest.raises(ValueError, match="NH\\*HD"):
+        models_xl_q8h.layout_q8h(c_bad_qd, group=64)
+
