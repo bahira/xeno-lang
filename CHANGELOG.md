@@ -30,6 +30,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
     - **`XL Q8H-VNNI 4T --omega-lm-head`** (`compile=5.56s`, `+79.4 MiB`): decode **`46.31 tok/s`** (`3.55x` PT FP32, `1.067x` vs standard Q8H-VNNI), prefill `74.93 / 152.72 / 201.08 / 241.40 / 247.77 tok/s`.
     - `XL Q8H-XL 4T` (`--no-vnni`, `compile=5.71s`, `cos=0.999669..0.999909`): decode `28.65 tok/s`, prefill `71.21 / 125.35 / 155.04 / 187.38 / 193.70 tok/s`.
   - **512-token teacher-forced PPL** (`PROSE` passage, `n_pred=511`): `PT FP32` **`5.0489`** vs **`XL Q8H-VNNI 4T`** **`5.0480`** (`-0.0009`), **`506/511` (`99.02%`)** top-1 agreement (`eval=18.02s`, `28.35 tok/s`).
+- **`Qwen/Qwen3-1.7B` (`D=2048, NH=16, NKV=8, HD=128, QD=2048, FF=6144, V=151936, NL=28, qk_norm=True, bias=False, tied=True`, `SMAX=320`) on 4-vCPU Intel Xeon (`ROUNDS=3` median, native BF16 HF load, 12 decode steps from `P=5`)**:
+  - Streaming `state_dict_to_q8h()`: **`q8h=1743.77 MiB`** (`-46.9%` vs theoretical BF16 `3281.74 MiB`, `-73.4%` vs theoretical FP32 `6563.47 MiB`), `pack=89.25s`, `py_peak=2034.8 MiB` (no flat `w_f32` alloc); `.q8h` cache `save=7.71s`, **`reload=8.37s` (`10.66x` vs pack)**.
+  - `PT BF16 4T`: decode `7.06 tok/s`, prefill `23.77 / 48.53 / 63.48 / 76.08 / 83.38 tok/s` (`P=5..128`).
+  - **`XL Q8H-VNNI 4T`** (`compile=4.94s`, **`13/13` greedy exact vs `PT BF16`**, `cos=0.998982..0.999813`, `argmax_match=True` across all 5 lengths): decode **`18.18 tok/s` (`2.58x` PT BF16)**, prefill **`31.37 / 69.89 / 81.79 / 99.60 / 102.96 tok/s` (`1.23x–1.44x` PT BF16)**.
+  - `XL Q8H-VNNI 4T --omega-lm-head` (`compile=4.49s`, `+158.23 MiB`, `13/13` greedy exact vs `PT BF16` & standard Q8H-VNNI): decode `18.08 tok/s` (`-0.5%`, within noise — at `D=2048, NL=28`, transformer layers dominate over the LM head), prefill `29.73 / 64.43 / 79.53 / 97.31 / 99.90 tok/s`.
+  - **`xlvks-v2` KV snapshots** (`256`-tok passkey `847291`, raw KV FP32 `57344.0 KiB`):
+    - `q4_spear` post-RoPE naïve: `8512.6 KiB` (`6.74x`), `K=14.67 dB`, `V=20.47 dB`, `cos=0.349593`, `g16=0/16`, passkey **FAIL**.
+    - **`q4_spear` Pre-RoPE+FWHT64+zlib**: **`7580.1 KiB` (`7.57x`)**, **`K=30.57 dB` (`+15.90 dB`)**, `V=21.04 dB`, `cos=0.989844`, `g16=4/16`, passkey **OK** (`'847291.\nThe answer is'`).
+    - `q3_gauss` post-RoPE naïve: `6720.6 KiB` (`8.53x`), `K=4.68 dB`, `V=14.28 dB`, `cos=0.502299`, `g16=0/16`, passkey **FAIL**.
+    - **`q3_gauss` Pre-RoPE+FWHT64+zlib**: **`5931.0 KiB` (`9.67x`)**, **`K=24.60 dB` (`+19.92 dB`)**, `V=15.28 dB`, `cos=0.656824`, `g16=4/16`, passkey **OK** (`'847291.  What is'`).
 
 ## [2.2.0] - 2026-12-29
 

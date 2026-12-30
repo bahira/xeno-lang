@@ -84,6 +84,16 @@ then reports prefill and steady-state decode latency. See the same integration g
 | `Qwen3-0.6B` | **`q4_spear` Pre-RoPE+FWHT64+zlib** | **7569.4 KiB (7.58x)** | **31.03 / 21.14** | **0.995588 / 16/16** | **OK** |
 | `Qwen3-0.6B` | `q3_gauss` post-RoPE naïve | 6384.6 KiB (8.98x) | 4.50 / 14.13 | 0.570049 / 0/16 | FAIL |
 | `Qwen3-0.6B` | **`q3_gauss` Pre-RoPE+FWHT64+zlib** | **5919.6 KiB (9.69x)** | **24.76 / 15.39** | 0.944945 / 4/16 | **OK** |
+| `Qwen3-1.7B` (`57344.0 KiB`) | `q4_spear` post-RoPE naïve | 8512.6 KiB (6.74x) | 14.67 / 20.47 | 0.349593 / 0/16 | FAIL |
+| `Qwen3-1.7B` | **`q4_spear` Pre-RoPE+FWHT64+zlib** | **7580.1 KiB (7.57x)** | **30.57 / 21.04** | **0.989844** / 4/16 | **OK** |
+| `Qwen3-1.7B` | `q3_gauss` post-RoPE naïve | 6720.6 KiB (8.53x) | 4.68 / 14.28 | 0.502299 / 0/16 | FAIL |
+| `Qwen3-1.7B` | **`q3_gauss` Pre-RoPE+FWHT64+zlib** | **5931.0 KiB (9.67x)** | **24.60 / 15.28** | 0.656824 / 4/16 | **OK** |
+
+#### `Qwen/Qwen3-1.7B` (`1.72B`, streaming `state_dict_to_q8h`)
+
+- Packed directly from native BF16 without allocating theoretical flat `f32` (`6563.47 MiB`): **`q8h=1743.77 MiB`** (`-46.9%` vs BF16 `3281.74 MiB`, `-73.4%` vs FP32), `pack=89.25s`, `py_peak=2034.8 MiB`; `.q8h` cache `save=7.71s`, **`reload=8.37s` (`10.66x` vs pack)**.
+- **`XL Q8H-VNNI 4T`** (`13/13` greedy exact vs `PT BF16`, `cos=0.998982..0.999813`): decode **`18.18 tok/s`** vs `PT BF16` `7.06 tok/s` (**`2.58x`**), prefill `P=5/16/32/64/128` **`31.37 / 69.89 / 81.79 / 99.60 / 102.96 tok/s`** vs `PT BF16` `23.77 / 48.53 / 63.48 / 76.08 / 83.38 tok/s` (**`1.23x–1.44x`**).
+- `--omega-lm-head` (`+158.23 MiB`, `13/13` greedy exact): `18.08 tok/s` (`-0.5%`, neutral at `1.7B` where the 28 layers dominate LM-head cost).
 
 ## Dashboard
 
