@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-30
+
 ### Added
 - **Standalone C99 KV gauge codec [`runtime/xl_kv_gauge.h`](runtime/xl_kv_gauge.h) & `xlvks-v2` Pre-RoPE Gauge snapshots ([`notebooks/xl_kv_snap.py`](notebooks/xl_kv_snap.py), [`tests/test_kv_gauge.py`](tests/test_kv_gauge.py))**:
   - Clean-room MIT zero-dep C99 header (adapted from `bahira/xeno` PR #120, registered in `pyproject.toml` `share/xl/runtime`, `-Wall -Wextra -Werror -std=c99 -DNDEBUG -ffp-contract=off`, `-DA..-DW` macro-hygiene, ASan+UBSan, AVX2 + scalar fallback, Clang `#pragma STDC FP_CONTRACT OFF`). Omits `E8-240` and documents all 3 upstream negative controls.

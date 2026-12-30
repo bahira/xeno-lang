@@ -5780,7 +5780,7 @@ def _checker_only_facts(
     *,
     target: str,
     source_name: Optional[str] = None,
-    compiler_version: str = "2.2.0",
+    compiler_version: str = "2.3.0",
 ) -> dict[str, Any]:
     """Build factual capability/call report for GPU targets without CPU SIMD claims."""
     fn_facts: list[dict[str, Any]] = []
@@ -5839,7 +5839,7 @@ def generate_with_facts(
     bounds_check: bool = False,
     line_directives: bool = False,
     source_name: Optional[str] = None,
-    compiler_version: str = "2.2.0",
+    compiler_version: str = "2.3.0",
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Check a merged program and return ``(code, manifest, signed_facts_report)``."""
     ck = Checker(prog)
@@ -5876,7 +5876,7 @@ def compile_source_with_facts(
     require_signature: bool = False,
     bounds_check: bool = False,
     line_directives: bool = False,
-    compiler_version: str = "2.2.0",
+    compiler_version: str = "2.3.0",
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Compile an XL source string and return ``(code, manifest, signed_facts_report)``."""
     from .ast_nodes import Import

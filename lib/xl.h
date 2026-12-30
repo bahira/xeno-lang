@@ -12,10 +12,10 @@
 #include "../runtime/xl_runtime.h"
 
 #define XL_VERSION_MAJOR 2
-#define XL_VERSION_MINOR 2
+#define XL_VERSION_MINOR 3
 #define XL_VERSION_PATCH 0
 #define XL_VERSION ((XL_VERSION_MAJOR << 16) | (XL_VERSION_MINOR << 8) | XL_VERSION_PATCH)
-#define XL_VERSION_STRING "2.2.0"
+#define XL_VERSION_STRING "2.3.0"
 
 unsigned xl_version(void);            /* == XL_VERSION */
 const char *xl_version_string(void);  /* == XL_VERSION_STRING */
