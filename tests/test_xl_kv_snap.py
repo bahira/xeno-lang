@@ -252,3 +252,97 @@ def test_qwen3_config_and_parity_if_transformers(tmp_path: Path):
             assert int(got_q.argmax()) == int(ref_w.argmax())
         finally:
             qw_m.close()
+
+
+def test_kv_snap_v2_gauge_codecs_and_xgv1(tmp_path: Path):
+    # Test both HD=64 and QD!=D HD=128
+    for name, d, nh, nkv, hd in (
+        ("v2-hd64", 64, 4, 2, 64),
+        ("v2-hd128-wide", 64, 4, 2, 128),
+    ):
+        c = models_xl.Config(name=name, D=d, NH=nh, NKV=nkv, HD=hd, FF=128, V=48, NL=2, SMAX=24)
+        w = models_xl.random_weights(c, seed=17)
+        prompt = [2, 8, 13, 1, 19, 5, 11, 7]
+        m1 = models_xl.XLModel(c, w, dtype="f32")
+        m2 = models_xl.XLModel(c, w, dtype="f32")
+        try:
+            lg_ref = m1.prefill(prompt, batched=True)
+            k_ref = m1.kc[:, :len(prompt), :].copy()
+            v_ref = m1.vc[:, :len(prompt), :].copy()
+            mu_k, mu_v = xl_kv_snap.calibrate_kv_gauge(m1, len(prompt), gauge_unwind=True)
+            xgv_p = tmp_path / f"{name}.xgv1"
+            xl_kv_snap.save_xgv1(xgv_p, mu_k, mu_v, n_kv=nkv, head_dim=hd)
+            mk_ld, mv_ld, _ = xl_kv_snap.load_xgv1(xgv_p)
+            assert np.array_equal(mk_ld, mu_k)
+            assert np.array_equal(mv_ld, mu_v)
+
+            seed, pub = ed25519.keygen()
+            for codec in ("q4_spear", "q3_gauss"):
+                p_c = tmp_path / f"{name}_{codec}_c.xlvks"
+                p_np = tmp_path / f"{name}_{codec}_np.xlvks"
+                xl_kv_snap.save_kv_snap(
+                    p_c, m1, len(prompt), codec=codec, compress="zlib",
+                    gauge_unwind=True, rot_block=64, mu_k=mk_ld, mu_v=mv_ld,
+                    ed25519_seed=seed, use_c=True,
+                )
+                xl_kv_snap.save_kv_snap(
+                    p_np, m1, len(prompt), codec=codec, compress="zlib",
+                    gauge_unwind=True, rot_block=64, mu_k=mk_ld, mu_v=mv_ld,
+                    ed25519_seed=seed, use_c=False,
+                )
+                # Identical wire bytes (Ed25519 is deterministic RFC 8032)
+                assert p_c.read_bytes() == p_np.read_bytes()
+
+                m2.kc.fill(123.0)
+                m2.vc.fill(-45.0)
+                snap = xl_kv_snap.load_kv_snap(p_c, m2, ed25519_pubkey=pub, require_ed25519=True, use_c=True)
+                assert snap.header["format"] == "xlvks-v2"
+                assert snap.header["codec"] == codec
+                assert float(np.max(np.abs(m2.kc[:, snap.pos:, :]))) == 0.0
+                assert float(np.max(np.abs(m2.vc[:, snap.pos:, :]))) == 0.0
+
+                def _sqnr(a, b):
+                    err = np.sum((a.astype(np.float64) - b.astype(np.float64)) ** 2)
+                    return 10.0 * np.log10(np.sum(a.astype(np.float64) ** 2) / max(err, 1e-30))
+
+                min_sqnr = 18.0 if codec == "q4_spear" else 13.0
+                assert _sqnr(k_ref, m2.kc[:, :len(prompt), :]) > min_sqnr
+                assert _sqnr(v_ref, m2.vc[:, :len(prompt), :]) > min_sqnr
+                lg_got = m2.step(3, len(prompt))
+                assert np.all(np.isfinite(lg_got)) and np.all(np.isfinite(lg_ref))
+
+            # Tamper checks on v2 (zlib corrupt payload + uncompressed SHA-256 mismatch)
+            raw_z = bytearray(p_c.read_bytes())
+            raw_z[-1] ^= 0x01
+            bad_z = tmp_path / f"{name}_badz.xlvks"
+            bad_z.write_bytes(raw_z)
+            with pytest.raises(ValueError, match="corrupt zlib|sha256 mismatch"):
+                xl_kv_snap.load_kv_snap(bad_z, ed25519_pubkey=pub)
+
+            p_raw = tmp_path / f"{name}_raw.xlvks"
+            xl_kv_snap.save_kv_snap(p_raw, m1, len(prompt), codec="q4_spear", compress="none", ed25519_seed=seed)
+            raw_u = bytearray(p_raw.read_bytes())
+            raw_u[-1] ^= 0x01
+            bad_u = tmp_path / f"{name}_badu.xlvks"
+            bad_u.write_bytes(raw_u)
+            with pytest.raises(ValueError, match="sha256 mismatch"):
+                xl_kv_snap.load_kv_snap(bad_u, ed25519_pubkey=pub)
+
+            # pos=0 roundtrip
+            p0 = tmp_path / f"{name}_pos0.xlvks"
+            xl_kv_snap.save_kv_snap(p0, m1, 0, codec="q4_spear")
+            s0 = xl_kv_snap.load_kv_snap(p0, m2)
+            assert s0.pos == 0 and s0.kc.shape[1] == 0
+        finally:
+            m1.close()
+            m2.close()
+
+    # Reject head_dim not divisible by 64 for v2 codecs
+    c_hd16 = models_xl.Config(name="hd16", D=64, NH=4, NKV=2, HD=16, FF=128, V=48, NL=1, SMAX=16)
+    m_small = models_xl.XLModel(c_hd16, models_xl.random_weights(c_hd16, seed=3), dtype="f32")
+    try:
+        with pytest.raises(ValueError, match="multiple of 64"):
+            xl_kv_snap.save_kv_snap(tmp_path / "bad_hd.xlvks", m_small, 0, codec="q4_spear")
+    finally:
+        m_small.close()
+

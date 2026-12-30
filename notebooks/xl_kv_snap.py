@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Clean-room MIT lossless KV/conv cache snapshot, Ed25519 receipt, and O(1) COW fork.
+"""Clean-room MIT KV/conv cache snapshot (lossless v1 + Q4-SPEAR/Q3-GAUSS Pre-RoPE Gauge v2),
+CRC32C XGV1 calibration table, Ed25519 receipt, and O(1) COW fork.
 
 Works with both ``models_xl.XLModel`` (f32/bf16) and ``models_xl_q8h.XLQ8HModel`` (q8h).
 Zero ``pickle``: atomic ``XLVKS001`` binary format with JSON header, SHA-256 checksum,
@@ -8,11 +9,16 @@ reusing ``xlc_core.ed25519``.
 """
 from __future__ import annotations
 
+import atexit
+import ctypes
 import hashlib
 import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -31,6 +37,539 @@ _HDR_LEN = struct.Struct("<I")
 _STRUCTURAL_SKIP = ("name", "SMAX")
 _MAX_HDR_BYTES = 1_048_576
 
+_KVG_GROUP = 64
+_Q4_BLK_BYTES = 34
+_Q3_BLK_BYTES = 26
+
+_XGV1_MAGIC = b"XGV1"
+_XGV1_VERSION = 1
+_XGV1_FLAG_K = 1
+_XGV1_FLAG_V = 2
+_XGV1_HDR_STRUCT = struct.Struct("<4sIIIII")
+_XGV1_REC_STRUCT = struct.Struct("<iII")
+_XGV1_MAX_REC = 4096
+_XGV1_MAX_DIM = 16384
+
+_Q4_NIBS = np.arange(16, dtype=np.float32) * np.float32(2.0 / 15.0) - np.float32(1.0)
+_Q4_LUT = (_Q4_NIBS * (np.float32(0.5) + np.float32(0.5) * (_Q4_NIBS * _Q4_NIBS))).astype(np.float32)
+
+_Q3_LEVELS = np.array(
+    [
+        -2.1519457, -1.3439092, -0.7560052, -0.2450942,
+        0.2450942, 0.7560052, 1.3439092, 2.1519457,
+    ],
+    dtype=np.float32,
+)
+_Q3_BOUNDS = np.array(
+    [
+        -1.7479274, -1.0499572, -0.5005497, 0.0,
+        0.5005497, 1.0499572, 1.7479274,
+    ],
+    dtype=np.float32,
+)
+
+# Castagnoli CRC32C table (poly 0x82F63B78 reflected), matches runtime/xl_kv_gauge.h
+_CRC32C_TABLE: list[int] = []
+for _i in range(256):
+    _c = _i
+    for _ in range(8):
+        _c = ((_c >> 1) ^ 0x82F63B78) if (_c & 1) else (_c >> 1)
+    _CRC32C_TABLE.append(_c)
+
+
+def _crc32c(data: bytes, init: int = 0) -> int:
+    crc = (~init) & 0xFFFFFFFF
+    tab = _CRC32C_TABLE
+    for b in data:
+        crc = tab[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return (~crc) & 0xFFFFFFFF
+
+
+# --------------------------------------------------------------------------
+# Lazy compiled C99 runtime/xl_kv_gauge.h wrapper (with pure-NumPy fallback)
+# --------------------------------------------------------------------------
+
+_C_LIB_STATE: dict[str, Any] = {"tried": False, "lib": None, "tmpdir": None}
+
+_C_WRAPPER_SRC = r"""
+#include "xl_kv_gauge.h"
+
+int xl_kvg_wrap_q4_pack(
+    const float *src, const float *mu, uint32_t n_rows, uint32_t head_dim,
+    uint32_t rot_block, uint64_t rot_seed, uint8_t *dst_packed) {
+    return xl_kvg_q4_pack_rows_f32(src, mu, n_rows, head_dim, rot_block, rot_seed, dst_packed);
+}
+int xl_kvg_wrap_q4_unpack(
+    const uint8_t *src_packed, const float *mu, uint32_t n_rows, uint32_t head_dim,
+    uint32_t rot_block, uint64_t rot_seed, int restore_mu, float *dst_f32) {
+    return xl_kvg_q4_unpack_rows_f32(src_packed, mu, n_rows, head_dim, rot_block, rot_seed, restore_mu, dst_f32);
+}
+int xl_kvg_wrap_q3_pack(
+    const float *src, const float *mu, uint32_t n_rows, uint32_t head_dim,
+    uint32_t rot_block, uint64_t rot_seed, uint8_t *dst_packed) {
+    return xl_kvg_q3_pack_rows_f32(src, mu, n_rows, head_dim, rot_block, rot_seed, dst_packed);
+}
+int xl_kvg_wrap_q3_unpack(
+    const uint8_t *src_packed, const float *mu, uint32_t n_rows, uint32_t head_dim,
+    uint32_t rot_block, uint64_t rot_seed, int restore_mu, float *dst_f32) {
+    return xl_kvg_q3_unpack_rows_f32(src_packed, mu, n_rows, head_dim, rot_block, rot_seed, restore_mu, dst_f32);
+}
+"""
+
+
+def _cleanup_c_lib() -> None:
+    td = _C_LIB_STATE.get("tmpdir")
+    if td:
+        shutil.rmtree(td, ignore_errors=True)
+        _C_LIB_STATE["tmpdir"] = None
+
+
+atexit.register(_cleanup_c_lib)
+
+
+def _get_kvg_c_lib() -> ctypes.CDLL | None:
+    if _C_LIB_STATE["tried"]:
+        return _C_LIB_STATE["lib"]
+    _C_LIB_STATE["tried"] = True
+    header = Path(ROOT) / "runtime" / "xl_kv_gauge.h"
+    cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+    if not header.is_file() or not cc:
+        return None
+    td = tempfile.mkdtemp(prefix="xl_kvg_py_")
+    src = Path(td) / "wrap.c"
+    ext = ".dll" if sys.platform == "win32" else ".dylib" if sys.platform == "darwin" else ".so"
+    out = Path(td) / f"libxl_kvg{ext}"
+    src.write_text(_C_WRAPPER_SRC, encoding="utf-8")
+    cmd = [cc, "-O3", "-std=c99", "-ffp-contract=off", "-DNDEBUG", "-I", str(header.parent)]
+    if sys.platform == "win32":
+        cmd.extend(["-shared", "-Wl,--export-all-symbols"])
+    else:
+        cmd.extend(["-shared", "-fPIC"])
+    cmd.extend([str(src), "-lm", "-o", str(out)])
+    r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        shutil.rmtree(td, ignore_errors=True)
+        return None
+    lib = ctypes.CDLL(str(out))
+    F = ctypes.POINTER(ctypes.c_float)
+    U8 = ctypes.POINTER(ctypes.c_uint8)
+    U32 = ctypes.c_uint32
+    U64 = ctypes.c_uint64
+    for fn_name in ("xl_kvg_wrap_q4_pack", "xl_kvg_wrap_q3_pack"):
+        fn = getattr(lib, fn_name)
+        fn.argtypes = [F, F, U32, U32, U32, U64, U8]
+        fn.restype = ctypes.c_int
+    for fn_name in ("xl_kvg_wrap_q4_unpack", "xl_kvg_wrap_q3_unpack"):
+        fn = getattr(lib, fn_name)
+        fn.argtypes = [U8, F, U32, U32, U32, U64, ctypes.c_int, F]
+        fn.restype = ctypes.c_int
+    _C_LIB_STATE["tmpdir"] = td
+    _C_LIB_STATE["lib"] = lib
+    return lib
+
+
+# --------------------------------------------------------------------------
+# Split-half RoPE & pure-NumPy Q4-SPEAR / Q3-GAUSS (matches xl_kv_gauge.h)
+# --------------------------------------------------------------------------
+
+def _rope_sincos_table(pos: int, head_dim: int, theta: float) -> tuple[np.ndarray, np.ndarray]:
+    half = head_dim // 2
+    idx = np.arange(half, dtype=np.float64)
+    inv = 1.0 / (float(theta) ** (2.0 * idx / float(head_dim)))
+    ang = np.arange(pos, dtype=np.float64)[:, None] * inv[None, :]
+    return np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
+
+
+def _rope_apply_or_unwind(x_k: np.ndarray, head_dim: int, theta: float, *, unwind: bool) -> np.ndarray:
+    """Apply or unwind split-half RoPE on ``x_k`` of shape ``(n_layers, pos, kv_dim)``."""
+    n_layers, pos, kv_dim = x_k.shape
+    if pos == 0:
+        return np.ascontiguousarray(x_k, dtype=np.float32).copy()
+    n_kv = kv_dim // head_dim
+    half = head_dim // 2
+    c, s = _rope_sincos_table(pos, head_dim, theta)
+    c = c[None, :, None, :]
+    s = s[None, :, None, :]
+    arr = np.ascontiguousarray(x_k, dtype=np.float32).reshape(n_layers, pos, n_kv, head_dim)
+    x0 = arr[..., :half]
+    x1 = arr[..., half:]
+    out = np.empty_like(arr)
+    if unwind:
+        out[..., :half] = x0 * c + x1 * s
+        out[..., half:] = x1 * c - x0 * s
+    else:
+        out[..., :half] = x0 * c - x1 * s
+        out[..., half:] = x1 * c + x0 * s
+    return out.reshape(n_layers, pos, kv_dim)
+
+
+def _fwht_orthonorm_np(buf: np.ndarray, block_size: int) -> np.ndarray:
+    if block_size == 0:
+        return buf
+    shape = buf.shape
+    y = np.ascontiguousarray(buf, dtype=np.float32).reshape(-1, block_size).copy()
+    step = 1
+    while step < block_size:
+        y = y.reshape(y.shape[0], block_size // (2 * step), 2, step)
+        lo = y[..., 0, :].copy()
+        hi = y[..., 1, :].copy()
+        y[..., 0, :] = lo + hi
+        y[..., 1, :] = lo - hi
+        y = y.reshape(y.shape[0], block_size)
+        step *= 2
+    y *= np.float32(1.0 / np.sqrt(np.float32(block_size)))
+    return y.reshape(shape)
+
+
+def _q4_pack_rows_np(src: np.ndarray, mu: np.ndarray | None, rot_block: int) -> bytes:
+    work = np.ascontiguousarray(src, dtype=np.float32)
+    if mu is not None:
+        work = work - np.asarray(mu, dtype=np.float32)[None, :]
+    else:
+        work = work.copy()
+    if rot_block:
+        work = _fwht_orthonorm_np(work, rot_block)
+    blks = work.reshape(-1, _KVG_GROUP)
+    n_blk = blks.shape[0]
+    safe = np.where(np.isfinite(blks), blks, np.float32(0.0))
+    amax = np.minimum(np.abs(safe).max(axis=1), np.float32(65504.0))
+    sc_f16 = amax.astype(np.float16)
+    sc_f32 = sc_f16.astype(np.float32)
+    inv = np.where(np.isfinite(sc_f32) & (sc_f32 > np.float32(1e-12)), np.float32(1.0) / sc_f32, np.float32(0.0))
+
+    nibs = np.empty_like(blks, dtype=np.uint8)
+    for b_i in range(n_blk):
+        iv = inv[b_i]
+        row = blks[b_i]
+        if not np.isfinite(iv) or iv <= np.float32(0.0):
+            nibs[b_i] = 7
+            continue
+        scaled = row * iv
+        dist = np.abs(scaled[:, None] - _Q4_LUT[None, :])
+        q = np.argmin(dist, axis=1).astype(np.uint8)
+        q = np.where(scaled <= np.float32(-1.0), np.uint8(0), q)
+        q = np.where(scaled >= np.float32(1.0), np.uint8(15), q)
+        q = np.where(np.isfinite(row), q, np.uint8(7))
+        nibs[b_i] = q
+
+    out = np.empty((n_blk, _Q4_BLK_BYTES), dtype=np.uint8)
+    out[:, :2] = sc_f16.view(np.uint16).astype("<u2").view(np.uint8).reshape(n_blk, 2)
+    out[:, 2:] = (nibs[:, 0::2] & 0x0F) | ((nibs[:, 1::2] & 0x0F) << 4)
+    return out.tobytes()
+
+
+def _q4_unpack_rows_np(packed: bytes, mu: np.ndarray | None, n_rows: int, head_dim: int, rot_block: int, restore_mu: bool) -> np.ndarray:
+    n_blk = (n_rows * head_dim) // _KVG_GROUP
+    raw = np.frombuffer(packed, dtype=np.uint8, count=n_blk * _Q4_BLK_BYTES).reshape(n_blk, _Q4_BLK_BYTES)
+    sc = raw[:, :2].copy().view("<u2").view(np.float16).astype(np.float32).reshape(n_blk, 1)
+    sc = np.where(np.isfinite(sc), sc, np.float32(0.0))
+    pbytes = raw[:, 2:]
+    nibs = np.empty((n_blk, _KVG_GROUP), dtype=np.uint8)
+    nibs[:, 0::2] = pbytes & 0x0F
+    nibs[:, 1::2] = pbytes >> 4
+    out = (_Q4_LUT[nibs] * sc).reshape(n_rows, head_dim)
+    if rot_block:
+        out = _fwht_orthonorm_np(out, rot_block)
+    if mu is not None and restore_mu:
+        out = out + np.asarray(mu, dtype=np.float32)[None, :]
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _q3_pack_rows_np(src: np.ndarray, mu: np.ndarray | None, rot_block: int) -> bytes:
+    work = np.ascontiguousarray(src, dtype=np.float32)
+    if mu is not None:
+        work = work - np.asarray(mu, dtype=np.float32)[None, :]
+    else:
+        work = work.copy()
+    if rot_block:
+        work = _fwht_orthonorm_np(work, rot_block)
+    blks = work.reshape(-1, _KVG_GROUP)
+    n_blk = blks.shape[0]
+    safe = np.clip(np.where(np.isfinite(blks), blks, np.float32(0.0)), np.float32(-65504.0), np.float32(65504.0))
+
+    # Sequential float32 accumulation matches xl_kvg_q3_pack_block_f32 exactly.
+    out = np.zeros((n_blk, _Q3_BLK_BYTES), dtype=np.uint8)
+    inv64 = np.float32(1.0 / 64.0)
+    for b_i in range(n_blk):
+        row = safe[b_i]
+        sum_sq = np.float32(0.0)
+        for j in range(_KVG_GROUP):
+            v = row[j]
+            sum_sq = np.float32(sum_sq + np.float32(v * v))
+        sigma = np.float32(np.sqrt(np.float32(sum_sq * inv64)))
+        inv_s = np.float32(np.float32(1.0) / sigma) if (np.isfinite(sigma) and sigma > np.float32(1e-12)) else np.float32(0.0)
+        sum_xq = np.float32(0.0)
+        sum_q2 = np.float32(0.0)
+        ql = out[b_i, 2:18]
+        qh = out[b_i, 18:26]
+        for j in range(_KVG_GROUP):
+            v = row[j]
+            zv = np.float32(v * inv_s)
+            if zv >= _Q3_BOUNDS[3]:
+                if zv >= _Q3_BOUNDS[5]:
+                    code = 7 if zv >= _Q3_BOUNDS[6] else 6
+                else:
+                    code = 5 if zv >= _Q3_BOUNDS[4] else 4
+            else:
+                if zv >= _Q3_BOUNDS[1]:
+                    code = 3 if zv >= _Q3_BOUNDS[2] else 2
+                else:
+                    code = 1 if zv >= _Q3_BOUNDS[0] else 0
+            lvl = _Q3_LEVELS[code]
+            sum_xq = np.float32(sum_xq + np.float32(v * lvl))
+            sum_q2 = np.float32(sum_q2 + np.float32(lvl * lvl))
+            ql[j >> 2] |= (code & 3) << ((j & 3) << 1)
+            if code & 4:
+                qh[j >> 3] |= 1 << (j & 7)
+        step_d = np.float32(sum_xq / sum_q2) if (sum_q2 > np.float32(1e-12) and np.isfinite(sum_xq)) else np.float32(0.0)
+        step_d = np.clip(step_d if np.isfinite(step_d) else np.float32(0.0), np.float32(-65504.0), np.float32(65504.0))
+        d_f16 = np.float16(step_d)
+        out[b_i, :2] = np.array([d_f16], dtype="<f2").view(np.uint8)
+    return out.tobytes()
+
+
+def _q3_unpack_rows_np(packed: bytes, mu: np.ndarray | None, n_rows: int, head_dim: int, rot_block: int, restore_mu: bool) -> np.ndarray:
+    n_blk = (n_rows * head_dim) // _KVG_GROUP
+    raw = np.frombuffer(packed, dtype=np.uint8, count=n_blk * _Q3_BLK_BYTES).reshape(n_blk, _Q3_BLK_BYTES)
+    step_d = raw[:, :2].copy().view("<u2").view(np.float16).astype(np.float32).reshape(n_blk, 1)
+    step_d = np.where(np.isfinite(step_d), step_d, np.float32(0.0))
+    ql = raw[:, 2:18]
+    qh = raw[:, 18:26]
+    codes = np.empty((n_blk, _KVG_GROUP), dtype=np.uint8)
+    for j in range(_KVG_GROUP):
+        lo = (ql[:, j >> 2] >> ((j & 3) << 1)) & 3
+        hi = (qh[:, j >> 3] >> (j & 7)) & 1
+        codes[:, j] = lo | (hi << 2)
+    out = (_Q3_LEVELS[codes] * step_d).reshape(n_rows, head_dim)
+    if rot_block:
+        out = _fwht_orthonorm_np(out, rot_block)
+    if mu is not None and restore_mu:
+        out = out + np.asarray(mu, dtype=np.float32)[None, :]
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _pack_rows(src: np.ndarray, mu: np.ndarray | None, codec: str, rot_block: int, use_c: bool | None) -> bytes:
+    n_rows, head_dim = src.shape
+    blk_bytes = _Q4_BLK_BYTES if codec == "q4_spear" else _Q3_BLK_BYTES
+    if n_rows == 0:
+        return b""
+    lib = _get_kvg_c_lib() if (use_c is not False) else None
+    if lib is not None:
+        src_c = np.ascontiguousarray(src, dtype=np.float32)
+        mu_c = np.ascontiguousarray(mu, dtype=np.float32) if mu is not None else None
+        out = np.empty(((n_rows * head_dim) // _KVG_GROUP) * blk_bytes, dtype=np.uint8)
+        fn = lib.xl_kvg_wrap_q4_pack if codec == "q4_spear" else lib.xl_kvg_wrap_q3_pack
+        F = ctypes.POINTER(ctypes.c_float)
+        U8 = ctypes.POINTER(ctypes.c_uint8)
+        rc = fn(
+            src_c.ctypes.data_as(F),
+            mu_c.ctypes.data_as(F) if mu_c is not None else F(),
+            n_rows,
+            head_dim,
+            rot_block,
+            0,
+            out.ctypes.data_as(U8),
+        )
+        if rc != 0:
+            raise RuntimeError(f"xl_kv_gauge {codec} pack failed with rc={rc}")
+        return out.tobytes()
+    if codec == "q4_spear":
+        return _q4_pack_rows_np(src, mu, rot_block)
+    return _q3_pack_rows_np(src, mu, rot_block)
+
+
+def _unpack_rows(
+    packed: bytes,
+    mu: np.ndarray | None,
+    n_rows: int,
+    head_dim: int,
+    codec: str,
+    rot_block: int,
+    *,
+    restore_mu: bool = True,
+    use_c: bool | None = None,
+) -> np.ndarray:
+    if n_rows == 0:
+        return np.zeros((0, head_dim), dtype=np.float32)
+    lib = _get_kvg_c_lib() if (use_c is not False) else None
+    if lib is not None:
+        in_c = np.frombuffer(packed, dtype=np.uint8)
+        mu_c = np.ascontiguousarray(mu, dtype=np.float32) if mu is not None else None
+        out = np.empty((n_rows, head_dim), dtype=np.float32)
+        fn = lib.xl_kvg_wrap_q4_unpack if codec == "q4_spear" else lib.xl_kvg_wrap_q3_unpack
+        F = ctypes.POINTER(ctypes.c_float)
+        U8 = ctypes.POINTER(ctypes.c_uint8)
+        rc = fn(
+            in_c.ctypes.data_as(U8),
+            mu_c.ctypes.data_as(F) if mu_c is not None else F(),
+            n_rows,
+            head_dim,
+            rot_block,
+            0,
+            1 if restore_mu else 0,
+            out.ctypes.data_as(F),
+        )
+        if rc != 0:
+            raise RuntimeError(f"xl_kv_gauge {codec} unpack failed with rc={rc}")
+        return out
+    if codec == "q4_spear":
+        return _q4_unpack_rows_np(packed, mu, n_rows, head_dim, rot_block, restore_mu)
+    return _q3_unpack_rows_np(packed, mu, n_rows, head_dim, rot_block, restore_mu)
+
+
+# --------------------------------------------------------------------------
+# Gauge Calibration & CRC32C XGV1 Table (wire-compatible with xl_kv_gauge.h)
+# --------------------------------------------------------------------------
+
+def calibrate_kv_gauge(
+    model: Any,
+    pos: int,
+    *,
+    gauge_unwind: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-layer per-KV-head FP64 means ``(mu_k, mu_v)`` of shape ``(NL, kv_dim)``."""
+    pos_i = int(pos)
+    if pos_i < 0 or pos_i > int(model.c.SMAX):
+        raise ValueError(f"pos out of bounds: {pos_i} not in [0, {model.c.SMAX}]")
+    n_layers, _, kv_dim = model.kc.shape
+    if pos_i == 0:
+        return (
+            np.zeros((n_layers, kv_dim), dtype=np.float32),
+            np.zeros((n_layers, kv_dim), dtype=np.float32),
+        )
+    k_src = np.ascontiguousarray(model.kc[:, :pos_i, :], dtype=np.float32)
+    if gauge_unwind:
+        k_src = _rope_apply_or_unwind(k_src, int(model.c.HD), float(model.c.theta), unwind=True)
+    v_src = np.ascontiguousarray(model.vc[:, :pos_i, :], dtype=np.float32)
+    mu_k = k_src.astype(np.float64).mean(axis=1).astype(np.float32)
+    mu_v = v_src.astype(np.float64).mean(axis=1).astype(np.float32)
+    return np.ascontiguousarray(mu_k), np.ascontiguousarray(mu_v)
+
+
+def save_xgv1(
+    path: str | os.PathLike[str],
+    mu_k: np.ndarray | None,
+    mu_v: np.ndarray | None,
+    *,
+    n_kv: int,
+    head_dim: int,
+) -> Path:
+    """Atomically write CRC32C-verified ``XGV1`` calibration blob (matches ``xl_kv_gauge.h``)."""
+    if n_kv <= 0 or head_dim <= 0 or n_kv > _XGV1_MAX_DIM or head_dim > _XGV1_MAX_DIM:
+        raise ValueError(f"invalid XGV1 dims: n_kv={n_kv}, head_dim={head_dim}")
+    flags = (_XGV1_FLAG_K if mu_k is not None else 0) | (_XGV1_FLAG_V if mu_v is not None else 0)
+    kv_dim = n_kv * head_dim
+    n_rec = 0
+    if mu_k is not None:
+        mk = np.ascontiguousarray(mu_k, dtype=np.float32)
+        if mk.ndim != 2 or mk.shape[1] != kv_dim or not np.all(np.isfinite(mk)):
+            raise ValueError(f"invalid mu_k shape/values: {mk.shape}, expected (*, {kv_dim}) finite")
+        n_rec = mk.shape[0]
+    else:
+        mk = None
+    if mu_v is not None:
+        mv = np.ascontiguousarray(mu_v, dtype=np.float32)
+        if mv.ndim != 2 or mv.shape[1] != kv_dim or not np.all(np.isfinite(mv)):
+            raise ValueError(f"invalid mu_v shape/values: {mv.shape}, expected (*, {kv_dim}) finite")
+        if mk is not None and mv.shape[0] != n_rec:
+            raise ValueError(f"mu_k/mu_v layer count mismatch: {n_rec} vs {mv.shape[0]}")
+        n_rec = mv.shape[0]
+    else:
+        mv = None
+    if n_rec > _XGV1_MAX_REC:
+        raise ValueError(f"XGV1 n_rec={n_rec} exceeds max {_XGV1_MAX_REC}")
+
+    chunks: list[bytes] = []
+    for layer_id in range(n_rec):
+        chunks.append(_XGV1_REC_STRUCT.pack(layer_id, n_kv, head_dim))
+        if mk is not None:
+            chunks.append(mk[layer_id].astype("<f4", copy=False).tobytes())
+        if mv is not None:
+            chunks.append(mv[layer_id].astype("<f4", copy=False).tobytes())
+    payload = b"".join(chunks)
+    pay_crc = _crc32c(payload, 0) if payload else 0
+    header = _XGV1_HDR_STRUCT.pack(_XGV1_MAGIC, _XGV1_VERSION, n_rec, flags, len(payload), pay_crc)
+
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(header)
+            f.write(payload)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return dst
+
+
+def load_xgv1(path: str | os.PathLike[str]) -> tuple[np.ndarray | None, np.ndarray | None, list[dict[str, int]]]:
+    """Load and verify a CRC32C ``XGV1`` calibration blob."""
+    raw = Path(path).read_bytes()
+    if len(raw) < _XGV1_HDR_STRUCT.size:
+        raise ValueError(f"truncated XGV1 file: {path}")
+    magic, version, n_rec, flags, pay_len, pay_crc = _XGV1_HDR_STRUCT.unpack_from(raw, 0)
+    if magic != _XGV1_MAGIC or version != _XGV1_VERSION:
+        raise ValueError(f"invalid XGV1 magic/version in {path}: {magic!r} v{version}")
+    if n_rec > _XGV1_MAX_REC:
+        raise ValueError(f"XGV1 record count exceeds limit in {path}: {n_rec}")
+    if (flags & ~(_XGV1_FLAG_K | _XGV1_FLAG_V)) != 0:
+        raise ValueError(f"invalid XGV1 flags in {path}: {flags:#x}")
+    if pay_len != len(raw) - _XGV1_HDR_STRUCT.size:
+        raise ValueError(f"XGV1 payload length mismatch in {path}")
+    payload = raw[_XGV1_HDR_STRUCT.size:]
+    got_crc = _crc32c(payload, 0) if pay_len > 0 else 0
+    if got_crc != pay_crc:
+        raise ValueError(f"XGV1 CRC32C mismatch in {path}: got {got_crc:#010x}, expected {pay_crc:#010x}")
+    if n_rec == 0:
+        if pay_len != 0:
+            raise ValueError(f"XGV1 trailing bytes with n_rec=0 in {path}")
+        return None, None, []
+
+    off = 0
+    meta: list[dict[str, int]] = []
+    mk_rows: list[np.ndarray] = []
+    mv_rows: list[np.ndarray] = []
+    for _ in range(n_rec):
+        if len(payload) - off < _XGV1_REC_STRUCT.size:
+            raise ValueError(f"truncated XGV1 record header in {path}")
+        lid, n_kv, head_dim = _XGV1_REC_STRUCT.unpack_from(payload, off)
+        off += _XGV1_REC_STRUCT.size
+        if n_kv == 0 or head_dim == 0 or n_kv > _XGV1_MAX_DIM or head_dim > _XGV1_MAX_DIM:
+            raise ValueError(f"invalid XGV1 record dims in {path}: n_kv={n_kv}, head_dim={head_dim}")
+        nelem = n_kv * head_dim
+        fbytes = nelem * 4
+        meta.append({"layer_id": int(lid), "n_kv": int(n_kv), "head_dim": int(head_dim)})
+        if flags & _XGV1_FLAG_K:
+            if len(payload) - off < fbytes:
+                raise ValueError(f"truncated XGV1 mu_k in {path}")
+            arr = np.frombuffer(payload, dtype="<f4", count=nelem, offset=off).astype(np.float32, copy=True)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"non-finite XGV1 mu_k in {path}")
+            mk_rows.append(arr)
+            off += fbytes
+        if flags & _XGV1_FLAG_V:
+            if len(payload) - off < fbytes:
+                raise ValueError(f"truncated XGV1 mu_v in {path}")
+            arr = np.frombuffer(payload, dtype="<f4", count=nelem, offset=off).astype(np.float32, copy=True)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"non-finite XGV1 mu_v in {path}")
+            mv_rows.append(arr)
+            off += fbytes
+    if off != len(payload):
+        raise ValueError(f"trailing XGV1 payload bytes in {path}")
+    mu_k = np.stack(mk_rows, axis=0) if mk_rows else None
+    mu_v = np.stack(mv_rows, axis=0) if mv_rows else None
+    return mu_k, mu_v, meta
+
+
+# --------------------------------------------------------------------------
+# KV/Conv Snapshots: xlvks-v1 (lossless f32) and xlvks-v2 (Q4-SPEAR/Q3-GAUSS)
+# --------------------------------------------------------------------------
 
 def _structural_cfg(c: Any) -> dict[str, Any]:
     d = asdict(c)
@@ -54,7 +593,7 @@ def _ed25519_sign_message(hdr_unsigned: dict[str, Any]) -> bytes:
 
 @dataclass
 class KVSnap:
-    """Loaded lossless KV/conv cache snapshot."""
+    """Loaded lossless or Q4-SPEAR/Q3-GAUSS KV/conv cache snapshot."""
 
     kc: np.ndarray
     vc: np.ndarray
@@ -67,6 +606,13 @@ class KVSnap:
         return int(self.kc.nbytes + self.vc.nbytes + self.cc.nbytes)
 
 
+def _validate_rot_block(head_dim: int, rot_block: int) -> None:
+    if head_dim <= 0 or (head_dim % _KVG_GROUP) != 0:
+        raise ValueError(f"head_dim={head_dim} must be a positive multiple of {_KVG_GROUP} for gauge KV codecs")
+    if rot_block < 0 or (rot_block != 0 and ((rot_block & (rot_block - 1)) != 0 or (head_dim % rot_block) != 0)):
+        raise ValueError(f"invalid rot_block={rot_block} for head_dim={head_dim}")
+
+
 def save_kv_snap(
     path: str | os.PathLike[str],
     model: Any,
@@ -74,10 +620,23 @@ def save_kv_snap(
     *,
     compress: str = "none",
     ed25519_seed: bytes | None = None,
+    codec: str = "f32",
+    gauge_unwind: bool = True,
+    rot_block: int = 64,
+    mu_k: np.ndarray | None = None,
+    mu_v: np.ndarray | None = None,
+    use_c: bool | None = None,
 ) -> Path:
-    """Atomically save active KV/conv cache ``[0..pos)`` with SHA-256 and optional Ed25519 receipt."""
+    """Atomically save active KV/conv cache ``[0..pos)`` with SHA-256 and optional Ed25519 receipt.
+
+    ``codec='f32'`` (default) writes lossless ``xlvks-v1``.
+    ``codec='q4_spear'`` (4.25 bpe) and ``codec='q3_gauss'`` (3.25 bpe) write ``xlvks-v2``
+    with Pre-RoPE Gauge Unwind, per-KV-head centering, and block-FWHT rotation.
+    """
     if compress not in ("none", "zlib"):
         raise ValueError(f"unsupported compress mode: {compress!r} (expected 'none' or 'zlib')")
+    if codec not in ("f32", "q4_spear", "q3_gauss"):
+        raise ValueError(f"unsupported codec: {codec!r} (expected 'f32', 'q4_spear', or 'q3_gauss')")
     pos_i = int(pos)
     if pos_i < 0 or pos_i > int(model.c.SMAX):
         raise ValueError(f"pos out of bounds: {pos_i} not in [0, {model.c.SMAX}]")
@@ -85,24 +644,98 @@ def save_kv_snap(
     kc = np.ascontiguousarray(model.kc[:, :pos_i, :], dtype=np.float32)
     vc = np.ascontiguousarray(model.vc[:, :pos_i, :], dtype=np.float32)
     cc = np.ascontiguousarray(model.cc, dtype=np.float32)
-    raw_bytes = kc.tobytes() + vc.tobytes() + cc.tobytes()
-    payload = zlib.compress(raw_bytes, level=1) if compress == "zlib" else raw_bytes
 
-    hdr_obj: dict[str, Any] = {
-        "format": "xlvks-v1",
-        "compress": compress,
-        "pos": pos_i,
-        "n_layers": int(kc.shape[0]),
-        "kv_dim": int(kc.shape[2]),
-        "conv_k": int(cc.shape[1]),
-        "conv_dim": int(cc.shape[2]),
-        "config": _structural_cfg(model.c),
-        "kc_bytes": int(kc.nbytes),
-        "vc_bytes": int(vc.nbytes),
-        "cc_bytes": int(cc.nbytes),
-        "payload_bytes": len(payload),
-        "sha256": _raw_sha256(kc, vc, cc),
-    }
+    if codec == "f32":
+        raw_bytes = kc.tobytes() + vc.tobytes() + cc.tobytes()
+        payload = zlib.compress(raw_bytes, level=1) if compress == "zlib" else raw_bytes
+        hdr_obj: dict[str, Any] = {
+            "format": "xlvks-v1",
+            "compress": compress,
+            "pos": pos_i,
+            "n_layers": int(kc.shape[0]),
+            "kv_dim": int(kc.shape[2]),
+            "conv_k": int(cc.shape[1]),
+            "conv_dim": int(cc.shape[2]),
+            "config": _structural_cfg(model.c),
+            "kc_bytes": int(kc.nbytes),
+            "vc_bytes": int(vc.nbytes),
+            "cc_bytes": int(cc.nbytes),
+            "payload_bytes": len(payload),
+            "sha256": _raw_sha256(kc, vc, cc),
+        }
+    else:
+        n_layers, _, kv_dim = kc.shape
+        head_dim = int(model.c.HD)
+        n_kv = int(model.c.NKV)
+        if n_kv * head_dim != kv_dim:
+            raise ValueError(f"kv_dim={kv_dim} != NKV*HD={n_kv}*{head_dim}")
+        _validate_rot_block(head_dim, int(rot_block))
+        theta = float(model.c.theta)
+
+        k_work = _rope_apply_or_unwind(kc, head_dim, theta, unwind=True) if (gauge_unwind and pos_i > 0) else kc
+        if mu_k is None:
+            mk = (
+                k_work.astype(np.float64).mean(axis=1).astype(np.float32)
+                if pos_i > 0
+                else np.zeros((n_layers, kv_dim), dtype=np.float32)
+            )
+        else:
+            mk = np.ascontiguousarray(mu_k, dtype=np.float32)
+            if mk.shape != (n_layers, kv_dim) or not np.all(np.isfinite(mk)):
+                raise ValueError(f"invalid mu_k shape/values: {mk.shape}, expected {(n_layers, kv_dim)} finite")
+        if mu_v is None:
+            mv = (
+                vc.astype(np.float64).mean(axis=1).astype(np.float32)
+                if pos_i > 0
+                else np.zeros((n_layers, kv_dim), dtype=np.float32)
+            )
+        else:
+            mv = np.ascontiguousarray(mu_v, dtype=np.float32)
+            if mv.shape != (n_layers, kv_dim) or not np.all(np.isfinite(mv)):
+                raise ValueError(f"invalid mu_v shape/values: {mv.shape}, expected {(n_layers, kv_dim)} finite")
+
+        k_parts: list[bytes] = []
+        v_parts: list[bytes] = []
+        if pos_i > 0:
+            k_heads = k_work.reshape(n_layers, pos_i, n_kv, head_dim)
+            v_heads = vc.reshape(n_layers, pos_i, n_kv, head_dim)
+            mk_heads = mk.reshape(n_layers, n_kv, head_dim)
+            mv_heads = mv.reshape(n_layers, n_kv, head_dim)
+            for layer in range(n_layers):
+                for h_idx in range(n_kv):
+                    k_parts.append(_pack_rows(k_heads[layer, :, h_idx, :], mk_heads[layer, h_idx], codec, int(rot_block), use_c))
+                    v_parts.append(_pack_rows(v_heads[layer, :, h_idx, :], mv_heads[layer, h_idx], codec, int(rot_block), use_c))
+        k_packed = b"".join(k_parts)
+        v_packed = b"".join(v_parts)
+        mk_bytes = mk.astype("<f4", copy=False).tobytes()
+        mv_bytes = mv.astype("<f4", copy=False).tobytes()
+        cc_bytes_raw = cc.astype("<f4", copy=False).tobytes()
+        raw_bytes = mk_bytes + mv_bytes + k_packed + v_packed + cc_bytes_raw
+        payload = zlib.compress(raw_bytes, level=1) if compress == "zlib" else raw_bytes
+        hdr_obj = {
+            "format": "xlvks-v2",
+            "codec": codec,
+            "compress": compress,
+            "gauge_unwind": bool(gauge_unwind),
+            "rot_block": int(rot_block),
+            "pos": pos_i,
+            "n_layers": int(n_layers),
+            "n_kv": int(n_kv),
+            "head_dim": int(head_dim),
+            "kv_dim": int(kv_dim),
+            "theta": theta,
+            "conv_k": int(cc.shape[1]),
+            "conv_dim": int(cc.shape[2]),
+            "config": _structural_cfg(model.c),
+            "mu_k_bytes": len(mk_bytes),
+            "mu_v_bytes": len(mv_bytes),
+            "k_pack_bytes": len(k_packed),
+            "v_pack_bytes": len(v_packed),
+            "cc_bytes": len(cc_bytes_raw),
+            "payload_bytes": len(payload),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        }
+
     if ed25519_seed is not None:
         if len(ed25519_seed) != 32:
             raise ValueError("ed25519_seed must be exactly 32 bytes")
@@ -142,8 +775,9 @@ def load_kv_snap(
     verify_sha256: bool = True,
     ed25519_pubkey: bytes | None = None,
     require_ed25519: bool = False,
+    use_c: bool | None = None,
 ) -> KVSnap:
-    """Load, verify, and optionally restore a lossless ``XLVKS001`` KV/conv snapshot."""
+    """Load, verify, and optionally restore an ``xlvks-v1`` or ``xlvks-v2`` KV/conv snapshot."""
     p = Path(path)
     fsize = p.stat().st_size
     if fsize < len(_SNAP_MAGIC) + _HDR_LEN.size:
@@ -156,8 +790,9 @@ def load_kv_snap(
         if hdr_len > _MAX_HDR_BYTES or len(_SNAP_MAGIC) + _HDR_LEN.size + hdr_len > fsize:
             raise ValueError(f"corrupt kv snap header length in {p}: {hdr_len}")
         hdr = json.loads(f.read(hdr_len).decode("utf-8"))
-        if hdr.get("format") != "xlvks-v1":
-            raise ValueError(f"unsupported kv snap format in {p}: {hdr.get('format')!r}")
+        fmt = hdr.get("format")
+        if fmt not in ("xlvks-v1", "xlvks-v2"):
+            raise ValueError(f"unsupported kv snap format in {p}: {fmt!r}")
         compress = hdr.get("compress")
         if compress not in ("none", "zlib"):
             raise ValueError(f"unsupported kv snap compress mode in {p}: {compress!r}")
@@ -174,16 +809,8 @@ def load_kv_snap(
     kv_dim = int(hdr["kv_dim"])
     conv_k = int(hdr["conv_k"])
     conv_dim = int(hdr["conv_dim"])
-    kc_b = int(hdr["kc_bytes"])
-    vc_b = int(hdr["vc_bytes"])
-    cc_b = int(hdr["cc_bytes"])
     if pos < 0 or n_layers < 0 or kv_dim < 0 or conv_k < 0 or conv_dim < 0:
         raise ValueError(f"negative dimension in kv snap header: {p}")
-    want_kc = n_layers * pos * kv_dim * 4
-    want_vc = n_layers * pos * kv_dim * 4
-    want_cc = n_layers * conv_k * conv_dim * 4
-    if kc_b != want_kc or vc_b != want_vc or cc_b != want_cc:
-        raise ValueError(f"kv snap byte count mismatch in {p}")
 
     # Verify optional/required Ed25519 receipt over header metadata + SHA-256.
     ed_block = hdr.get("ed25519")
@@ -205,19 +832,91 @@ def load_kv_snap(
         if not ed25519.verify(pub, msg, sig):
             raise ValueError(f"invalid ed25519 signature in {p}")
 
-    raw_bytes = zlib.decompress(payload) if compress == "zlib" else payload
-    raw_total = kc_b + vc_b + cc_b
-    if len(raw_bytes) != raw_total:
-        raise ValueError(f"kv snap decompressed size mismatch in {p}: got {len(raw_bytes)}, expected {raw_total}")
+    try:
+        raw_bytes = zlib.decompress(payload) if compress == "zlib" else payload
+    except zlib.error as exc:
+        raise ValueError(f"corrupt zlib payload in {p}: {exc}") from exc
 
-    kc = np.frombuffer(raw_bytes, dtype=np.float32, count=kc_b // 4, offset=0).copy().reshape(n_layers, pos, kv_dim)
-    vc = np.frombuffer(raw_bytes, dtype=np.float32, count=vc_b // 4, offset=kc_b).copy().reshape(n_layers, pos, kv_dim)
-    cc = np.frombuffer(raw_bytes, dtype=np.float32, count=cc_b // 4, offset=kc_b + vc_b).copy().reshape(n_layers, conv_k, conv_dim)
+    if fmt == "xlvks-v1":
+        kc_b = int(hdr["kc_bytes"])
+        vc_b = int(hdr["vc_bytes"])
+        cc_b = int(hdr["cc_bytes"])
+        want_kc = n_layers * pos * kv_dim * 4
+        want_vc = n_layers * pos * kv_dim * 4
+        want_cc = n_layers * conv_k * conv_dim * 4
+        if kc_b != want_kc or vc_b != want_vc or cc_b != want_cc:
+            raise ValueError(f"kv snap byte count mismatch in {p}")
+        raw_total = kc_b + vc_b + cc_b
+        if len(raw_bytes) != raw_total:
+            raise ValueError(f"kv snap decompressed size mismatch in {p}: got {len(raw_bytes)}, expected {raw_total}")
+        kc = np.frombuffer(raw_bytes, dtype=np.float32, count=kc_b // 4, offset=0).copy().reshape(n_layers, pos, kv_dim)
+        vc = np.frombuffer(raw_bytes, dtype=np.float32, count=vc_b // 4, offset=kc_b).copy().reshape(n_layers, pos, kv_dim)
+        cc = np.frombuffer(raw_bytes, dtype=np.float32, count=cc_b // 4, offset=kc_b + vc_b).copy().reshape(n_layers, conv_k, conv_dim)
+        if verify_sha256:
+            digest = _raw_sha256(kc, vc, cc)
+            if digest != hdr.get("sha256"):
+                raise ValueError(f"kv snap sha256 mismatch in {p}: got {digest}, expected {hdr.get('sha256')}")
+    else:
+        codec = hdr.get("codec")
+        if codec not in ("q4_spear", "q3_gauss"):
+            raise ValueError(f"unsupported kv snap v2 codec in {p}: {codec!r}")
+        gauge_unwind = bool(hdr["gauge_unwind"])
+        rot_block = int(hdr["rot_block"])
+        n_kv = int(hdr["n_kv"])
+        head_dim = int(hdr["head_dim"])
+        theta = float(hdr["theta"])
+        if n_kv <= 0 or n_kv * head_dim != kv_dim:
+            raise ValueError(f"invalid kv snap v2 head dims in {p}: n_kv={n_kv}, head_dim={head_dim}, kv_dim={kv_dim}")
+        _validate_rot_block(head_dim, rot_block)
+        blk_bytes = _Q4_BLK_BYTES if codec == "q4_spear" else _Q3_BLK_BYTES
+        per_head_pack = ((pos * head_dim) // _KVG_GROUP) * blk_bytes
+        want_mu = n_layers * kv_dim * 4
+        want_pack = n_layers * n_kv * per_head_pack
+        want_cc = n_layers * conv_k * conv_dim * 4
+        mk_b = int(hdr["mu_k_bytes"])
+        mv_b = int(hdr["mu_v_bytes"])
+        kp_b = int(hdr["k_pack_bytes"])
+        vp_b = int(hdr["v_pack_bytes"])
+        cc_b = int(hdr["cc_bytes"])
+        if mk_b != want_mu or mv_b != want_mu or kp_b != want_pack or vp_b != want_pack or cc_b != want_cc:
+            raise ValueError(f"kv snap v2 byte count mismatch in {p}")
+        raw_total = mk_b + mv_b + kp_b + vp_b + cc_b
+        if len(raw_bytes) != raw_total:
+            raise ValueError(f"kv snap v2 decompressed size mismatch in {p}: got {len(raw_bytes)}, expected {raw_total}")
+        if verify_sha256:
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            if digest != hdr.get("sha256"):
+                raise ValueError(f"kv snap sha256 mismatch in {p}: got {digest}, expected {hdr.get('sha256')}")
+        off = 0
+        mk = np.frombuffer(raw_bytes, dtype="<f4", count=n_layers * kv_dim, offset=off).astype(np.float32, copy=True).reshape(n_layers, n_kv, head_dim)
+        off += mk_b
+        mv = np.frombuffer(raw_bytes, dtype="<f4", count=n_layers * kv_dim, offset=off).astype(np.float32, copy=True).reshape(n_layers, n_kv, head_dim)
+        off += mv_b
+        if not np.all(np.isfinite(mk)) or not np.all(np.isfinite(mv)):
+            raise ValueError(f"non-finite gauge mean in kv snap v2: {p}")
+        k_packed = raw_bytes[off:off + kp_b]
+        off += kp_b
+        v_packed = raw_bytes[off:off + vp_b]
+        off += vp_b
+        cc = np.frombuffer(raw_bytes, dtype="<f4", count=cc_b // 4, offset=off).astype(np.float32, copy=True).reshape(n_layers, conv_k, conv_dim)
 
-    if verify_sha256:
-        digest = _raw_sha256(kc, vc, cc)
-        if digest != hdr.get("sha256"):
-            raise ValueError(f"kv snap sha256 mismatch in {p}: got {digest}, expected {hdr.get('sha256')}")
+        kc = np.zeros((n_layers, pos, kv_dim), dtype=np.float32)
+        vc = np.zeros((n_layers, pos, kv_dim), dtype=np.float32)
+        if pos > 0:
+            k_heads = kc.reshape(n_layers, pos, n_kv, head_dim)
+            v_heads = vc.reshape(n_layers, pos, n_kv, head_dim)
+            cur = 0
+            for layer in range(n_layers):
+                for h_idx in range(n_kv):
+                    k_heads[layer, :, h_idx, :] = _unpack_rows(
+                        k_packed[cur:cur + per_head_pack], mk[layer, h_idx], pos, head_dim, codec, rot_block, restore_mu=True, use_c=use_c,
+                    )
+                    v_heads[layer, :, h_idx, :] = _unpack_rows(
+                        v_packed[cur:cur + per_head_pack], mv[layer, h_idx], pos, head_dim, codec, rot_block, restore_mu=True, use_c=use_c,
+                    )
+                    cur += per_head_pack
+            if gauge_unwind:
+                kc = _rope_apply_or_unwind(kc, head_dim, theta, unwind=False)
 
     if model is not None:
         if hdr.get("config") != _structural_cfg(model.c):

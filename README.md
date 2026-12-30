@@ -69,9 +69,21 @@ then reports prefill and steady-state decode latency. See the same integration g
 | **`XL Q8H-VNNI 4T`** | **604.15** | **43.41** | **79.65 / 204.41 / 280.31** | 0.999703 / 0.999679 |
 | **`XL Q8H-VNNI 4T --omega-lm-head`** | 604.15 (+79.4) | **46.31** | 74.93 / 201.08 / 247.77 | 0.999703 / 0.999679 |
 
-- `.q8h` cache (`604.15 MiB`): `pack=24.65s`, `save=0.68s`, `reload=0.75s` (**`33.07x`** vs pack).
+- `.q8h` cache (`604.15 MiB`): `pack=24.65s`, `save=0.68s`, `reload=0.75s` (**`33.07x`** vs pack). Streaming `state_dict_to_q8h()` is bit-exact vs `f32_to_q8h(hf_weights)` while cutting Python peak RAM from `2,950.7 MiB` to **`676.93 MiB` (`-77.1%`)** and pack time `32.28s -> 24.60s`.
 - 512-token teacher-forced PPL (`n_pred=511`): `PT FP32` `5.0489` vs **`XL Q8H-VNNI 4T`** **`5.0480`** (`506/511` = `99.02%` top-1 agreement).
 - At `P=64`, `XL BF16` (`252.57 tok/s`) slightly edges `XL Q8H-VNNI` (`247.94 tok/s`); both beat `PT FP32` (`179.58`) and `PT BF16` (`190.36`).
+- **Pre-RoPE Gauge KV snapshots (`runtime/xl_kv_gauge.h` + `notebooks/xl_kv_snap.py`, `xlvks-v2`, 256-tok passkey `847291`)**:
+
+| Model (raw KV f32) | Variant | Size (ratio) | `K / V` SQNR (dB) | `cos` / `g16` | Passkey |
+|---|---|---:|---:|---:|---|
+| `Qwen2.5-0.5B` (`6144.0 KiB`) | `q4_spear` post-RoPE naïve | 1092.6 KiB (5.62x) | 17.62 / 20.18 | 0.731440 / 3/16 | FAIL |
+| `Qwen2.5-0.5B` | **`q4_spear` Pre-RoPE+FWHT64+zlib** | **810.6 KiB (7.58x)** | **39.35 / 21.17** | **0.997493 / 16/16** | **OK** |
+| `Qwen2.5-0.5B` | `q3_gauss` post-RoPE naïve | 900.6 KiB (6.82x) | 8.28 / 13.04 | 0.602172 / 0/16 | FAIL |
+| `Qwen2.5-0.5B` | **`q3_gauss` Pre-RoPE+FWHT64+zlib** | **634.2 KiB (9.69x)** | **33.65 / 15.42** | 0.922737 / **16/16** | **OK** |
+| `Qwen3-0.6B` (`57344.0 KiB`) | `q4_spear` post-RoPE naïve | 8176.6 KiB (7.01x) | 14.23 / 20.42 | 0.842031 / 1/16 | FAIL |
+| `Qwen3-0.6B` | **`q4_spear` Pre-RoPE+FWHT64+zlib** | **7569.4 KiB (7.58x)** | **31.03 / 21.14** | **0.995588 / 16/16** | **OK** |
+| `Qwen3-0.6B` | `q3_gauss` post-RoPE naïve | 6384.6 KiB (8.98x) | 4.50 / 14.13 | 0.570049 / 0/16 | FAIL |
+| `Qwen3-0.6B` | **`q3_gauss` Pre-RoPE+FWHT64+zlib** | **5919.6 KiB (9.69x)** | **24.76 / 15.39** | 0.944945 / 4/16 | **OK** |
 
 ## Dashboard
 

@@ -28,6 +28,7 @@ import tempfile
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -963,6 +964,102 @@ def f32_to_q8h(c: Config, w_f32: np.ndarray, group: int = 64) -> Q8HWeights:
         copy_f(lq["R2"], lf["R2"], D)
         for k, M, N in (("GATE", FF, D), ("UP", FF, D), ("DOWN", D, FF)):
             _pack_mat_q8h(w_f32[lf[k]:lf[k] + M * N].reshape(M, N), group, wq, ws, lq[k], lq[k + "_S"])
+    return Q8HWeights(wq=wq, ws=ws, wf=wf, group=group)
+
+
+def _tensor_to_f32_np(tensor: Any) -> np.ndarray:
+    raw = tensor.detach().cpu().float().numpy() if hasattr(tensor, "detach") else tensor
+    return np.ascontiguousarray(raw, dtype=np.float32)
+
+
+def _pack_sd_mat(
+    tensor: Any,
+    M: int,
+    N: int,
+    group: int,
+    wq: np.ndarray,
+    ws: np.ndarray,
+    qoff: int,
+    soff: int,
+    chunk_rows: int = 2048,
+) -> None:
+    """Stream-pack a 2D state-dict tensor (torch or numpy) into wq/ws row by row."""
+    if tuple(tensor.shape) != (M, N):
+        raise ValueError(f"unexpected weight shape {tuple(tensor.shape)}, expected {(M, N)}")
+    ng = N // group
+    for r0 in range(0, M, chunk_rows):
+        r1 = min(M, r0 + chunk_rows)
+        chunk = _tensor_to_f32_np(tensor[r0:r1])
+        _pack_mat_q8h(chunk, group, wq, ws, qoff + r0 * N, soff + r0 * ng, chunk_rows=r1 - r0)
+
+
+def state_dict_to_q8h(
+    c: Config,
+    sd: dict,
+    group: int = 64,
+    *,
+    chunk_rows: int = 2048,
+) -> Q8HWeights:
+    """Stream-pack a HF state_dict directly into Q8HWeights without allocating flat w_f32.
+
+    Produces bit-exact identical ``wq``, ``ws``, ``wf`` arrays to
+    ``f32_to_q8h(c, models_xl.hf_weights(c, sd, dtype="f32"), group=group)``.
+    """
+    from models_xl import _first
+
+    off_q = layout_q8h(c, group=group)
+    D, QD, KV, FF, V = c.D, c.NH * c.HD, c.NKV * c.HD, c.FF, c.V
+    wq = np.empty(off_q["WT_Q"], dtype=np.int8)
+    ws = np.empty(off_q["WT_S"], dtype=np.float32)
+    wf = np.empty(off_q["WT_F"], dtype=np.float32)
+
+    def copy_sd(dst: int, key: str, n: int) -> None:
+        arr = _tensor_to_f32_np(sd[key]).ravel()
+        if arr.size != n:
+            raise ValueError(f"unexpected tensor size for {key}: {arr.size}, expected {n}")
+        wf[dst:dst + n] = arr
+
+    _pack_sd_mat(sd["model.embed_tokens.weight"], V, D, group, wq, ws, off_q["EMB"], off_q["EMB_S"], chunk_rows)
+    if not c.tied:
+        lm_key = "lm_head.weight" if "lm_head.weight" in sd else "model.embed_tokens.weight"
+        _pack_sd_mat(sd[lm_key], V, D, group, wq, ws, off_q["LM"], off_q["LM_S"], chunk_rows)
+    copy_sd(off_q["NORM"], _first(sd, "model.norm.weight", "model.embedding_norm.weight"), D)
+
+    for i, t in enumerate(layer_types(c)):
+        lq = off_q["L"][i]
+        p = f"model.layers.{i}"
+        copy_sd(lq["R1"], _first(sd, f"{p}.input_layernorm.weight", f"{p}.operator_norm.weight"), D)
+        if t == "attn":
+            for field, pre, M, N in (
+                ("WQ", "q_proj", QD, D),
+                ("WK", "k_proj", KV, D),
+                ("WV", "v_proj", KV, D),
+                ("WO", "o_proj", D, QD),
+            ):
+                wkey = _first(
+                    sd,
+                    f"{p}.self_attn.{pre}.weight",
+                    f"{p}.self_attn.out_proj.weight" if pre == "o_proj" else f"{p}.self_attn.{pre}.weight",
+                )
+                _pack_sd_mat(sd[wkey], M, N, group, wq, ws, lq[field], lq[field + "_S"], chunk_rows)
+                bname = f"{p}.self_attn.{'out_proj' if pre == 'o_proj' else pre}.bias"
+                if c.bias and bname in sd and ("B" + field[1]) in lq:
+                    copy_sd(lq["B" + field[1]], bname, M)
+            if c.qk_norm:
+                copy_sd(lq["QN"], _first(sd, f"{p}.self_attn.q_layernorm.weight", f"{p}.self_attn.q_norm.weight"), c.HD)
+                copy_sd(lq["KN"], _first(sd, f"{p}.self_attn.k_layernorm.weight", f"{p}.self_attn.k_norm.weight"), c.HD)
+        else:
+            _pack_sd_mat(sd[f"{p}.conv.in_proj.weight"], 3 * D, D, group, wq, ws, lq["WIN"], lq["WIN_S"], chunk_rows)
+            copy_sd(lq["WCV"], f"{p}.conv.conv.weight", D * c.conv_k)
+            _pack_sd_mat(sd[f"{p}.conv.out_proj.weight"], D, D, group, wq, ws, lq["WOUT"], lq["WOUT_S"], chunk_rows)
+            if c.conv_bias:
+                copy_sd(lq["BIN"], f"{p}.conv.in_proj.bias", 3 * D)
+                copy_sd(lq["BCV"], f"{p}.conv.conv.bias", D)
+                copy_sd(lq["BOUT"], f"{p}.conv.out_proj.bias", D)
+        copy_sd(lq["R2"], _first(sd, f"{p}.post_attention_layernorm.weight", f"{p}.ffn_norm.weight"), D)
+        _pack_sd_mat(sd[_first(sd, f"{p}.mlp.gate_proj.weight", f"{p}.feed_forward.w1.weight", f"{p}.mlp.w1.weight")], FF, D, group, wq, ws, lq["GATE"], lq["GATE_S"], chunk_rows)
+        _pack_sd_mat(sd[_first(sd, f"{p}.mlp.up_proj.weight", f"{p}.feed_forward.w3.weight", f"{p}.mlp.w3.weight")], FF, D, group, wq, ws, lq["UP"], lq["UP_S"], chunk_rows)
+        _pack_sd_mat(sd[_first(sd, f"{p}.mlp.down_proj.weight", f"{p}.feed_forward.w2.weight", f"{p}.mlp.w2.weight")], D, FF, group, wq, ws, lq["DOWN"], lq["DOWN_S"], chunk_rows)
     return Q8HWeights(wq=wq, ws=ws, wf=wf, group=group)
 
 

@@ -685,3 +685,63 @@ def test_qd_ne_d_parity_f32_bf16_q8h_and_hybrid(tmp_path: Path):
     with pytest.raises(ValueError, match="NH\\*HD"):
         models_xl_q8h.layout_q8h(c_bad_qd, group=64)
 
+
+def test_state_dict_to_q8h_bit_exact():
+    import models_xl_q8h
+
+    rng = np.random.default_rng(101)
+
+    def _sd_from_flat(c: models_xl.Config, w: np.ndarray) -> dict[str, np.ndarray]:
+        off = models_xl.layout(c)
+        D, QD, KV, FF, V = c.D, c.NH * c.HD, c.NKV * c.HD, c.FF, c.V
+        sd: dict[str, np.ndarray] = {
+            "model.embed_tokens.weight": w[off["EMB"]:off["EMB"] + V * D].reshape(V, D).copy(),
+            "model.norm.weight": w[off["NORM"]:off["NORM"] + D].copy(),
+        }
+        if not c.tied:
+            sd["lm_head.weight"] = w[off["LM"]:off["LM"] + V * D].reshape(V, D).copy()
+        for i, t in enumerate(models_xl.layer_types(c)):
+            li = off["L"][i]
+            p = f"model.layers.{i}"
+            sd[f"{p}.input_layernorm.weight"] = w[li["R1"]:li["R1"] + D].copy()
+            if t == "attn":
+                for field, pre, M, N in (
+                    ("WQ", "q_proj", QD, D), ("WK", "k_proj", KV, D),
+                    ("WV", "v_proj", KV, D), ("WO", "o_proj", D, QD),
+                ):
+                    sd[f"{p}.self_attn.{pre}.weight"] = w[li[field]:li[field] + M * N].reshape(M, N).copy()
+                    if c.bias and ("B" + field[1]) in li:
+                        bkey = "out_proj" if pre == "o_proj" else pre
+                        sd[f"{p}.self_attn.{bkey}.bias"] = w[li["B" + field[1]]:li["B" + field[1]] + M].copy()
+                if c.qk_norm:
+                    sd[f"{p}.self_attn.q_norm.weight"] = w[li["QN"]:li["QN"] + c.HD].copy()
+                    sd[f"{p}.self_attn.k_norm.weight"] = w[li["KN"]:li["KN"] + c.HD].copy()
+            else:
+                sd[f"{p}.conv.in_proj.weight"] = w[li["WIN"]:li["WIN"] + 3 * D * D].reshape(3 * D, D).copy()
+                sd[f"{p}.conv.conv.weight"] = w[li["WCV"]:li["WCV"] + D * c.conv_k].reshape(D, c.conv_k).copy()
+                sd[f"{p}.conv.out_proj.weight"] = w[li["WOUT"]:li["WOUT"] + D * D].reshape(D, D).copy()
+                if c.conv_bias:
+                    sd[f"{p}.conv.in_proj.bias"] = w[li["BIN"]:li["BIN"] + 3 * D].copy()
+                    sd[f"{p}.conv.conv.bias"] = w[li["BCV"]:li["BCV"] + D].copy()
+                    sd[f"{p}.conv.out_proj.bias"] = w[li["BOUT"]:li["BOUT"] + D].copy()
+            sd[f"{p}.post_attention_layernorm.weight"] = w[li["R2"]:li["R2"] + D].copy()
+            sd[f"{p}.mlp.gate_proj.weight"] = w[li["GATE"]:li["GATE"] + FF * D].reshape(FF, D).copy()
+            sd[f"{p}.mlp.up_proj.weight"] = w[li["UP"]:li["UP"] + FF * D].reshape(FF, D).copy()
+            sd[f"{p}.mlp.down_proj.weight"] = w[li["DOWN"]:li["DOWN"] + D * FF].reshape(D, FF).copy()
+        return sd
+
+    configs = [
+        models_xl.Config(name="sd-tied-qd", D=64, NH=4, NKV=2, HD=32, FF=128, V=48, NL=2, SMAX=16, bias=True, tied=True, qk_norm=True),
+        models_xl.Config(name="sd-untied-qd", D=64, NH=4, NKV=2, HD=32, FF=128, V=48, NL=2, SMAX=16, bias=False, tied=False, qk_norm=True),
+        models_xl.Config(name="sd-lfm2", D=64, NH=4, NKV=2, HD=16, FF=128, V=36, NL=2, layer_types=("conv", "attn"), conv_k=3, conv_bias=True, qk_norm=True, SMAX=16),
+    ]
+    for cfg in configs:
+        w = (rng.standard_normal(models_xl.layout(cfg)["WT"]) * 0.1).astype(np.float32)
+        sd = _sd_from_flat(cfg, w)
+        qw_ref = models_xl_q8h.f32_to_q8h(cfg, models_xl.hf_weights(cfg, sd, dtype="f32"), group=64)
+        qw_stream = models_xl_q8h.state_dict_to_q8h(cfg, sd, group=64, chunk_rows=17)
+        assert np.array_equal(qw_stream.wq, qw_ref.wq)
+        assert np.array_equal(qw_stream.ws, qw_ref.ws)
+        assert np.array_equal(qw_stream.wf, qw_ref.wf)
+
+

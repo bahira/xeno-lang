@@ -1319,9 +1319,7 @@ def hf_run(
             print(f"  loaded q8h cache: {q8_cache} ({qw.nbytes / 1024**2:.1f} MiB)")
         else:
             eff_group = 64 if q8_group is None else q8_group
-            w_f32 = hf_weights(c, sd, dtype="f32")
-            qw = models_xl_q8h.f32_to_q8h(c, w_f32, group=eff_group)
-            del w_f32
+            qw = models_xl_q8h.state_dict_to_q8h(c, sd, group=eff_group)
             if q8_cache:
                 models_xl_q8h.save_q8h(q8_cache, c, qw)
                 print(f"  saved q8h cache: {q8_cache} ({qw.nbytes / 1024**2:.1f} MiB)")
