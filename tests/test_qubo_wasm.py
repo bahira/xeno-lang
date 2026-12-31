@@ -214,17 +214,60 @@ def test_committed_wasm_zero_imports_and_budget() -> None:
 
 def test_rebuild_qubo_wasm_matches_constraints() -> None:
     _ensure_wasm_toolchain()
+    committed_info = verify_wasm_zero_imports(WASM_PATH.read_bytes())
     with tempfile.TemporaryDirectory(prefix="test_qubo_rebuild_") as td:
-        out_path = Path(td) / "rebuilt.wasm"
+        out_path = Path(td) / "rebuilt_a.wasm"
+        out_path_b = Path(td) / "rebuilt_b.wasm"
         info = build_qubo_wasm(out_path)
+        build_qubo_wasm(out_path_b)
         assert out_path.is_file()
         assert info["imports"] == 0
         assert info["bytes"] < MAX_WASM_BYTES
         for exp in REQUIRED_EXPORTS:
             assert exp in info["exports"]
-        assert out_path.read_bytes() == WASM_PATH.read_bytes(), (
-            "Committed docs/assets/xeno_qubo_bnb.wasm differs from fresh tools/build_qubo_wasm.py build"
+        assert set(info["exports"]) == set(committed_info["exports"])
+        # Same-toolchain builds must be strictly byte-reproducible.
+        assert out_path.read_bytes() == out_path_b.read_bytes(), (
+            "tools/build_qubo_wasm.py is not deterministic with the local toolchain"
         )
+        # Cross-LLVM versions may emit different instruction schedules/bytes,
+        # so verify functional parity between the fresh build and committed artifact.
+        if shutil.which("node"):
+            html = HTML_PATH.read_text(encoding="utf-8")
+            core_js = _extract_between(html, CORE_START, CORE_END)
+            nq = 12
+            h, j = _random_ising(nq, 707)
+            rng = random.Random(1707)
+            q = [[round(rng.uniform(-2.0, 2.0), 6) for _ in range(nq)] for _ in range(nq)]
+            js = f"""
+import fs from "node:fs";
+{core_js}
+const a = (await WebAssembly.instantiate(fs.readFileSync({json.dumps(str(out_path))}), {{}})).instance.exports;
+const b = (await WebAssembly.instantiate(fs.readFileSync({json.dumps(str(WASM_PATH))}), {{}})).instance.exports;
+const c = JSON.parse(fs.readFileSync(0, "utf8"));
+const ia = solveIsingWasm(a, Float64Array.from(c.h), Float64Array.from(c.j_flat), c.nq);
+const ib = solveIsingWasm(b, Float64Array.from(c.h), Float64Array.from(c.j_flat), c.nq);
+const qa = solveQuboWasm(a, Float64Array.from(c.q_flat), c.nq);
+const qb = solveQuboWasm(b, Float64Array.from(c.q_flat), c.nq);
+console.log(JSON.stringify({{
+  ia_e: ia.best_energy, ib_e: ib.best_energy, ia_m: Number(ia.best_mask), ib_m: Number(ib.best_mask),
+  ia_c: ia.certified, ib_c: ib.certified,
+  qa_v: qa.best_qubo, qb_v: qb.best_qubo, qa_m: Number(qa.best_mask), qb_m: Number(qb.best_mask),
+  qa_c: qa.certified, qb_c: qb.certified,
+}}));
+"""
+            res = _run_node_json(js, {
+                "nq": nq,
+                "h": h,
+                "j_flat": [v for row in j for v in row],
+                "q_flat": [v for row in q for v in row],
+            })
+            assert res["ia_c"] is True and res["ib_c"] is True
+            assert res["qa_c"] is True and res["qb_c"] is True
+            assert res["ia_m"] == res["ib_m"]
+            assert res["qa_m"] == res["qb_m"]
+            assert abs(res["ia_e"] - res["ib_e"]) <= 1e-12
+            assert abs(res["qa_v"] - res["qb_v"]) <= 1e-12
 
 
 # ---------------------------------------------------------------------------
