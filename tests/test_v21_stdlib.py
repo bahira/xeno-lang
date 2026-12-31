@@ -65,8 +65,8 @@ def test_xl_h_version_2_0_0_and_libxl():
     min_ = int(re.search(r"#define\s+XL_VERSION_MINOR\s+(\d+)", hdr).group(1))
     pat = int(re.search(r"#define\s+XL_VERSION_PATCH\s+(\d+)", hdr).group(1))
     ver_str = re.search(r'#define\s+XL_VERSION_STRING\s+"([^"]+)"', hdr).group(1)
-    assert (maj, min_, pat) == (2, 3, 0)
-    assert ver_str == "2.3.0" == xlc.__version__
+    assert (maj, min_, pat) == (2, 4, 0)
+    assert ver_str == "2.4.0" == xlc.__version__
 
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
@@ -80,7 +80,7 @@ def test_xl_h_version_2_0_0_and_libxl():
         drv.write_text(
             '#include "xl.h"\n#include <stdio.h>\n'
             'int main(void){ printf("%s %u\\n", xl_version_string(), xl_version()); '
-            'return (xl_version() == ((2u<<16)|(3u<<8)|0u)) ? 0 : 1; }\n',
+            'return (xl_version() == ((2u<<16)|(4u<<8)|0u)) ? 0 : 1; }\n',
             encoding="utf-8",
         )
         rc = subprocess.run(
@@ -91,7 +91,7 @@ def test_xl_h_version_2_0_0_and_libxl():
         assert rc.returncode == 0, rc.stderr
         run = subprocess.run([str(exe)], capture_output=True, text=True)
         assert run.returncode == 0, run.stdout + run.stderr
-        assert run.stdout.strip() == f"2.3.0 {(2 << 16) | (3 << 8)}"
+        assert run.stdout.strip() == f"2.4.0 {(2 << 16) | (4 << 8)}"
 
 
 def test_tensor_empty_and_capacity_guards():
@@ -554,4 +554,4 @@ def test_script_hygiene():
         assert not bench_build_dir.exists()
 
     dgx = (ROOT / "tools" / "dgx_spark_bench.sh").read_text(encoding="utf-8")
-    assert "XL v2.3.0" in dgx and "XL v1.6.0" not in dgx
+    assert "XL v2.4.0" in dgx and "XL v1.6.0" not in dgx

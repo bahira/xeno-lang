@@ -310,19 +310,19 @@ def test_docs_html_zero_external_cdns() -> None:
 
 def test_no_stale_version_headers_in_active_docs() -> None:
     api = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
-    assert 'XL_VERSION_STRING "2.3.0"' in api
+    assert 'XL_VERSION_STRING "2.4.0"' in api
     assert 'XL_VERSION_STRING "1.4.2"' not in api
 
     lang = (ROOT / "docs" / "LANGUAGE.md").read_text(encoding="utf-8")
-    assert lang.startswith("# XL v2.3.0")
+    assert lang.startswith("# XL v2.4.0")
     assert "# XL v1.0" not in lang
 
     idx = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "New in v1.4.2" not in idx
-    assert "New in v2.3.0" in idx
+    assert "New in v2.4.0" in idx
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "xlc Compiler v1.6.0" not in readme
-    assert "xlc Compiler v2.3.0" in readme
+    assert "xlc Compiler v2.4.0" in readme
     assert "| Compiler tests | **65**, all green |" not in readme
     assert "Wheel (`1.4.2` → `1.6.0`)" not in readme

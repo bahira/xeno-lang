@@ -2,7 +2,7 @@
   "name": "xl-lang",
   "displayName": "XL (Xeno-AI Language)",
   "description": "Syntax highlighting and xl-lsp v3 language server integration for XL (.xl).",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "publisher": "bahira",
   "license": "MIT",
   "engines": {

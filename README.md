@@ -3,7 +3,7 @@
 [![CI](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-lang/actions/workflows/ci.yml)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25120894-blue.svg)](https://doi.org/10.5281/zenodo.25120894)
 [![GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-Live%20Site-1f6feb?logo=github)](https://bahira.github.io/xeno-lang/)
-[![Tests](https://img.shields.io/badge/pytest-408%20passed%20%7C%201%20skipped-3fb950.svg)](#v200-upgrade)
+[![Tests](https://img.shields.io/badge/pytest-580%20passed%20%7C%207%20skipped-3fb950.svg)](#v200-upgrade)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/bahira/xeno-lang/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyPI](https://img.shields.io/pypi/v/xl-lang.svg)](https://pypi.org/project/xl-lang/)
@@ -233,7 +233,7 @@ Merged in [PR #48](https://github.com/bahira/xeno-lang/pull/48) (`f58e013`, 6/6 
 
 ```mermaid
 flowchart LR
-  Src["XL Source (.xl)<br/>ternlog.xl / kan.xl"] --> XLC["xlc Compiler v2.3.0"]
+  Src["XL Source (.xl)<br/>ternlog.xl / kan.xl"] --> XLC["xlc Compiler v2.4.0"]
   XLC --> C99["C99 + Runtime Dispatch<br/>AVX-512 vpternlogd / AVX2"]
   XLC --> CUDA["CUDA PTX lop3.b32<br/>(__CUDA_ARCH__ >= 500)"]
   XLC --> WGSL["WGSL Compute Helper"]
@@ -347,7 +347,7 @@ Honest trade-off: `-fno-finite-math-only` preserves `0/79` parity under AVX-512F
 | :--- | :--- | :--- |
 | **[`bahira/bahira.github.io`](https://github.com/bahira/bahira.github.io)** | Ecosystem Observatory Hub & Top 10 `M1`–`M10` Portal | **[bahira.github.io](https://bahira.github.io/)** |
 | **[`bahira/xeno`](https://github.com/bahira/xeno)** | Lossless `BF16` codec, `XPv4-ADAPTIVE`, `XENO-PTE`, `XENO-LAZARUS`, CUDA `sm_75+`, Lean 4 | **[bahira.github.io/xeno](https://bahira.github.io/xeno/)** |
-| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v2.3.0 AI-native language → C99 / AVX-512F+FMA / WASM32 / CUDA 2D / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
+| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v2.4.0 AI-native language → C99 / AVX-512F+FMA / WASM32 / CUDA 2D / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
 | **[`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs)** | Transparent compressed VFS (`LD_PRELOAD` / Win32 IAT), `XENO-PTE`, `XENO-LAZARUS`, `XVM` | **[bahira.github.io/xeno-osfs](https://bahira.github.io/xeno-osfs/)** |
 | **[`bahira/SpearVM`](https://github.com/bahira/SpearVM)** | CPU SIMD math, `SPUR-64` & `SPUR-TERNLOG` W^X JIT, `SPUR-KAN`, `XPv4` | **[bahira.github.io/SpearVM](https://bahira.github.io/SpearVM/)** |
 | **[`bahira/xeno-browser`](https://github.com/bahira/xeno-browser)** | Auto-hybrid browser, `PDF-SHIELD`, `GSUB-SHIELD`, `XMVP`, `H264-BIPRED-CNN` | **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)** |

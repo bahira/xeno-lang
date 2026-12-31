@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-31
+
 ### Added
 - **XENO-MIND v3 — unified CLI, trained adaptive loop, QUBO scaling, Fiat-Shamir PoT v2, and `Qwen3-0.6B` neuro-symbolic agent** ([`docs/XENO_MIND.md`](docs/XENO_MIND.md), [`docs/xeno_mind_demo.html`](docs/xeno_mind_demo.html), MIT, clean-room):
   - **Unified zero-dep CLI & API** ([`xlc_core/mind.py`](xlc_core/mind.py), [`xl_mind.py`](xl_mind.py), `xl-mind` console script in `pyproject.toml`, [`tests/test_xl_mind_cli.py`](tests/test_xl_mind_cli.py)): bare Python 3.10+ stdlib (zero NumPy/PyTorch), caches `.so` under `<tempdir>/xl_mind_cache`, subcommands `info`, `doctor`, `qubo`, `tans`, `lie`, `pot`.

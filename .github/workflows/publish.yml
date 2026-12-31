@@ -45,6 +45,12 @@ jobs:
           test -f /tmp/venv/share/xl/runtime/xl_v04_bucket_xpv4.h
           test -f /tmp/venv/share/xl/runtime/xl_quad_mmr.h
           test -f /tmp/venv/share/xl/runtime/xl_kv_gauge.h
+          test -f /tmp/venv/share/xl/runtime/xl_qubo_bnb.h
+          test -f /tmp/venv/share/xl/runtime/xl_qubo_decomp.h
+          test -f /tmp/venv/share/xl/runtime/xl_lie_so3.h
+          test -f /tmp/venv/share/xl/runtime/xl_tans11.h
+          test -f /tmp/venv/share/xl/runtime/xl_mind_loop.h
+          /tmp/venv/bin/xl-mind doctor --json
           test -f /tmp/venv/share/xl/lib/xeno.xl
           test -f /tmp/venv/share/xl/lib/ternlog.xl
           test -f /tmp/venv/share/xl/lib/kan.xl

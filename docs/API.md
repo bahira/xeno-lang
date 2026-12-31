@@ -106,7 +106,7 @@ Reusable stdlib modules shipped under `share/xl/lib/`:
 ## `libxl` - the versioned runtime library
 
 `lib/xl.h` (whole API of `runtime/xl_runtime.h`, header-only) plus
-`XL_VERSION_MAJOR/MINOR/PATCH`, `XL_VERSION`, `XL_VERSION_STRING "2.3.0"`,
+`XL_VERSION_MAJOR/MINOR/PATCH`, `XL_VERSION`, `XL_VERSION_STRING "2.4.0"`,
 `xl_version()` and `xl_version_string()`. Static archive: `python lib/build_libxl.py`
 -> `lib/build/libxl.a`.
 
