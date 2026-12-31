@@ -1,0 +1,167 @@
+<!-- SPDX-License-Identifier: MIT -->
+# XENO-MIND MCP Server (`xl-mind-mcp`)
+
+Zero-dependency stdio MCP `2025-06-18` JSON-RPC 2.0 server bundled with `xl-lang`. Auto-detects and echoes NDJSON (`\n`-delimited) or `Content-Length` framing; diagnostics go strictly to stderr.
+
+- **Package:** `xl-lang==2.5.0` (Python `>=3.10`, `dependencies = []`)
+- **Server:** `xl-mind-mcp` v`2.5.0` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
+- **Source:** [`xlc_core/mcp_mind.py`](../xlc_core/mcp_mind.py), [`xl_mind_mcp.py`](../xl_mind_mcp.py), [`xlc_core/verticals.py`](../xlc_core/verticals.py)
+- **Manifest:** [`mcp-server.json`](../mcp-server.json)
+
+## Install & Verify
+
+```bash
+pip install xl-lang==2.5.0
+xl-mind-mcp --self-test
+xl-mind-mcp --print-config
+```
+
+`--self-test` executes an in-process `initialize` handshake, checks `tools/list` (10 tools), runs `xl_mind_doctor`, and solves an `NQ=4` Ising instance verified against brute force.
+
+## Client Configurations
+
+### Claude Desktop
+
+Add to `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`, Windows: `%APPDATA%\Claude\claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "xl-mind": {
+      "command": "xl-mind-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### Cursor
+
+Add to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project):
+
+```json
+{
+  "mcpServers": {
+    "xl-mind": {
+      "command": "xl-mind-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+### Codex CLI
+
+Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.xl-mind]
+command = "xl-mind-mcp"
+args = []
+```
+
+### Antigravity
+
+Add to your Antigravity MCP config (`mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "xl-mind": {
+      "command": "xl-mind-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+## Capabilities
+
+### Tools (10)
+
+| Tool | Purpose | Key Arguments |
+| --- | --- | --- |
+| `xl_mind_info` | Runtime dir, cache dir, compiler/Node availability, header status | *(none)* |
+| `xl_mind_doctor` | Fast self-tests across `xl_qubo_bnb.h`, `xl_lie_so3.h`, `xl_tans11.h`, `xl_v04_bucket_xpv4.h`, and optional WASM | *(none)* |
+| `xl_mind_solve_qubo` | Solve Ising `{h, J}` or QUBO `{Q}` via exact branch-and-bound (or decomposition) | `{h, J}` or `{Q}`, optional `decomp`, `block_size`, `max_sweeps`, `max_nodes` |
+| `xl_mind_optimize_vertical` | Optimize `portfolio`, `placement`, or `scheduling` with optional Ed25519 receipt signing | `domain`, `payload`, optional `sign_seed_hex`, `decomp`, `block_size`, `max_sweeps`, `max_nodes` |
+| `xl_mind_verify_receipt` | Verify canonical SHA-256 digest, optional Ed25519 signature, and audit invariants | `receipt` |
+| `xl_mind_tans_compress` | Compress base64 bytes via GPR-only framed 8-lane tANS-11 (`XT11`) | `data_b64` |
+| `xl_mind_tans_decompress` | Decompress an `XT11` tANS-11 frame back to base64 bytes | `compressed_b64` |
+| `xl_mind_tans_cycle_check` | Detect sterile reasoning cycles via lag-XOR tANS-11 compression ratios | `trace_u8` or `trace_b64`, optional `threshold` |
+| `xl_mind_lie_rollout` | Deterministic FP64 Block-SO(3) Lie RevNet rollout with optional inverse backtrack | optional `dim`, `steps`, `scale`, `backtrack` |
+| `xl_mind_pot_verify` | Verify freestanding 0-import WASM32 SIMD128 Proof-of-Thought binary (with tamper check & optional signing) | optional `wasm_path`, `tamper` (`none`/`logit`/`weight`/`state`/`nonce`), `sign_seed_hex` |
+
+### Resources (3)
+
+| URI | MIME Type | Contents |
+| --- | --- | --- |
+| `xl-mind://info` | `application/json` | Runtime directory, cache location, compiler/Node availability, and header status |
+| `xl-mind://doctor` | `application/json` | Live self-test diagnostics across core C headers and optional WASM assets |
+| `xl-mind://headers` | `application/json` | Installed `share/xl/runtime/*.h` headers with byte sizes and SHA-256 digests |
+
+### Prompts (2)
+
+| Name | Arguments | Workflow |
+| --- | --- | --- |
+| `neuro_symbolic_qubo_audit` | `problem_summary?`, `variables?` | Doctor check -> encode QUBO/Ising -> `xl_mind_solve_qubo` -> inspect certification -> `xl_mind_tans_cycle_check` |
+| `verifiable_edge_scorer` | `wasm_path?`, `domain?` | `xl_mind_pot_verify` (`none` & `logit`) -> `xl_mind_lie_rollout` -> optional `xl_mind_optimize_vertical` + `xl_mind_verify_receipt` |
+
+## Quickstart Walkthrough
+
+### 1. Run the End-to-End Stdio Audit Demo
+
+[`examples/mcp/run_mcp_audit_demo.py`](../examples/mcp/run_mcp_audit_demo.py) uses only the Python stdlib, spawns `xl_mind_mcp.py` over real stdio (NDJSON), optimizes all three `N=12` fixtures (`portfolio`, `placement`, `scheduling`), verifies honest Ed25519 receipts, rejects a tampered `selected_ids` control, and runs Proof-of-Thought honest + `tamper="logit"` checks:
+
+```bash
+python3 examples/mcp/run_mcp_audit_demo.py
+python3 examples/mcp/run_mcp_audit_demo.py --json
+```
+
+All three fixtures (`examples/mcp/portfolio_demo.json`, `examples/mcp/placement_demo.json`, `examples/mcp/scheduling_demo.json`) plus the CSV equivalent (`examples/mcp/portfolio_demo.csv`) are constructed so naive greedy selection fails feasibility (`greedy_feasible=false`), while exact branch-and-bound certifies an optimal feasible selection (`certified=true`, `feasible=true`).
+
+### 2. Run & Verify Verticals via CLI (`xl-mind vertical`)
+
+```bash
+# Produce a signed decision receipt (DEMO ONLY seed — see warning below)
+xl-mind vertical portfolio \
+  --input examples/mcp/portfolio_demo.json \
+  --sign-seed-hex 0101010101010101010101010101010101010101010101010101010101010101 \
+  --json > portfolio_receipt.json
+
+# Verify digest, Ed25519 signature, and audit invariants
+xl-mind vertical portfolio --input portfolio_receipt.json --verify --json
+```
+
+Supported domains: `portfolio`, `placement`, `scheduling`. Additional flags: `--decomp`, `--block-size`, `--max-sweeps`, `--max-nodes`.
+
+### 3. Verify Receipts in the Browser
+
+Open [`docs/xeno_receipt_verifier.html`](xeno_receipt_verifier.html) locally (offline, no backend required) and paste or load `portfolio_receipt.json` to independently verify canonical JSON SHA-256 digests, Ed25519 signatures, and audit invariants.
+
+## Honest Limits & Security Notes
+
+- **Exact vs. decomposed scale:** Exact branch-and-bound (`xl_qubo_bnb.h`, `certified=true` guarantee) targets small-to-medium instances (`N <= 32`). For `N > 32` up to `N <= 256` (`_MAX_N = 256` in `xlc_core/verticals.py`), `optimize_vertical` automatically enables component decomposition / LNS (`decomp=true`), which scales further via `block_size` and `max_sweeps` but may return uncertified heuristic optima when coupled components exceed the exact solver bound.
+- **Cardinality constraints:** `max_per_sector > 1` is not supported in `optimize_portfolio` (requires slack-bit encoding); use `max_per_sector=1` or explicit `conflict_pairs`.
+- **PoT live verification:** `xl_mind_pot_verify` runs live WASM execution (`mode="live_node"`) when `node` is on `PATH`; otherwise it falls back to static binary inspection (`mode="static_only"`, `tamper_detected=null`).
+- **Demo seed disclaimer:** The seed `"01" * 32` used in `examples/mcp/run_mcp_audit_demo.py` and the CLI example above is a **public DEMO ONLY key** for reproducible verification. Never use hard-coded or committed seeds in production; load 32-byte CSPRNG seeds from your secret store or KMS at runtime.
+
+## Registry Metadata
+
+For listing on **Smithery**, **PulseMCP**, or **`modelcontextprotocol/servers`**, point at [`mcp-server.json`](../mcp-server.json):
+
+```json
+{
+  "name": "xl-mind-mcp",
+  "version": "2.5.0",
+  "protocolVersion": "2025-06-18",
+  "package": "xl-lang",
+  "transport": "stdio",
+  "command": "xl-mind-mcp",
+  "args": [],
+  "license": "MIT",
+  "dependencies": [],
+  "repository": "https://github.com/bahira/xeno-lang",
+  "homepage": "https://bahira.github.io/xeno-lang/"
+}
+```

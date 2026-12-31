@@ -1,0 +1,13 @@
+id,expected_return,sector,risk_diag,conflicts
+NVDA,0.22,tech,0.045,UNH;JNJ
+MSFT,0.14,tech,0.018,
+UNH,0.17,health,0.020,NVDA
+JNJ,0.11,health,0.012,NVDA
+XOM,0.16,energy,0.026,JPM
+CVX,0.13,energy,0.022,
+JPM,0.15,finance,0.021,XOM
+BRK,0.12,finance,0.014,
+COST,0.145,consumer,0.016,
+PG,0.10,consumer,0.010,
+CAT,0.135,industrials,0.024,
+HON,0.115,industrials,0.015,

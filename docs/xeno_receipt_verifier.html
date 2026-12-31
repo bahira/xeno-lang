@@ -1,0 +1,1537 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XENO-MIND Receipt Verifier &mdash; Offline SHA-256 &amp; RFC 8032 Ed25519</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #060913;
+      --surface: rgba(14, 21, 38, 0.90);
+      --border: rgba(148, 163, 184, 0.20);
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #22d3ee;
+      --accent2: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      color: var(--text);
+      background: radial-gradient(960px 480px at 10% -5%, rgba(34,211,238,0.13), transparent 60%), var(--bg);
+      line-height: 1.55;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 1.05rem 1.2rem;
+      border-bottom: 1px solid var(--border);
+    }
+    header a { color: var(--accent); text-decoration: none; font-size: 0.9rem; }
+    header a:hover { text-decoration: underline; }
+    nav { display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; }
+    main { max-width: 1180px; margin: 0 auto; padding: 1.8rem 1.2rem 4rem; }
+    h1 { margin: 0 0 0.45rem; font-size: clamp(1.6rem, 3.1vw, 2.35rem); }
+    h2 { margin: 0 0 0.6rem; font-size: 1.2rem; }
+    .sub { color: var(--muted); margin: 0 0 1.2rem; max-width: 84ch; }
+    .badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.9rem; }
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      padding: 0.22rem 0.62rem;
+      border-radius: 999px;
+      border: 1px solid rgba(52,211,153,0.45);
+      color: var(--accent2);
+      background: rgba(52,211,153,0.08);
+    }
+    .badge.cyan {
+      border-color: rgba(34,211,238,0.45);
+      color: var(--accent);
+      background: rgba(34,211,238,0.08);
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.15rem 1.2rem;
+      margin: 1.1rem 0;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      align-items: center;
+      margin-bottom: 0.85rem;
+    }
+    button, .file-btn {
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #041016;
+      border: 0;
+      border-radius: 8px;
+      padding: 0.5rem 0.95rem;
+      font-weight: 700;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    button.secondary, .file-btn {
+      background: rgba(34,211,238,0.10);
+      color: var(--accent);
+      border: 1px solid rgba(34,211,238,0.38);
+      font-weight: 600;
+    }
+    button.secondary:hover, .file-btn:hover { background: rgba(34,211,238,0.20); }
+    button.attack {
+      background: rgba(248,113,113,0.12);
+      color: #fecaca;
+      border: 1px solid rgba(248,113,113,0.45);
+      font-weight: 600;
+    }
+    button.attack:hover { background: rgba(248,113,113,0.22); }
+    .file-btn input[type="file"] { display: none; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 0.8rem;
+      margin: 0.9rem 0 1.05rem;
+    }
+    .stat-card {
+      background: #080d1a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem 0.9rem;
+    }
+    .stat-card.pass { border-color: rgba(52,211,153,0.55); background: rgba(52,211,153,0.06); }
+    .stat-card.fail { border-color: rgba(248,113,113,0.60); background: rgba(248,113,113,0.08); }
+    .stat-card.warn { border-color: rgba(251,191,36,0.50); background: rgba(251,191,36,0.06); }
+    .stat-card .label { color: var(--muted); font-size: 0.73rem; font-family: var(--font-mono); letter-spacing: 0.03em; }
+    .stat-card .val { font-size: 1.08rem; font-weight: 700; font-family: var(--font-mono); margin-top: 0.22rem; }
+    .stat-card.pass .val { color: var(--accent2); }
+    .stat-card.fail .val { color: var(--err); }
+    .stat-card.warn .val { color: var(--warn); }
+    textarea {
+      width: 100%;
+      min-height: 290px;
+      background: #080d1a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      line-height: 1.48;
+      resize: vertical;
+    }
+    textarea:focus { outline: none; border-color: rgba(34,211,238,0.6); }
+    .meta { font-family: var(--font-mono); font-size: 0.76rem; color: var(--muted); }
+    .out {
+      margin-top: 0.65rem;
+      padding: 0.75rem 0.9rem;
+      border-radius: 10px;
+      background: #080d1a;
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .out.ok { border-color: rgba(52,211,153,0.45); color: var(--accent2); }
+    .out.err { border-color: rgba(248,113,113,0.55); color: var(--err); }
+    .kv {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      gap: 0.35rem 1rem;
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      margin-top: 0.7rem;
+    }
+    .kv .k { color: var(--muted); }
+    .kv .v { word-break: break-all; }
+    code { font-family: var(--font-mono); font-size: 0.88em; color: var(--accent); }
+    footer {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 1rem 1.2rem 2.2rem;
+      color: var(--muted);
+      font-size: 0.8rem;
+      border-top: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>XENO-MIND</strong> &mdash; Client-Side Ed25519 Receipt Verifier</div>
+    <nav>
+      <a href="./xeno_mind_demo.html">Proof-of-Thought Demo</a>
+      <a href="./playground.html">XL Playground</a>
+      <a href="./index.html">&larr; Overview</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="badges">
+      <span class="badge">100% offline pure JS</span>
+      <span class="badge">zero CDNs</span>
+      <span class="badge cyan">FIPS 180-4 SHA-256 / SHA-512</span>
+      <span class="badge cyan">RFC 8032 Ed25519 (BigInt)</span>
+      <span class="badge cyan">file:// &amp; Node.js safe</span>
+    </div>
+
+    <h1>Offline cryptographic verification for XENO-MIND receipts</h1>
+    <p class="sub">
+      Independently verifies canonical JSON SHA-256 digests, optional RFC 8032 Ed25519 signatures,
+      and structural consistency invariants for <code>xl.mind.vertical.receipt.v1</code> and
+      <code>xl.mind.score.receipt.v1</code>. No <code>crypto.subtle</code>, no network calls, and raw
+      JSON numeric tokens (<code>0.0</code>, <code>1.0</code>, scientific notation) are preserved
+      bit-for-bit to match Python <code>json.dumps(..., sort_keys=True, separators=(",", ":"))</code>.
+    </p>
+
+    <section class="panel">
+      <h2>1. Load or Paste Receipt JSON</h2>
+      <div class="controls">
+        <button class="secondary" id="btn-sample-portfolio" type="button">Sample: Portfolio</button>
+        <button class="secondary" id="btn-sample-placement" type="button">Sample: Placement</button>
+        <button class="secondary" id="btn-sample-scheduling" type="button">Sample: Scheduling</button>
+        <label class="file-btn">
+          Upload .json
+          <input id="file-input" type="file" accept=".json,application/json">
+        </label>
+        <span class="meta" id="loaded-label">loaded: portfolio sample</span>
+      </div>
+      <textarea id="receipt-input" spellcheck="false" aria-label="Receipt JSON"></textarea>
+      <div class="controls" style="margin-top:0.85rem; margin-bottom:0;">
+        <button id="btn-verify" type="button">Verify Receipt</button>
+        <button class="attack" id="btn-tamper-ids" type="button">Tamper selected_ids</button>
+        <button class="attack" id="btn-tamper-certified" type="button">Tamper certified</button>
+        <button class="attack" id="btn-tamper-sig" type="button">Tamper signature_hex</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>2. Verification Verdict</h2>
+      <div class="grid">
+        <div class="stat-card" id="card-overall">
+          <div class="label">OVERALL (ok)</div>
+          <div class="val" id="val-overall">&mdash;</div>
+        </div>
+        <div class="stat-card" id="card-digest">
+          <div class="label">SHA-256 (digest_ok)</div>
+          <div class="val" id="val-digest">&mdash;</div>
+        </div>
+        <div class="stat-card" id="card-sig">
+          <div class="label">ED25519 (signature_ok)</div>
+          <div class="val" id="val-sig">&mdash;</div>
+        </div>
+        <div class="stat-card" id="card-certified">
+          <div class="label">SOLVER (certified)</div>
+          <div class="val" id="val-certified">&mdash;</div>
+        </div>
+        <div class="stat-card" id="card-feasible">
+          <div class="label">AUDIT (feasible)</div>
+          <div class="val" id="val-feasible">&mdash;</div>
+        </div>
+      </div>
+
+      <div class="kv">
+        <div class="k">schema</div><div class="v" id="meta-schema">&mdash;</div>
+        <div class="k">domain</div><div class="v" id="meta-domain">&mdash;</div>
+        <div class="k">recorded digest</div><div class="v" id="meta-rec-digest">&mdash;</div>
+        <div class="k">computed digest</div><div class="v" id="meta-cmp-digest">&mdash;</div>
+        <div class="k">public_key_hex</div><div class="v" id="meta-pubkey">&mdash;</div>
+      </div>
+
+      <pre class="out" id="errors-out">No errors.</pre>
+    </section>
+  </main>
+
+  <footer>
+    MIT License &middot; Pure client-side verification engine matching <code>xlc_core/verticals.py</code>
+    and <code>xlc_core/ed25519.py</code>. Sample receipts signed with RFC 8032 test seed
+    <code>000102...1e1f</code>.
+  </footer>
+
+  <script>
+// === XENO_RECEIPT_VERIFIER_CORE_START ===
+"use strict";
+
+const _VERTICAL_SCHEMA = "xl.mind.vertical.receipt.v1";
+const _SCORE_SCHEMA = "xl.mind.score.receipt.v1";
+const _VALID_DOMAINS = new Set(["portfolio", "placement", "scheduling"]);
+const _HEX_RE = /^[0-9a-fA-F]+$/;
+
+function utf8Encode(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    let code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i++;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(
+        0xe0 | (code >> 12),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function bytesToHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || hex.length % 2 !== 0 || (hex.length > 0 && !_HEX_RE.test(hex))) {
+    throw new Error("invalid hex string");
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function _isHexString(val, expectedLen) {
+  return typeof val === "string" && val.length === expectedLen && _HEX_RE.test(val);
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON parser preserving exact raw numeric tokens (0.0 vs 0, 1e-05, etc.)
+// ---------------------------------------------------------------------------
+
+const _NUM_TAG = Symbol("XenoJsonNumber");
+
+function _isJsonNum(v) {
+  return v !== null && typeof v === "object" && v[_NUM_TAG] === true;
+}
+
+function _numValue(v) {
+  if (_isJsonNum(v)) return v.value;
+  return v;
+}
+
+function _isJsonInt(v) {
+  if (_isJsonNum(v)) {
+    return (
+      !v.raw.includes(".") &&
+      !v.raw.includes("e") &&
+      !v.raw.includes("E") &&
+      Number.isSafeInteger(v.value)
+    );
+  }
+  return typeof v === "number" && Number.isSafeInteger(v);
+}
+
+function _isFiniteReal(v) {
+  const n = _numValue(v);
+  return typeof n === "number" && Number.isFinite(n);
+}
+
+function parseJsonPreservingNumbers(rawText) {
+  if (typeof rawText !== "string") {
+    throw new Error("JSON input must be a string");
+  }
+  let pos = 0;
+  const len = rawText.length;
+
+  function skipWs() {
+    while (pos < len) {
+      const c = rawText.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos++;
+      else break;
+    }
+  }
+
+  function parseString() {
+    if (rawText.charCodeAt(pos) !== 0x22) {
+      throw new Error("Expected '\"' at offset " + pos);
+    }
+    const start = pos;
+    pos++;
+    while (pos < len) {
+      const c = rawText.charCodeAt(pos);
+      if (c === 0x22) {
+        pos++;
+        return JSON.parse(rawText.slice(start, pos));
+      }
+      if (c === 0x5c) {
+        pos += 2;
+      } else if (c < 0x20) {
+        throw new Error("Unescaped control character in JSON string at offset " + pos);
+      } else {
+        pos++;
+      }
+    }
+    throw new Error("Unterminated JSON string starting at offset " + start);
+  }
+
+  function parseNumber() {
+    const start = pos;
+    if (rawText[pos] === "-") pos++;
+    if (pos >= len) throw new Error("Unexpected end of number at offset " + start);
+    if (rawText[pos] === "0") {
+      pos++;
+      if (pos < len && rawText[pos] >= "0" && rawText[pos] <= "9") {
+        throw new Error("Leading zero in JSON number at offset " + start);
+      }
+    } else if (rawText[pos] >= "1" && rawText[pos] <= "9") {
+      while (pos < len && rawText[pos] >= "0" && rawText[pos] <= "9") pos++;
+    } else {
+      throw new Error("Invalid JSON number at offset " + start);
+    }
+    if (pos < len && rawText[pos] === ".") {
+      pos++;
+      if (pos >= len || rawText[pos] < "0" || rawText[pos] > "9") {
+        throw new Error("Invalid fractional part in JSON number at offset " + start);
+      }
+      while (pos < len && rawText[pos] >= "0" && rawText[pos] <= "9") pos++;
+    }
+    if (pos < len && (rawText[pos] === "e" || rawText[pos] === "E")) {
+      pos++;
+      if (pos < len && (rawText[pos] === "+" || rawText[pos] === "-")) pos++;
+      if (pos >= len || rawText[pos] < "0" || rawText[pos] > "9") {
+        throw new Error("Invalid exponent in JSON number at offset " + start);
+      }
+      while (pos < len && rawText[pos] >= "0" && rawText[pos] <= "9") pos++;
+    }
+    const raw = rawText.slice(start, pos);
+    const value = Number(raw);
+    if (!Number.isFinite(value)) {
+      throw new Error("Non-finite JSON number: " + raw);
+    }
+    return { [_NUM_TAG]: true, raw, value };
+  }
+
+  function parseValue() {
+    skipWs();
+    if (pos >= len) throw new Error("Unexpected end of JSON input");
+    const ch = rawText[pos];
+    if (ch === "{") {
+      pos++;
+      const obj = Object.create(null);
+      const seen = new Set();
+      skipWs();
+      if (rawText[pos] === "}") {
+        pos++;
+        return obj;
+      }
+      while (true) {
+        skipWs();
+        const key = parseString();
+        if (seen.has(key)) {
+          throw new Error("Duplicate JSON object key: " + JSON.stringify(key));
+        }
+        seen.add(key);
+        skipWs();
+        if (rawText[pos] !== ":") {
+          throw new Error("Expected ':' after key at offset " + pos);
+        }
+        pos++;
+        obj[key] = parseValue();
+        skipWs();
+        if (rawText[pos] === "}") {
+          pos++;
+          return obj;
+        }
+        if (rawText[pos] !== ",") {
+          throw new Error("Expected ',' or '}' at offset " + pos);
+        }
+        pos++;
+      }
+    }
+    if (ch === "[") {
+      pos++;
+      const arr = [];
+      skipWs();
+      if (rawText[pos] === "]") {
+        pos++;
+        return arr;
+      }
+      while (true) {
+        arr.push(parseValue());
+        skipWs();
+        if (rawText[pos] === "]") {
+          pos++;
+          return arr;
+        }
+        if (rawText[pos] !== ",") {
+          throw new Error("Expected ',' or ']' at offset " + pos);
+        }
+        pos++;
+      }
+    }
+    if (ch === '"') return parseString();
+    if (ch === "t" && rawText.startsWith("true", pos)) {
+      pos += 4;
+      return true;
+    }
+    if (ch === "f" && rawText.startsWith("false", pos)) {
+      pos += 5;
+      return false;
+    }
+    if (ch === "n" && rawText.startsWith("null", pos)) {
+      pos += 4;
+      return null;
+    }
+    if (ch === "-" || (ch >= "0" && ch <= "9")) return parseNumber();
+    throw new Error("Unexpected token '" + ch + "' at offset " + pos);
+  }
+
+  const root = parseValue();
+  skipWs();
+  if (pos !== len) {
+    throw new Error("Trailing data in JSON at offset " + pos);
+  }
+  return root;
+}
+
+function _compareCodePoints(a, b) {
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length && ib < b.length) {
+    const ca = a.codePointAt(ia);
+    const cb = b.codePointAt(ib);
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    ia += ca > 0xffff ? 2 : 1;
+    ib += cb > 0xffff ? 2 : 1;
+  }
+  if (ia < a.length) return 1;
+  if (ib < b.length) return -1;
+  return 0;
+}
+
+function _pyQuoteString(str) {
+  let out = '"';
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code === 0x22) out += '\\"';
+    else if (code === 0x5c) out += "\\\\";
+    else if (code === 0x08) out += "\\b";
+    else if (code === 0x0c) out += "\\f";
+    else if (code === 0x0a) out += "\\n";
+    else if (code === 0x0d) out += "\\r";
+    else if (code === 0x09) out += "\\t";
+    else if (code < 0x20 || code >= 0x80) {
+      out += "\\u" + code.toString(16).padStart(4, "0");
+    } else {
+      out += str[i];
+    }
+  }
+  out += '"';
+  return out;
+}
+
+function _formatJsNumberForPython(n) {
+  if (!Number.isFinite(n)) {
+    throw new Error("Out of range float values are not JSON compliant");
+  }
+  if (Object.is(n, -0)) return "-0.0";
+  return String(n);
+}
+
+function canonicalJson(obj) {
+  if (obj === null) return "null";
+  if (obj === true) return "true";
+  if (obj === false) return "false";
+  if (typeof obj === "string") return _pyQuoteString(obj);
+  if (typeof obj === "number") return _formatJsNumberForPython(obj);
+  if (typeof obj === "bigint") return obj.toString(10);
+  if (_isJsonNum(obj)) {
+    if (!Number.isFinite(obj.value)) {
+      throw new Error("Out of range float values are not JSON compliant");
+    }
+    return obj.raw;
+  }
+  if (Array.isArray(obj)) {
+    let out = "[";
+    for (let i = 0; i < obj.length; i++) {
+      if (i > 0) out += ",";
+      out += canonicalJson(obj[i]);
+    }
+    return out + "]";
+  }
+  if (typeof obj === "object") {
+    const keys = Object.keys(obj).sort(_compareCodePoints);
+    let out = "{";
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (i > 0) out += ",";
+      out += _pyQuoteString(k) + ":" + canonicalJson(obj[k]);
+    }
+    return out + "}";
+  }
+  throw new Error("Unsupported value type in canonicalJson: " + typeof obj);
+}
+
+function canonicalJsonText(rawText) {
+  return canonicalJson(parseJsonPreservingNumbers(rawText));
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS FIPS 180-4 SHA-256
+// ---------------------------------------------------------------------------
+
+const _H256 = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+
+const _K256 = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function _rotr32(x, n) {
+  return ((x >>> n) | (x << (32 - n))) >>> 0;
+}
+
+function sha256Hex(input) {
+  const msg = input instanceof Uint8Array ? input : utf8Encode(String(input));
+  const msgLen = msg.length;
+  const bitLen = BigInt(msgLen) * 8n;
+  const padLen = ((msgLen + 9 + 63) & ~63);
+  const buf = new Uint8Array(padLen);
+  buf.set(msg, 0);
+  buf[msgLen] = 0x80;
+  for (let i = 0; i < 8; i++) {
+    buf[padLen - 1 - i] = Number((bitLen >> BigInt(i * 8)) & 0xffn);
+  }
+
+  let h0 = _H256[0], h1 = _H256[1], h2 = _H256[2], h3 = _H256[3];
+  let h4 = _H256[4], h5 = _H256[5], h6 = _H256[6], h7 = _H256[7];
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      w[i] = ((buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (_rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (_rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = (_rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)) >>> 0;
+      const ch = ((e & f) ^ ((~e) & g)) >>> 0;
+      const temp1 = (h + S1 + ch + _K256[i] + w[i]) >>> 0;
+      const S0 = (_rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((x) => x.toString(16).padStart(8, "0"))
+    .join("");
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS FIPS 180-4 SHA-512 (BigInt)
+// ---------------------------------------------------------------------------
+
+const _M64 = 0xffffffffffffffffn;
+
+const _H512 = [
+  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+];
+
+const _K512 = [
+  0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+  0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+  0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+  0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+  0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+  0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+  0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+  0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+  0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+  0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+  0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+  0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+  0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+  0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+  0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+  0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+  0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+  0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+  0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+  0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
+];
+
+function _rotr64(x, n) {
+  return ((x >> n) | (x << (64n - n))) & _M64;
+}
+
+function sha512Bytes(input) {
+  const msg = input instanceof Uint8Array ? input : utf8Encode(String(input));
+  const msgLen = msg.length;
+  const bitLen = BigInt(msgLen) * 8n;
+  const padLen = ((msgLen + 17 + 127) & ~127);
+  const buf = new Uint8Array(padLen);
+  buf.set(msg, 0);
+  buf[msgLen] = 0x80;
+  for (let i = 0; i < 16; i++) {
+    buf[padLen - 1 - i] = Number((bitLen >> BigInt(i * 8)) & 0xffn);
+  }
+
+  let h0 = _H512[0], h1 = _H512[1], h2 = _H512[2], h3 = _H512[3];
+  let h4 = _H512[4], h5 = _H512[5], h6 = _H512[6], h7 = _H512[7];
+  const w = new Array(80);
+
+  for (let off = 0; off < padLen; off += 128) {
+    for (let i = 0; i < 16; i++) {
+      let v = 0n;
+      const j = off + i * 8;
+      for (let b = 0; b < 8; b++) {
+        v = (v << 8n) | BigInt(buf[j + b]);
+      }
+      w[i] = v;
+    }
+    for (let i = 16; i < 80; i++) {
+      const x15 = w[i - 15];
+      const x2 = w[i - 2];
+      const s0 = _rotr64(x15, 1n) ^ _rotr64(x15, 8n) ^ (x15 >> 7n);
+      const s1 = _rotr64(x2, 19n) ^ _rotr64(x2, 61n) ^ (x2 >> 6n);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & _M64;
+    }
+
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 80; i++) {
+      const S1 = _rotr64(e, 14n) ^ _rotr64(e, 18n) ^ _rotr64(e, 41n);
+      const ch = (e & f) ^ ((~e & _M64) & g);
+      const temp1 = (h + S1 + ch + _K512[i] + w[i]) & _M64;
+      const S0 = _rotr64(a, 28n) ^ _rotr64(a, 34n) ^ _rotr64(a, 39n);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) & _M64;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) & _M64;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) & _M64;
+    }
+
+    h0 = (h0 + a) & _M64;
+    h1 = (h1 + b) & _M64;
+    h2 = (h2 + c) & _M64;
+    h3 = (h3 + d) & _M64;
+    h4 = (h4 + e) & _M64;
+    h5 = (h5 + f) & _M64;
+    h6 = (h6 + g) & _M64;
+    h7 = (h7 + h) & _M64;
+  }
+
+  const out = new Uint8Array(64);
+  const words = [h0, h1, h2, h3, h4, h5, h6, h7];
+  for (let i = 0; i < 8; i++) {
+    let v = words[i];
+    for (let b = 7; b >= 0; b--) {
+      out[i * 8 + b] = Number(v & 0xffn);
+      v >>= 8n;
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS RFC 8032 Ed25519 (matching xlc_core/ed25519.py verbatim)
+// ---------------------------------------------------------------------------
+
+const _ED_Q = (1n << 255n) - 19n;
+const _ED_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+
+function _mod(a, m) {
+  const r = a % m;
+  return r < 0n ? r + m : r;
+}
+
+function _modPow(base, exp, mod) {
+  let result = 1n;
+  let b = _mod(base, mod);
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % mod;
+    b = (b * b) % mod;
+    e >>= 1n;
+  }
+  return result;
+}
+
+function _edInv(x) {
+  return _modPow(x, _ED_Q - 2n, _ED_Q);
+}
+
+const _ED_D = _mod(-121665n * _edInv(121666n), _ED_Q);
+const _ED_I = _modPow(2n, (_ED_Q - 1n) / 4n, _ED_Q);
+
+function _edXRecover(y) {
+  const yy = _mod(y * y, _ED_Q);
+  const xx = _mod((yy - 1n) * _edInv(_ED_D * yy + 1n), _ED_Q);
+  let x = _modPow(xx, (_ED_Q + 3n) / 8n, _ED_Q);
+  if (_mod(x * x - xx, _ED_Q) !== 0n) {
+    x = _mod(x * _ED_I, _ED_Q);
+  }
+  if ((x & 1n) !== 0n) {
+    x = _ED_Q - x;
+  }
+  return x;
+}
+
+const _ED_BY = _mod(4n * _edInv(5n), _ED_Q);
+const _ED_BX = _edXRecover(_ED_BY);
+const _ED_BASE_EXT = [_ED_BX, _ED_BY, 1n, _mod(_ED_BX * _ED_BY, _ED_Q)];
+const _ED_NEUTRAL_EXT = [0n, 1n, 1n, 0n];
+
+function _edwardsAdd(p, q) {
+  const [x1, y1, z1, t1] = p;
+  const [x2, y2, z2, t2] = q;
+  const a = _mod((y1 - x1) * (y2 - x2), _ED_Q);
+  const b = _mod((y1 + x1) * (y2 + x2), _ED_Q);
+  const c = _mod(t1 * 2n * _ED_D * t2, _ED_Q);
+  const d = _mod(z1 * 2n * z2, _ED_Q);
+  const e = _mod(b - a, _ED_Q);
+  const f = _mod(d - c, _ED_Q);
+  const g = _mod(d + c, _ED_Q);
+  const h = _mod(b + a, _ED_Q);
+  return [_mod(e * f, _ED_Q), _mod(g * h, _ED_Q), _mod(f * g, _ED_Q), _mod(e * h, _ED_Q)];
+}
+
+function _edScalarMult(p, e) {
+  let res = _ED_NEUTRAL_EXT;
+  let cur = p;
+  let k = e;
+  while (k > 0n) {
+    if (k & 1n) res = _edwardsAdd(res, cur);
+    cur = _edwardsAdd(cur, cur);
+    k >>= 1n;
+  }
+  return res;
+}
+
+function _bytesToBigIntLE(bytes) {
+  let val = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    val = (val << 8n) | BigInt(bytes[i]);
+  }
+  return val;
+}
+
+function _bigIntToBytesLE(val, len) {
+  const out = new Uint8Array(len);
+  let v = val;
+  for (let i = 0; i < len; i++) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+function _edEncodePoint(p) {
+  const [x, y, z] = p;
+  const zi = _edInv(z);
+  const xp = _mod(x * zi, _ED_Q);
+  const yp = _mod(y * zi, _ED_Q);
+  const val = yp | ((xp & 1n) << 255n);
+  return _bigIntToBytesLE(val, 32);
+}
+
+function _edDecodePoint(bytes) {
+  if (bytes.length !== 32) return null;
+  const val = _bytesToBigIntLE(bytes);
+  const y = val & ((1n << 255n) - 1n);
+  if (y >= _ED_Q) return null;
+  const xSign = (val >> 255n) & 1n;
+  const yy = _mod(y * y, _ED_Q);
+  const x2 = _mod((yy - 1n) * _edInv(_ED_D * yy + 1n), _ED_Q);
+  if (x2 === 0n) {
+    if (xSign !== 0n) return null;
+    return [0n, y, 1n, 0n];
+  }
+  let x = _modPow(x2, (_ED_Q + 3n) / 8n, _ED_Q);
+  if (_mod(x * x - x2, _ED_Q) !== 0n) {
+    x = _mod(x * _ED_I, _ED_Q);
+  }
+  if (_mod(x * x - x2, _ED_Q) !== 0n) {
+    return null;
+  }
+  if ((x & 1n) !== xSign) {
+    x = _ED_Q - x;
+  }
+  return [x, y, 1n, _mod(x * y, _ED_Q)];
+}
+
+function _bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function ed25519Verify(pubHex, msgBytes, sigHex) {
+  if (!_isHexString(pubHex, 64) || !_isHexString(sigHex, 128)) return false;
+  if (!(msgBytes instanceof Uint8Array)) return false;
+  try {
+    const pub = hexToBytes(pubHex);
+    const sig = hexToBytes(sigHex);
+    const aPt = _edDecodePoint(pub);
+    const rBytes = sig.subarray(0, 32);
+    const rPt = _edDecodePoint(rBytes);
+    if (aPt === null || rPt === null) return false;
+    const s = _bytesToBigIntLE(sig.subarray(32, 64));
+    if (s >= _ED_L) return false;
+
+    const hInput = new Uint8Array(64 + msgBytes.length);
+    hInput.set(rBytes, 0);
+    hInput.set(pub, 32);
+    hInput.set(msgBytes, 64);
+    const k = _bytesToBigIntLE(sha512Bytes(hInput)) % _ED_L;
+    const lhs = _edScalarMult(_ED_BASE_EXT, s);
+    const rhs = _edwardsAdd(rPt, _edScalarMult(aPt, k));
+    return _bytesEqual(_edEncodePoint(lhs), _edEncodePoint(rhs));
+  } catch (_err) {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Receipt verification (xl.mind.vertical.receipt.v1 & xl.mind.score.receipt.v1)
+// ---------------------------------------------------------------------------
+
+function _isPlainObj(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v) && !_isJsonNum(v);
+}
+
+function _isClose(a, b, relTol = 1e-9, absTol = 1e-9) {
+  return Math.abs(a - b) <= Math.max(relTol * Math.max(Math.abs(a), Math.abs(b)), absTol);
+}
+
+function _verifySignature(receipt, digestHex, errors) {
+  if (!Object.prototype.hasOwnProperty.call(receipt, "signature")) {
+    return null;
+  }
+  const sigObj = receipt.signature;
+  if (!_isPlainObj(sigObj)) {
+    errors.push("signature must be a dict");
+    return false;
+  }
+  if (sigObj.alg !== "ed25519") {
+    errors.push("unsupported signature alg: " + JSON.stringify(sigObj.alg));
+    return false;
+  }
+  const pubHex = sigObj.public_key_hex;
+  const sigHex = sigObj.signature_hex;
+  if (!_isHexString(pubHex, 64)) {
+    errors.push("signature.public_key_hex must be 64 hex chars");
+    return false;
+  }
+  if (!_isHexString(sigHex, 128)) {
+    errors.push("signature.signature_hex must be 128 hex chars");
+    return false;
+  }
+  if (!_isHexString(digestHex, 64)) {
+    errors.push("cannot verify signature without valid 64-hex digest");
+    return false;
+  }
+  const ok = ed25519Verify(pubHex, hexToBytes(digestHex), sigHex);
+  if (!ok) {
+    errors.push("ed25519 signature verification failed");
+  }
+  return ok;
+}
+
+function _checkVerticalConsistency(receipt, errors) {
+  const domain = receipt.domain;
+  if (!_VALID_DOMAINS.has(domain)) {
+    errors.push("invalid domain: " + JSON.stringify(domain));
+  }
+  if (!_isHexString(receipt.input_sha256, 64)) {
+    errors.push("input_sha256 must be 64 hex chars");
+  }
+
+  const decision = receipt.decision;
+  const audit = receipt.audit;
+  const greedy = receipt.baseline_greedy;
+  const solver = receipt.solver;
+  for (const [key, obj] of [
+    ["decision", decision],
+    ["audit", audit],
+    ["baseline_greedy", greedy],
+    ["solver", solver],
+  ]) {
+    if (!_isPlainObj(obj)) {
+      errors.push(key + " must be a dict");
+    }
+  }
+  if (!_isPlainObj(decision) || !_isPlainObj(audit) || !_isPlainObj(greedy) || !_isPlainObj(solver)) {
+    return;
+  }
+
+  const selectedIds = decision.selected_ids;
+  const selectedIndices = decision.selected_indices;
+  const selectedBits = decision.selected_bits;
+  if (!Array.isArray(selectedIds) || !selectedIds.every((s) => typeof s === "string" && s.length > 0)) {
+    errors.push("decision.selected_ids must be a list of non-empty strings");
+    return;
+  }
+  if (new Set(selectedIds).size !== selectedIds.length) {
+    errors.push("decision.selected_ids contains duplicate ids");
+  }
+
+  if (!Array.isArray(selectedIndices) || !selectedIndices.every((i) => _isJsonInt(i) && _numValue(i) >= 0)) {
+    errors.push("decision.selected_indices must be a list of non-negative ints");
+    return;
+  }
+  const idxNums = selectedIndices.map(_numValue);
+  if (idxNums.length !== selectedIds.length) {
+    errors.push("decision.selected_indices length != decision.selected_ids length");
+  }
+  if (new Set(idxNums).size !== idxNums.length) {
+    errors.push("decision.selected_indices contains duplicates");
+  }
+
+  if (!Array.isArray(selectedBits) || !selectedBits.every((b) => _isJsonInt(b) && (_numValue(b) === 0 || _numValue(b) === 1))) {
+    errors.push("decision.selected_bits must be a list of 0/1 ints");
+    return;
+  }
+  const expectedIndices = [];
+  for (let i = 0; i < selectedBits.length; i++) {
+    if (_numValue(selectedBits[i]) === 1) expectedIndices.push(i);
+  }
+  let idxMatch = expectedIndices.length === idxNums.length;
+  if (idxMatch) {
+    for (let i = 0; i < expectedIndices.length; i++) {
+      if (expectedIndices[i] !== idxNums[i]) {
+        idxMatch = false;
+        break;
+      }
+    }
+  }
+  if (!idxMatch) {
+    errors.push("decision.selected_indices does not match decision.selected_bits");
+  }
+
+  const selectedCount = audit.selected_count;
+  const scValid = _isJsonInt(selectedCount);
+  if (!scValid) {
+    errors.push("audit.selected_count must be an int");
+  } else if (selectedIds.length !== _numValue(selectedCount)) {
+    errors.push(
+      "len(decision.selected_ids)=" + selectedIds.length + " != audit.selected_count=" + _numValue(selectedCount)
+    );
+  }
+
+  const targetK = audit.target_k;
+  let expectedCardOk = false;
+  if (targetK === null || targetK === undefined) {
+    expectedCardOk = true;
+  } else if (!_isJsonInt(targetK)) {
+    errors.push("audit.target_k must be an int or None");
+    expectedCardOk = false;
+  } else {
+    expectedCardOk = scValid ? _numValue(selectedCount) === _numValue(targetK) : false;
+  }
+
+  const cardOk = audit.cardinality_ok;
+  if (typeof cardOk !== "boolean") {
+    errors.push("audit.cardinality_ok must be a bool");
+  } else if (cardOk !== expectedCardOk) {
+    errors.push(
+      "audit.cardinality_ok=" + cardOk + " inconsistent with selected_count=" + _numValue(selectedCount) + ", target_k=" + _numValue(targetK)
+    );
+  }
+
+  const conflictsViolated = audit.conflicts_violated;
+  let conflictsValid = false;
+  if (!_isJsonInt(conflictsViolated) || _numValue(conflictsViolated) < 0) {
+    errors.push("audit.conflicts_violated must be a non-negative int");
+  } else {
+    conflictsValid = true;
+    if (Object.prototype.hasOwnProperty.call(audit, "violated_pairs")) {
+      const vp = audit.violated_pairs;
+      if (!Array.isArray(vp) || vp.length !== _numValue(conflictsViolated)) {
+        errors.push("audit.violated_pairs length != audit.conflicts_violated");
+      }
+    }
+  }
+
+  const feasible = audit.feasible;
+  if (typeof feasible !== "boolean") {
+    errors.push("audit.feasible must be a bool");
+  } else if (conflictsValid && typeof cardOk === "boolean") {
+    const expectedFeasible = expectedCardOk && _numValue(conflictsViolated) === 0;
+    if (feasible !== expectedFeasible) {
+      errors.push(
+        "audit.feasible=" + feasible + " inconsistent with cardinality_ok=" + expectedCardOk + " and conflicts_violated=" + _numValue(conflictsViolated)
+      );
+    }
+  }
+
+  let numsOk = true;
+  for (const name of ["gross_return", "risk_cost", "net_objective"]) {
+    if (!_isFiniteReal(audit[name])) {
+      errors.push("audit." + name + " must be a finite real number");
+      numsOk = false;
+    }
+  }
+  if (numsOk) {
+    const gross = _numValue(audit.gross_return);
+    const risk = _numValue(audit.risk_cost);
+    const net = _numValue(audit.net_objective);
+    if (!_isClose(gross - risk, net, 1e-9, 1e-9)) {
+      errors.push("audit.net_objective=" + net + " != gross_return(" + gross + ") - risk_cost(" + risk + ")");
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(audit, "num_items") && _numValue(audit.num_items) !== selectedBits.length) {
+    errors.push("audit.num_items != len(decision.selected_bits)");
+  }
+
+  const solverCert = solver.certified;
+  const topCert = receipt.certified;
+  if (typeof solverCert !== "boolean") {
+    errors.push("solver.certified must be a bool");
+  }
+  if (typeof topCert !== "boolean") {
+    errors.push("certified must be a bool");
+  }
+  if (typeof solverCert === "boolean" && typeof topCert === "boolean" && topCert !== solverCert) {
+    errors.push("certified=" + topCert + " != solver.certified=" + solverCert);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(solver, "n") && _numValue(solver.n) !== selectedBits.length) {
+    errors.push("solver.n != len(decision.selected_bits)");
+  }
+
+  if (!Array.isArray(greedy.greedy_selected_ids)) {
+    errors.push("baseline_greedy.greedy_selected_ids must be a list");
+  }
+  if (typeof greedy.greedy_feasible !== "boolean") {
+    errors.push("baseline_greedy.greedy_feasible must be a bool");
+  }
+  if (!_isFiniteReal(greedy.greedy_net_objective)) {
+    errors.push("baseline_greedy.greedy_net_objective must be a finite real number");
+  }
+}
+
+function _checkScoreConsistency(receipt, errors) {
+  const wasm = receipt.wasm;
+  const result = receipt.result;
+  const mode = receipt.mode;
+  const tamper = receipt.tamper;
+  if (!_isPlainObj(wasm) || !_isPlainObj(result)) {
+    errors.push("wasm and result must be dicts");
+    return;
+  }
+
+  const imports = wasm.imports;
+  const zeroImports = wasm.zero_imports;
+  const hasSimd = wasm.has_simd128;
+  if (!_isJsonInt(imports) || _numValue(imports) < 0) {
+    errors.push("wasm.imports must be a non-negative int");
+  } else if (typeof zeroImports !== "boolean" || zeroImports !== (_numValue(imports) === 0)) {
+    errors.push("wasm.zero_imports inconsistent with wasm.imports");
+  }
+
+  if (typeof hasSimd !== "boolean") {
+    errors.push("wasm.has_simd128 must be a bool");
+  }
+
+  const okVal = result.ok;
+  const verified = result.verified;
+  const td = result.tamper_detected;
+  if (typeof okVal !== "boolean") {
+    errors.push("result.ok must be a bool");
+    return;
+  }
+  if (typeof zeroImports !== "boolean" || typeof hasSimd !== "boolean") {
+    return;
+  }
+
+  if (mode === "live_node") {
+    if (typeof verified !== "boolean") {
+      errors.push("result.verified must be a bool in live_node mode");
+      return;
+    }
+    let expectedOk;
+    let expectedTd;
+    if (tamper === "none") {
+      expectedOk = zeroImports && hasSimd && verified === true;
+      expectedTd = false;
+    } else {
+      expectedOk = zeroImports && hasSimd && verified === false;
+      expectedTd = verified === false;
+    }
+    if (okVal !== expectedOk) {
+      errors.push("result.ok=" + okVal + " inconsistent with live_node verification state");
+    }
+    if (td !== expectedTd) {
+      errors.push("result.tamper_detected=" + td + " inconsistent with expected " + expectedTd);
+    }
+  } else if (mode === "static_only") {
+    const expectedOk = zeroImports && hasSimd;
+    if (okVal !== expectedOk) {
+      errors.push("result.ok=" + okVal + " inconsistent with static_only checks");
+    }
+    if (td !== null) {
+      errors.push("result.tamper_detected must be None in static_only mode");
+    }
+  } else {
+    errors.push("invalid mode: " + JSON.stringify(mode));
+  }
+}
+
+function verifyReceipt(receiptOrRawText) {
+  const errors = [];
+  let receipt;
+  if (typeof receiptOrRawText === "string") {
+    try {
+      receipt = parseJsonPreservingNumbers(receiptOrRawText);
+    } catch (exc) {
+      return {
+        ok: false,
+        schema: null,
+        digest_ok: false,
+        signature_ok: null,
+        errors: ["invalid JSON: " + exc.message],
+      };
+    }
+  } else {
+    receipt = receiptOrRawText;
+  }
+
+  if (!_isPlainObj(receipt)) {
+    return {
+      ok: false,
+      schema: null,
+      digest_ok: false,
+      signature_ok: null,
+      errors: ["receipt must be a dict"],
+    };
+  }
+
+  const schema = Object.prototype.hasOwnProperty.call(receipt, "schema") ? receipt.schema : null;
+  let digestKey;
+  if (schema === _VERTICAL_SCHEMA) {
+    digestKey = "decision_sha256";
+  } else if (schema === _SCORE_SCHEMA) {
+    digestKey = "receipt_sha256";
+  } else {
+    return {
+      ok: false,
+      schema,
+      digest_ok: false,
+      signature_ok: null,
+      errors: ["unsupported schema: " + JSON.stringify(schema)],
+    };
+  }
+
+  const unsigned = Object.create(null);
+  for (const k of Object.keys(receipt)) {
+    if (k !== digestKey && k !== "signature") {
+      unsigned[k] = receipt[k];
+    }
+  }
+
+  let expectedDigest = "";
+  try {
+    expectedDigest = sha256Hex(utf8Encode(canonicalJson(unsigned)));
+  } catch (exc) {
+    errors.push("canonical JSON digest failed: " + exc.message);
+  }
+
+  const recordedDigest = receipt[digestKey];
+  let digestOk = false;
+  if (!_isHexString(recordedDigest, 64)) {
+    errors.push(digestKey + " must be 64 hex chars");
+    digestOk = false;
+  } else if (!expectedDigest) {
+    digestOk = false;
+  } else {
+    digestOk = recordedDigest.toLowerCase() === expectedDigest;
+    if (!digestOk) {
+      errors.push(digestKey + " mismatch");
+    }
+  }
+
+  const sigOk = _verifySignature(receipt, expectedDigest, errors);
+
+  if (schema === _VERTICAL_SCHEMA) {
+    _checkVerticalConsistency(receipt, errors);
+  } else {
+    _checkScoreConsistency(receipt, errors);
+  }
+
+  const overallOk = digestOk && sigOk !== false && errors.length === 0;
+  return {
+    ok: overallOk,
+    schema,
+    digest_ok: digestOk,
+    signature_ok: sigOk,
+    errors,
+  };
+}
+// === XENO_RECEIPT_VERIFIER_CORE_END ===
+
+// ---------------------------------------------------------------------------
+// Browser UI & embedded real Ed25519-signed sample receipts
+// ---------------------------------------------------------------------------
+
+const SAMPLE_RECEIPTS = {
+  portfolio: '{"schema": "xl.mind.vertical.receipt.v1", "domain": "portfolio", "input_sha256": "679ec8a966d9ef1aa82c8a911298eb0db328a82889943950f64816f90c935fcd", "decision": {"selected_ids": ["NVDA", "MSFT", "JPM"], "selected_indices": [0, 2, 3], "selected_bits": [1, 0, 1, 1, 0]}, "audit": {"cardinality_ok": true, "selected_count": 3, "target_k": 3, "conflicts_violated": 0, "violated_pairs": [], "feasible": true, "gross_return": 0.39, "risk_cost": 0.05, "net_objective": 0.34, "penalty_used": 1.7125000000000001, "weight_used": 0.5, "sector_conflicts_added": 1, "num_items": 5, "num_conflicts": 1}, "baseline_greedy": {"greedy_selected_ids": ["NVDA", "MSFT", "JPM"], "greedy_selected_count": 3, "greedy_conflicts_violated": 0, "greedy_cardinality_ok": true, "greedy_feasible": true, "greedy_net_objective": 0.34}, "solver": {"name": "xl_qubo_bnb", "n": 5, "certified": true, "decomp": false, "num_components": 1, "max_component_size": 5, "nodes_visited": 3, "states_pruned": 0, "lns_sweeps_done": 0, "best_energy": -3.089375, "elapsed_ms": 0.025938}, "certified": true, "decision_sha256": "cc27610dc0437b45481790f1a60f8e51c3ad3441a4db41ec9b975586232b5eb1", "signature": {"alg": "ed25519", "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8", "signature_hex": "7ee96b40a6de1baaa1d415d40d24afba5e646a55a8512713ba2426fc98494567cee113794a2810174af5e5fde3cad3cf573b2acfd18b0ba70b54f85e4d7e930f"}}',
+  placement: '{"schema": "xl.mind.vertical.receipt.v1", "domain": "placement", "input_sha256": "c8befb435f53bc5bbf15a2628eae6cb20559bded8887c43f4fa010f15edf7524", "decision": {"selected_ids": ["job-db", "job-cache"], "selected_indices": [1, 2], "selected_bits": [0, 1, 1, 0]}, "audit": {"cardinality_ok": true, "selected_count": 2, "target_k": 2, "conflicts_violated": 0, "violated_pairs": [], "feasible": true, "gross_return": 20.0, "risk_cost": 0.0, "net_objective": 20.0, "penalty_used": 46.0, "weight_used": 1.0, "sector_conflicts_added": 0, "num_items": 4, "num_conflicts": 1}, "baseline_greedy": {"greedy_selected_ids": ["job-db", "job-cache"], "greedy_selected_count": 2, "greedy_conflicts_violated": 0, "greedy_cardinality_ok": true, "greedy_feasible": true, "greedy_net_objective": 20.0}, "solver": {"name": "xl_qubo_bnb", "n": 4, "certified": true, "decomp": false, "num_components": 1, "max_component_size": 4, "nodes_visited": 1, "states_pruned": 0, "lns_sweeps_done": 0, "best_energy": -59.5, "elapsed_ms": 0.012858}, "certified": true, "decision_sha256": "f87b39b0523f37db92ebc4236594108dbf5a43590565a8a369ab15958166a5f9", "signature": {"alg": "ed25519", "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8", "signature_hex": "2d1036804f575f634cc64a88b2ca2f14c53ebf8dd5d0772fd56fa4c09fcd401c0497259eb54fdc23efac5f2a7d9054ff4db08aa53bbecf5f4ec41f3923bf1607"}}',
+  scheduling: '{"schema": "xl.mind.vertical.receipt.v1", "domain": "scheduling", "input_sha256": "21915424b571bd1213c55e3201758be8dc2b1aa23bc7fb554bd1840640c5c856", "decision": {"selected_ids": ["S1", "S3"], "selected_indices": [0, 2], "selected_bits": [1, 0, 1, 0]}, "audit": {"cardinality_ok": true, "selected_count": 2, "target_k": 2, "conflicts_violated": 0, "violated_pairs": [], "feasible": true, "gross_return": 21.0, "risk_cost": 0.0, "net_objective": 21.0, "penalty_used": 57.875, "weight_used": 1.0, "sector_conflicts_added": 0, "num_items": 4, "num_conflicts": 1}, "baseline_greedy": {"greedy_selected_ids": ["S1", "S4"], "greedy_selected_count": 2, "greedy_conflicts_violated": 0, "greedy_cardinality_ok": true, "greedy_feasible": true, "greedy_net_objective": 20.0}, "solver": {"name": "xl_qubo_bnb", "n": 4, "certified": true, "decomp": false, "num_components": 1, "max_component_size": 4, "nodes_visited": 1, "states_pruned": 0, "lns_sweeps_done": 0, "best_energy": -73.21875, "elapsed_ms": 0.012044}, "certified": true, "decision_sha256": "acbe725739499a4793a0cce2f9f7a5c79dbf1db1a99cc056ae4092f3001305e5", "signature": {"alg": "ed25519", "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8", "signature_hex": "8cab1338053a6ccf0d115fb1bd7b3ab05cb71d6fc367da48c95f79436eefbb944fe2cebe4fa40b78b7eb39904d2204c3cc15aa2d6700b4ef5d4cb17c0c477409"}}',
+};
+
+function _prettyPreserveRaw(rawJson) {
+  const obj = parseJsonPreservingNumbers(rawJson);
+  function fmt(val, depth) {
+    const pad = "  ".repeat(depth);
+    const padIn = "  ".repeat(depth + 1);
+    if (val === null) return "null";
+    if (typeof val === "boolean") return val ? "true" : "false";
+    if (typeof val === "string") return JSON.stringify(val);
+    if (_isJsonNum(val)) return val.raw;
+    if (Array.isArray(val)) {
+      if (val.length === 0) return "[]";
+      if (val.every((x) => x === null || typeof x !== "object" || _isJsonNum(x))) {
+        return "[" + val.map((x) => fmt(x, 0)).join(", ") + "]";
+      }
+      return "[\n" + val.map((x) => padIn + fmt(x, depth + 1)).join(",\n") + "\n" + pad + "]";
+    }
+    const keys = Object.keys(val);
+    if (keys.length === 0) return "{}";
+    return "{\n" + keys.map((k) => padIn + JSON.stringify(k) + ": " + fmt(val[k], depth + 1)).join(",\n") + "\n" + pad + "}";
+  }
+  return fmt(obj, 0);
+}
+
+function _setCard(cardId, valId, text, state) {
+  const card = document.getElementById(cardId);
+  const val = document.getElementById(valId);
+  card.classList.remove("pass", "fail", "warn");
+  if (state) card.classList.add(state);
+  val.textContent = text;
+}
+
+function _runUiVerify() {
+  const raw = document.getElementById("receipt-input").value;
+  const res = verifyReceipt(raw);
+
+  _setCard("card-overall", "val-overall", res.ok ? "PASS" : "FAIL", res.ok ? "pass" : "fail");
+  _setCard("card-digest", "val-digest", res.digest_ok ? "PASS" : "FAIL", res.digest_ok ? "pass" : "fail");
+  if (res.signature_ok === null) {
+    _setCard("card-sig", "val-sig", "UNSIGNED", "warn");
+  } else {
+    _setCard("card-sig", "val-sig", res.signature_ok ? "PASS" : "FAIL", res.signature_ok ? "pass" : "fail");
+  }
+
+  let parsed = null;
+  try {
+    parsed = parseJsonPreservingNumbers(raw);
+  } catch (_err) {
+    parsed = null;
+  }
+
+  const schema = res.schema || "\u2014";
+  document.getElementById("meta-schema").textContent = String(schema);
+
+  if (_isPlainObj(parsed)) {
+    document.getElementById("meta-domain").textContent = parsed.domain ? String(parsed.domain) : "\u2014";
+    const digestKey = schema === _SCORE_SCHEMA ? "receipt_sha256" : "decision_sha256";
+    document.getElementById("meta-rec-digest").textContent = parsed[digestKey] ? String(parsed[digestKey]) : "\u2014";
+    const unsigned = Object.create(null);
+    for (const k of Object.keys(parsed)) {
+      if (k !== digestKey && k !== "signature") unsigned[k] = parsed[k];
+    }
+    try {
+      document.getElementById("meta-cmp-digest").textContent = sha256Hex(utf8Encode(canonicalJson(unsigned)));
+    } catch (_err) {
+      document.getElementById("meta-cmp-digest").textContent = "\u2014";
+    }
+    document.getElementById("meta-pubkey").textContent =
+      _isPlainObj(parsed.signature) && parsed.signature.public_key_hex
+        ? String(parsed.signature.public_key_hex)
+        : "\u2014";
+
+    if (schema === _VERTICAL_SCHEMA) {
+      const cert = parsed.certified;
+      const feas = _isPlainObj(parsed.audit) ? parsed.audit.feasible : undefined;
+      _setCard("card-certified", "val-certified", String(cert), cert === true ? "pass" : cert === false ? "warn" : "fail");
+      _setCard("card-feasible", "val-feasible", String(feas), feas === true ? "pass" : "fail");
+    } else if (schema === _SCORE_SCHEMA) {
+      const ver = _isPlainObj(parsed.result) ? parsed.result.verified : undefined;
+      const rOk = _isPlainObj(parsed.result) ? parsed.result.ok : undefined;
+      _setCard("card-certified", "val-certified", ver === undefined ? "\u2014" : "verified:" + ver, ver === true ? "pass" : "warn");
+      _setCard("card-feasible", "val-feasible", rOk === undefined ? "\u2014" : "ok:" + rOk, rOk === true ? "pass" : "fail");
+    } else {
+      _setCard("card-certified", "val-certified", "\u2014", "");
+      _setCard("card-feasible", "val-feasible", "\u2014", "");
+    }
+  } else {
+    document.getElementById("meta-domain").textContent = "\u2014";
+    document.getElementById("meta-rec-digest").textContent = "\u2014";
+    document.getElementById("meta-cmp-digest").textContent = "\u2014";
+    document.getElementById("meta-pubkey").textContent = "\u2014";
+    _setCard("card-certified", "val-certified", "\u2014", "");
+    _setCard("card-feasible", "val-feasible", "\u2014", "");
+  }
+
+  const out = document.getElementById("errors-out");
+  if (res.errors.length === 0) {
+    out.className = "out ok";
+    out.textContent = "All checks passed. Receipt integrity, consistency" +
+      (res.signature_ok === true ? ", and Ed25519 signature" : "") + " verified offline.";
+  } else {
+    out.className = "out err";
+    out.textContent = "Errors (" + res.errors.length + "):\n- " + res.errors.join("\n- ");
+  }
+}
+
+function _loadSample(name) {
+  const input = document.getElementById("receipt-input");
+  input.value = _prettyPreserveRaw(SAMPLE_RECEIPTS[name]);
+  document.getElementById("loaded-label").textContent = "loaded: " + name + " sample";
+  _runUiVerify();
+}
+
+function _tamperSelectedIds() {
+  const input = document.getElementById("receipt-input");
+  try {
+    const obj = parseJsonPreservingNumbers(input.value);
+    if (_isPlainObj(obj.decision) && Array.isArray(obj.decision.selected_ids) && obj.decision.selected_ids.length > 0) {
+      const cur = obj.decision.selected_ids[0];
+      obj.decision.selected_ids[0] = cur.endsWith("-TAMPERED") ? cur.slice(0, -9) : cur + "-TAMPERED";
+      input.value = _prettyPreserveRaw(canonicalJson(obj));
+      document.getElementById("loaded-label").textContent = "tampered: decision.selected_ids";
+    }
+  } catch (_err) {
+    input.value = input.value.replace(/"selected_ids"\s*:\s*\[\s*"([^"]*)"/, '"selected_ids": ["$1-TAMPERED"');
+  }
+  _runUiVerify();
+}
+
+function _tamperCertified() {
+  const input = document.getElementById("receipt-input");
+  try {
+    const obj = parseJsonPreservingNumbers(input.value);
+    if (typeof obj.certified === "boolean") {
+      obj.certified = !obj.certified;
+      input.value = _prettyPreserveRaw(canonicalJson(obj));
+      document.getElementById("loaded-label").textContent = "tampered: certified";
+    }
+  } catch (_err) {
+    // leave input untouched on parse error
+  }
+  _runUiVerify();
+}
+
+function _tamperSignatureHex() {
+  const input = document.getElementById("receipt-input");
+  try {
+    const obj = parseJsonPreservingNumbers(input.value);
+    if (_isPlainObj(obj.signature) && typeof obj.signature.signature_hex === "string" && obj.signature.signature_hex.length > 0) {
+      const s = obj.signature.signature_hex;
+      const last = s[s.length - 1].toLowerCase();
+      const flipped = last === "0" ? "1" : "0";
+      obj.signature.signature_hex = s.slice(0, -1) + flipped;
+      input.value = _prettyPreserveRaw(canonicalJson(obj));
+      document.getElementById("loaded-label").textContent = "tampered: signature.signature_hex";
+    }
+  } catch (_err) {
+    // leave input untouched on parse error
+  }
+  _runUiVerify();
+}
+
+document.getElementById("btn-sample-portfolio").addEventListener("click", () => _loadSample("portfolio"));
+document.getElementById("btn-sample-placement").addEventListener("click", () => _loadSample("placement"));
+document.getElementById("btn-sample-scheduling").addEventListener("click", () => _loadSample("scheduling"));
+document.getElementById("btn-verify").addEventListener("click", _runUiVerify);
+document.getElementById("btn-tamper-ids").addEventListener("click", _tamperSelectedIds);
+document.getElementById("btn-tamper-certified").addEventListener("click", _tamperCertified);
+document.getElementById("btn-tamper-sig").addEventListener("click", _tamperSignatureHex);
+
+document.getElementById("file-input").addEventListener("change", (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("receipt-input").value = String(reader.result || "");
+    document.getElementById("loaded-label").textContent = "loaded file: " + file.name;
+    _runUiVerify();
+  };
+  reader.readAsText(file, "utf-8");
+});
+
+_loadSample("portfolio");
+  </script>
+</body>
+</html>

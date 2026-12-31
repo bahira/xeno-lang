@@ -1730,7 +1730,11 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("portfolio", "placement", "scheduling"),
         help="Decision vertical domain",
     )
-    p_vert.add_argument("--input", required=True, help="JSON payload (or receipt with --verify) path or '-'")
+    vg = p_vert.add_mutually_exclusive_group(required=True)
+    vg.add_argument("--input", help="JSON payload (or receipt with --verify) path or '-'")
+    vg.add_argument("--csv", help="CSV input path (or raw CSV text) for portfolio/placement/scheduling")
+    p_vert.add_argument("--target-k", type=int, default=None, help="Target cardinality for --csv mode")
+    p_vert.add_argument("--max-per-sector", type=int, default=None, help="Max assets per sector (portfolio --csv)")
     p_vert.add_argument("--verify", action="store_true", help="Verify an existing receipt JSON instead of solving")
     p_vert.add_argument("--sign-seed-hex", default=None, help="Optional 64-hex-char Ed25519 seed to sign receipt")
     p_vert.add_argument("--decomp", action="store_true", help="Force decomposition/LNS solver")
@@ -1912,28 +1916,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "vertical":
             from xlc_core.verticals import optimize_vertical, verify_receipt
 
-            payload = _read_json_input(args.input)
-            if not isinstance(payload, dict):
-                raise ValueError("vertical input JSON must be an object")
-            if args.verify:
-                data = verify_receipt(payload)
-                lines = [
-                    f"schema={data['schema']} ok={data['ok']} digest_ok={data['digest_ok']} "
-                    f"signature_ok={data['signature_ok']}",
-                ]
-                if data.get("errors"):
-                    lines.append("errors: " + "; ".join(data["errors"]))
-                _emit(data, args.json, lines)
-                return 0 if data["ok"] else 1
-            data = optimize_vertical(
-                args.domain,
-                payload,
-                max_nodes=args.max_nodes,
-                decomp=args.decomp if args.decomp else None,
-                block_size=args.block_size,
-                max_sweeps=args.max_sweeps,
-                sign_seed_hex=args.sign_seed_hex,
-            )
+            if args.csv is not None:
+                if args.verify:
+                    raise ValueError("--verify requires --input <receipt.json>, not --csv")
+                from xlc_core.csv_vertical import optimize_csv_vertical
+
+                data = optimize_csv_vertical(
+                    args.domain,
+                    args.csv,
+                    target_k=args.target_k,
+                    max_per_sector=args.max_per_sector,
+                    max_nodes=args.max_nodes,
+                    decomp=args.decomp if args.decomp else None,
+                    block_size=args.block_size,
+                    max_sweeps=args.max_sweeps,
+                    sign_seed_hex=args.sign_seed_hex,
+                )
+            else:
+                payload = _read_json_input(args.input)
+                if not isinstance(payload, dict):
+                    raise ValueError("vertical input JSON must be an object")
+                if args.verify:
+                    data = verify_receipt(payload)
+                    lines = [
+                        f"schema={data['schema']} ok={data['ok']} digest_ok={data['digest_ok']} "
+                        f"signature_ok={data['signature_ok']}",
+                    ]
+                    if data.get("errors"):
+                        lines.append("errors: " + "; ".join(data["errors"]))
+                    _emit(data, args.json, lines)
+                    return 0 if data["ok"] else 1
+                data = optimize_vertical(
+                    args.domain,
+                    payload,
+                    max_nodes=args.max_nodes,
+                    decomp=args.decomp if args.decomp else None,
+                    block_size=args.block_size,
+                    max_sweeps=args.max_sweeps,
+                    sign_seed_hex=args.sign_seed_hex,
+                )
             audit = data["audit"]
             lines = [
                 f"domain={data['domain']} certified={data['certified']} feasible={audit['feasible']} "

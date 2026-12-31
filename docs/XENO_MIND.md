@@ -3,7 +3,7 @@
 Unified, MIT clean-room System-2 & verifiable-edge stack shipped in `bahira/xeno-lang`.
 Every primitive runs locally on CPU or freestanding 0-import WASM32 SIMD128 with zero external runtime dependencies in the core `xl-mind` CLI.
 
-Interactive browser demo: [`docs/xeno_mind_demo.html`](xeno_mind_demo.html) · Live WASM Studio: [`docs/playground.html`](playground.html)
+Interactive demos: [`docs/xeno_mind_demo.html`](xeno_mind_demo.html) · [`docs/xeno_receipt_verifier.html`](xeno_receipt_verifier.html) · [`docs/playground.html`](playground.html) · MCP guide: [`docs/MCP.md`](MCP.md)
 
 ## Architecture
 

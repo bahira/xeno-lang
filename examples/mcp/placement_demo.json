@@ -1,0 +1,28 @@
+{
+  "jobs": [
+    {"id": "gw-turbo", "priority": 98.0},
+    {"id": "gw-std", "priority": 76.0},
+    {"id": "auth-primary", "priority": 90.0},
+    {"id": "auth-edge", "priority": 78.0},
+    {"id": "ledger-nvme", "priority": 87.0},
+    {"id": "ledger-ssd", "priority": 74.0},
+    {"id": "search-gpu", "priority": 84.0},
+    {"id": "search-cpu", "priority": 72.0},
+    {"id": "ingest-fast", "priority": 80.0},
+    {"id": "ingest-batch", "priority": 70.0},
+    {"id": "audit-live", "priority": 77.0},
+    {"id": "audit-async", "priority": 68.0}
+  ],
+  "target_k": 6,
+  "anti_affinity_pairs": [
+    ["gw-turbo", "gw-std"],
+    ["auth-primary", "auth-edge"],
+    ["ledger-nvme", "ledger-ssd"],
+    ["search-gpu", "search-cpu"],
+    ["ingest-fast", "ingest-batch"],
+    ["audit-live", "audit-async"],
+    ["gw-turbo", "auth-primary"],
+    ["gw-turbo", "auth-edge"],
+    ["ledger-nvme", "search-gpu"]
+  ]
+}

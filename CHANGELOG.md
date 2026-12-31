@@ -6,6 +6,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+### Added
+- **Zero-dep CSV→Ed25519 vertical & offline pure-JS Ed25519 receipt verifier** ([`xlc_core/csv_vertical.py`](xlc_core/csv_vertical.py), [`docs/xeno_receipt_verifier.html`](docs/xeno_receipt_verifier.html), [`tests/test_csv_and_verifier.py`](tests/test_csv_and_verifier.py), `xl-mind vertical --csv`): header-based CSV loader (`portfolio`, `placement`, `scheduling`) + zero-CDN browser verifier implementing raw-number-preserving canonical JSON, FIPS 180-4 SHA-256/SHA-512, and RFC 8032 Ed25519 verified cross-language in Node `v22.23.5` (`27 passed`).
+- **MCP distribution pack & manifest** ([`docs/MCP.md`](docs/MCP.md), [`mcp-server.json`](mcp-server.json), [`examples/mcp/`](examples/mcp/), [`tests/test_mcp_examples.py`](tests/test_mcp_examples.py)): `N=12` demo fixtures where greedy fails cardinality/conflicts (`greedy_feasible=False`) while `xl_qubo_bnb.h` certifies optimality in `<0.1 ms`, plus runnable stdio client `run_mcp_audit_demo.py` (`11/11` PASS, `7 passed`).
+
 ## [2.5.0] - 2026-12-31
 
 ### Added

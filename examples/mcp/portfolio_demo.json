@@ -1,0 +1,38 @@
+{
+  "assets": [
+    {"id": "NVDA", "expected_return": 0.22, "sector": "tech"},
+    {"id": "MSFT", "expected_return": 0.14, "sector": "tech"},
+    {"id": "UNH", "expected_return": 0.17, "sector": "health"},
+    {"id": "JNJ", "expected_return": 0.11, "sector": "health"},
+    {"id": "XOM", "expected_return": 0.16, "sector": "energy"},
+    {"id": "CVX", "expected_return": 0.13, "sector": "energy"},
+    {"id": "JPM", "expected_return": 0.15, "sector": "finance"},
+    {"id": "BRK", "expected_return": 0.12, "sector": "finance"},
+    {"id": "COST", "expected_return": 0.145, "sector": "consumer"},
+    {"id": "PG", "expected_return": 0.10, "sector": "consumer"},
+    {"id": "CAT", "expected_return": 0.135, "sector": "industrials"},
+    {"id": "HON", "expected_return": 0.115, "sector": "industrials"}
+  ],
+  "target_k": 6,
+  "max_per_sector": 1,
+  "risk_weight": 1.0,
+  "risk_matrix": [
+    [0.045, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.018, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.020, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.012, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.026, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.022, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.021, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.014, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.016, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.010, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.024, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.015]
+  ],
+  "conflict_pairs": [
+    ["NVDA", "UNH"],
+    ["NVDA", "JNJ"],
+    ["XOM", "JPM"]
+  ]
+}

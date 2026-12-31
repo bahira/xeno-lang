@@ -1,0 +1,37 @@
+{
+  "shifts": [
+    {"id": "mon-am-lead", "coverage_score": 96.0},
+    {"id": "mon-am-std", "coverage_score": 80.0},
+    {"id": "mon-pm-lead", "coverage_score": 92.0},
+    {"id": "mon-pm-std", "coverage_score": 79.0},
+    {"id": "tue-am-lead", "coverage_score": 88.0},
+    {"id": "tue-am-std", "coverage_score": 75.0},
+    {"id": "tue-pm-lead", "coverage_score": 85.0},
+    {"id": "tue-pm-std", "coverage_score": 74.0},
+    {"id": "wed-am-lead", "coverage_score": 82.0},
+    {"id": "wed-am-std", "coverage_score": 71.0},
+    {"id": "wed-pm-lead", "coverage_score": 78.0},
+    {"id": "wed-pm-std", "coverage_score": 69.0}
+  ],
+  "target_k": 6,
+  "fatigue_weight": 0.5,
+  "conflict_pairs": [
+    ["mon-am-lead", "mon-am-std"],
+    ["mon-pm-lead", "mon-pm-std"],
+    ["tue-am-lead", "tue-am-std"],
+    ["tue-pm-lead", "tue-pm-std"],
+    ["wed-am-lead", "wed-am-std"],
+    ["wed-pm-lead", "wed-pm-std"],
+    ["mon-am-lead", "mon-pm-lead"],
+    ["mon-am-lead", "mon-pm-std"],
+    ["tue-am-lead", "tue-pm-lead"]
+  ],
+  "fatigue_pairs": [
+    ["mon-am-std", "mon-pm-lead", 6.0],
+    ["mon-pm-lead", "tue-am-lead", 10.0],
+    ["tue-am-std", "tue-pm-lead", 8.0],
+    ["tue-pm-lead", "wed-am-lead", 5.0],
+    ["wed-am-lead", "wed-pm-lead", 7.0],
+    ["mon-pm-std", "tue-am-std", 4.0]
+  ]
+}

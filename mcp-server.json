@@ -1,0 +1,35 @@
+{
+  "name": "xl-mind-mcp",
+  "version": "2.5.0",
+  "protocolVersion": "2025-06-18",
+  "package": "xl-lang",
+  "transport": "stdio",
+  "command": "xl-mind-mcp",
+  "args": [],
+  "license": "MIT",
+  "dependencies": [],
+  "description": "Zero-dependency stdio MCP 2025-06-18 server for exact QUBO/Ising optimization, Ed25519 decision receipts, tANS-11 cycle checks, Block-SO(3) Lie rollouts, and 0-import WASM Proof-of-Thought verification.",
+  "repository": "https://github.com/bahira/xeno-lang",
+  "homepage": "https://bahira.github.io/xeno-lang/",
+  "tools": [
+    "xl_mind_info",
+    "xl_mind_doctor",
+    "xl_mind_solve_qubo",
+    "xl_mind_optimize_vertical",
+    "xl_mind_verify_receipt",
+    "xl_mind_tans_compress",
+    "xl_mind_tans_decompress",
+    "xl_mind_tans_cycle_check",
+    "xl_mind_lie_rollout",
+    "xl_mind_pot_verify"
+  ],
+  "resources": [
+    "xl-mind://info",
+    "xl-mind://doctor",
+    "xl-mind://headers"
+  ],
+  "prompts": [
+    "neuro_symbolic_qubo_audit",
+    "verifiable_edge_scorer"
+  ]
+}
