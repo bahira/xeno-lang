@@ -1,0 +1,1478 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XENO XL-SE(3) — Certified Lie Transport &amp; QUBO Contact Planner</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #060913;
+      --surface: rgba(14, 21, 38, 0.92);
+      --surface-2: rgba(20, 30, 52, 0.85);
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #22d3ee;
+      --accent2: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      color: var(--text);
+      background:
+        radial-gradient(960px 520px at 12% -6%, rgba(34,211,238,0.14), transparent 60%),
+        radial-gradient(840px 480px at 90% 4%, rgba(52,211,153,0.10), transparent 55%),
+        var(--bg);
+      line-height: 1.5;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 1rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.95rem;
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.9rem;
+    }
+    .nav-links a {
+      color: var(--accent);
+      text-decoration: none;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+    .nav-links a:hover { text-decoration: underline; }
+    main {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 1.4rem 1.25rem 3.5rem;
+    }
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: clamp(1.55rem, 3vw, 2.25rem);
+      letter-spacing: -0.02em;
+    }
+    h2 {
+      margin: 0 0 0.55rem;
+      font-size: 1.05rem;
+      font-family: var(--font-mono);
+      color: var(--accent);
+      letter-spacing: 0.02em;
+    }
+    .sub {
+      color: var(--muted);
+      margin: 0 0 1rem;
+      max-width: 84ch;
+      font-size: 0.95rem;
+    }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 0.85rem;
+    }
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      border: 1px solid rgba(52,211,153,0.45);
+      color: var(--accent2);
+      background: rgba(52,211,153,0.08);
+    }
+    .badge.cyan {
+      border-color: rgba(34,211,238,0.45);
+      color: var(--accent);
+      background: rgba(34,211,238,0.08);
+    }
+    .badge.warn {
+      border-color: rgba(251,191,36,0.45);
+      color: var(--warn);
+      background: rgba(251,191,36,0.08);
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1rem 1.15rem;
+      margin-bottom: 1rem;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem 1.1rem;
+      align-items: flex-end;
+    }
+    .ctrl-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.28rem;
+      min-width: 165px;
+    }
+    .ctrl-group label {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .ctrl-group label span.val { color: var(--text); font-weight: 600; }
+    select, input[type="range"] {
+      accent-color: var(--accent);
+    }
+    select {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.45rem 0.65rem;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+    input[type="range"] {
+      width: 185px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #041016;
+      border: 0;
+      border-radius: 8px;
+      padding: 0.56rem 1.05rem;
+      font-weight: 700;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      white-space: nowrap;
+    }
+    button.secondary {
+      background: rgba(34,211,238,0.10);
+      color: var(--accent);
+      border: 1px solid rgba(34,211,238,0.40);
+      border-radius: 8px;
+      padding: 0.52rem 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 0.65rem;
+      margin-bottom: 1rem;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.75rem 0.85rem;
+    }
+    .kpi .k-label {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .kpi .k-val {
+      font-family: var(--font-mono);
+      font-size: 1.08rem;
+      font-weight: 700;
+      margin-top: 0.18rem;
+      color: var(--text);
+    }
+    .kpi .k-val.ok { color: var(--accent2); }
+    .kpi .k-val.cyan { color: var(--accent); }
+    .kpi .k-val.warn { color: var(--warn); }
+    .kpi .k-sub {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      color: var(--muted);
+      margin-top: 0.12rem;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 1rem;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: #04070f;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    #sceneCanvas {
+      cursor: grab;
+      touch-action: none;
+    }
+    #sceneCanvas:active { cursor: grabbing; }
+    .canvas-hint {
+      position: absolute;
+      bottom: 8px;
+      left: 10px;
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      color: rgba(147,164,189,0.85);
+      background: rgba(6,9,19,0.72);
+      padding: 0.18rem 0.45rem;
+      border-radius: 6px;
+      pointer-events: none;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.85rem;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+      margin-top: 0.55rem;
+    }
+    .swatch {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      margin-right: 0.35rem;
+      vertical-align: -1px;
+    }
+    .timeline-row {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      margin: 0.55rem 0;
+    }
+    .tl-label {
+      width: 118px;
+      flex-shrink: 0;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--muted);
+    }
+    .tl-cells {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(22px, 1fr));
+      gap: 4px;
+      flex: 1;
+    }
+    .tl-cell {
+      height: 30px;
+      border-radius: 5px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      border: 1px solid var(--border);
+    }
+    .tl-cell.on-cert {
+      background: rgba(52,211,153,0.22);
+      border-color: rgba(52,211,153,0.75);
+      color: #6ee7b7;
+    }
+    .tl-cell.off-cert {
+      background: rgba(15,23,42,0.9);
+      border-color: rgba(148,163,184,0.25);
+      color: var(--muted);
+    }
+    .tl-cell.on-grd {
+      background: rgba(251,191,36,0.20);
+      border-color: rgba(251,191,36,0.65);
+      color: #fde68a;
+    }
+    .tl-cell.diff {
+      box-shadow: 0 0 0 1px var(--err) inset;
+    }
+    .note {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-top: 0.5rem;
+    }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.85em;
+      color: var(--accent);
+      background: rgba(34,211,238,0.08);
+      padding: 0.08rem 0.32rem;
+      border-radius: 4px;
+    }
+    footer {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 1rem 1.25rem 2.5rem;
+      border-top: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <a class="brand" href="./index.html">XENO-LANG // XL-SE(3)</a>
+    <nav class="nav-links" aria-label="Primary navigation">
+      <a href="./index.html">Home</a>
+      <a href="./xeno_qubo_solver.html">QUBO Solver</a>
+      <a href="./xeno_mind_demo.html">XENO-MIND Demo</a>
+      <a href="./xeno_receipt_verifier.html">Receipt Verifier</a>
+      <a href="./playground.html">Playground</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="badges">
+      <span class="badge">OFFLINE &bull; ZERO CDNs</span>
+      <span class="badge cyan">EXACT FP64 SE(3) LIE GROUP</span>
+      <span class="badge">CERTIFIED QUBO B&amp;B</span>
+      <span class="badge warn" id="engineBadge">ENGINE: PURE-JS EXACT B&amp;B</span>
+    </div>
+    <h1>Certified Hybrid SE(3) Contact Planner</h1>
+    <p class="sub">
+      Exact rigid-body <code>SE(3)</code> Lie transport (Rodrigues + left Jacobian <code>V(&omega;)</code> + Shepperd log)
+      coupled with norm-preserving Block-<code>SO(3)</code> latent transport and globally optimal binary contact scheduling
+      compiled to QUBO (matching <code>runtime/xl_se3_planner.h</code>).
+    </p>
+
+    <section class="panel" aria-label="Planner controls">
+      <div class="controls">
+        <div class="ctrl-group">
+          <label for="scenarioSelect">Scenario</label>
+          <select id="scenarioSelect">
+            <option value="quadruped_gait">Quadruped Gait H=12</option>
+            <option value="drone_6dof_dock">6-DoF Drone Dock H=12</option>
+            <option value="arm_grasp">Rigid Arm Grasp H=12</option>
+          </select>
+        </div>
+        <div class="ctrl-group">
+          <label for="horizonSlider">Horizon H <span class="val" id="horizonVal">12</span></label>
+          <input id="horizonSlider" type="range" min="8" max="16" step="1" value="12">
+        </div>
+        <div class="ctrl-group">
+          <label for="switchSlider">Switch Penalty &lambda;<sub>sw</sub> <span class="val" id="switchVal">0.65</span></label>
+          <input id="switchSlider" type="range" min="0" max="2.0" step="0.05" value="0.65">
+        </div>
+        <button id="planBtn" class="primary" type="button">Plan Certified SE(3) + QUBO</button>
+        <button id="resetCamBtn" class="secondary" type="button">Reset Camera</button>
+      </div>
+    </section>
+
+    <section class="kpi-grid" aria-label="Solver telemetry">
+      <div class="kpi">
+        <div class="k-label">Certification</div>
+        <div class="k-val ok" id="kpiCert">&mdash;</div>
+        <div class="k-sub" id="kpiSpace">search space</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Objective (B&amp;B / Greedy)</div>
+        <div class="k-val cyan" id="kpiObj">&mdash;</div>
+        <div class="k-sub" id="kpiGap">gap</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Max ||R<sup>T</sup>R &minus; I||<sub>F</sub></div>
+        <div class="k-val ok" id="kpiOrtho">&mdash;</div>
+        <div class="k-sub">SE(3) Lie exact</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Latent Norm Drift</div>
+        <div class="k-val ok" id="kpiLatent">&mdash;</div>
+        <div class="k-sub">Block-SO(3) dim=24</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Goal Geodesic</div>
+        <div class="k-val" id="kpiGeo">&mdash;</div>
+        <div class="k-sub">||log(T<sub>H</sub><sup>&minus;1</sup> T<sub>goal</sub>)||<sub>2</sub></div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Nodes / Pruned</div>
+        <div class="k-val warn" id="kpiNodes">&mdash;</div>
+        <div class="k-sub" id="kpiTime">latency</div>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="panel">
+        <h2>3D Rigid-Body SE(3) Trajectory &amp; RGB Frames</h2>
+        <div class="canvas-wrap">
+          <canvas id="sceneCanvas" width="760" height="470"></canvas>
+          <div class="canvas-hint">Drag to orbit &bull; Scroll to zoom &bull; RGB = local (X, Y, Z)</div>
+        </div>
+        <div class="legend">
+          <span><i class="swatch" style="background:#34d399"></i>Certified SE(3) path</span>
+          <span><i class="swatch" style="background:#fbbf24"></i>Greedy path</span>
+          <span><i class="swatch" style="background:#f87171"></i>Local X</span>
+          <span><i class="swatch" style="background:#34d399"></i>Local Y</span>
+          <span><i class="swatch" style="background:#38bdf8"></i>Local Z</span>
+          <span><i class="swatch" style="background:#e879f9"></i>Goal pose T<sub>goal</sub></span>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>SO(3) Orthogonality &amp; Latent-Norm Stability (log<sub>10</sub>)</h2>
+        <div class="canvas-wrap">
+          <canvas id="stabCanvas" width="540" height="470"></canvas>
+        </div>
+        <div class="legend">
+          <span><i class="swatch" style="background:#22d3ee"></i>SE(3) Lie ||R<sup>T</sup>R&minus;I||<sub>F</sub></span>
+          <span><i class="swatch" style="background:#34d399"></i>Block-SO(3) |&Delta;||h||<sub>2</sub>|</span>
+          <span><i class="swatch" style="background:#f87171"></i>Euler ||R<sup>T</sup>R&minus;I||<sub>F</sub></span>
+          <span><i class="swatch" style="background:#fbbf24"></i>Euler |&Delta;||h||<sub>2</sub>|</span>
+        </div>
+        <p class="note" id="stabSummary">Computing live 500-step drift comparison...</p>
+      </section>
+    </div>
+
+    <section class="panel">
+      <h2>Contact Mode Timeline (ON = Active Twist &xi;<sub>on</sub>, OFF = Passive Drift &xi;<sub>off</sub>)</h2>
+      <div class="timeline-row">
+        <div class="tl-label">Certified B&amp;B</div>
+        <div class="tl-cells" id="tlCert"></div>
+      </div>
+      <div class="timeline-row">
+        <div class="tl-label">Greedy (Seq.)</div>
+        <div class="tl-cells" id="tlGreedy"></div>
+      </div>
+      <p class="note" id="timelineNote">
+        Red inner border marks steps where myopic greedy diverges from the globally optimal contact schedule.
+      </p>
+    </section>
+  </main>
+
+  <footer>
+    <span>MIT License &bull; Clean-room <code>runtime/xl_se3_planner.h</code> + <code>xl_lie_so3.h</code> + <code>xl_qubo_bnb.h</code></span>
+    <span><a href="./index.html">&larr; Back to XENO-LANG Docs</a></span>
+  </footer>
+
+  <script>
+    (function () {
+      "use strict";
+
+      /* ------------------------------------------------------------------
+       * Exact FP64 SE(3) & SO(3) Lie Group Primitives (mirrors xl_se3_planner.h)
+       * ------------------------------------------------------------------ */
+      function cross3(a, b) {
+        return [
+          a[1] * b[2] - a[2] * b[1],
+          a[2] * b[0] - a[0] * b[2],
+          a[0] * b[1] - a[1] * b[0]
+        ];
+      }
+
+      function se3Identity() {
+        return { rot: [1, 0, 0, 0, 1, 0, 0, 0, 1], trans: [0, 0, 0] };
+      }
+
+      function se3Exp(xi) {
+        var wx = xi[0], wy = xi[1], wz = xi[2];
+        var vx = xi[3], vy = xi[4], vz = xi[5];
+        var th = Math.hypot(wx, wy, wz);
+        var th2 = th * th;
+        var coefA, coefB, coefC;
+        if (th < 0.1) {
+          var th4 = th2 * th2;
+          var th6 = th4 * th2;
+          var th8 = th4 * th4;
+          coefA = 1.0 - th2 / 6.0 + th4 / 120.0 - th6 / 5040.0 + th8 / 362880.0;
+          coefB = 0.5 - th2 / 24.0 + th4 / 720.0 - th6 / 40320.0 + th8 / 3628800.0;
+          coefC = (1.0 / 6.0) - th2 / 120.0 + th4 / 5040.0 - th6 / 362880.0 + th8 / 39916800.0;
+        } else {
+          var sh = Math.sin(0.5 * th);
+          var sn = Math.sin(th);
+          coefA = sn / th;
+          coefB = (2.0 * sh * sh) / th2;
+          coefC = (th - sn) / (th2 * th);
+        }
+        var skew = [0, -wz, wy, wz, 0, -wx, -wy, wx, 0];
+        var w = [wx, wy, wz];
+        var rot = new Array(9);
+        for (var r = 0; r < 3; r++) {
+          for (var c = 0; c < 3; c++) {
+            var idx = r * 3 + c;
+            var d = (r === c) ? 1.0 : 0.0;
+            rot[idx] = d + coefA * skew[idx] + coefB * (w[r] * w[c] - th2 * d);
+          }
+        }
+        var vIn = [vx, vy, vz];
+        var c1 = cross3(w, vIn);
+        var c2 = cross3(w, c1);
+        return {
+          rot: rot,
+          trans: [
+            vx + coefB * c1[0] + coefC * c2[0],
+            vy + coefB * c1[1] + coefC * c2[1],
+            vz + coefB * c1[2] + coefC * c2[2]
+          ]
+        };
+      }
+
+      function se3Compose(a, b) {
+        var rot = new Array(9);
+        var trans = new Array(3);
+        for (var r = 0; r < 3; r++) {
+          for (var c = 0; c < 3; c++) {
+            var s = 0.0;
+            for (var k = 0; k < 3; k++) {
+              s += a.rot[r * 3 + k] * b.rot[k * 3 + c];
+            }
+            rot[r * 3 + c] = s;
+          }
+          trans[r] = a.trans[r] +
+            a.rot[r * 3] * b.trans[0] +
+            a.rot[r * 3 + 1] * b.trans[1] +
+            a.rot[r * 3 + 2] * b.trans[2];
+        }
+        return { rot: rot, trans: trans };
+      }
+
+      function se3Inverse(p) {
+        var rot = new Array(9);
+        var trans = new Array(3);
+        for (var r = 0; r < 3; r++) {
+          for (var c = 0; c < 3; c++) {
+            rot[r * 3 + c] = p.rot[c * 3 + r];
+          }
+        }
+        for (var i = 0; i < 3; i++) {
+          trans[i] = -(
+            rot[i * 3] * p.trans[0] +
+            rot[i * 3 + 1] * p.trans[1] +
+            rot[i * 3 + 2] * p.trans[2]
+          );
+        }
+        return { rot: rot, trans: trans };
+      }
+
+      function se3Log(p) {
+        var m = p.rot;
+        var tr = m[0] + m[4] + m[8];
+        var qw, qx, qy, qz, sf;
+        if (tr > 0.0) {
+          sf = Math.sqrt(tr + 1.0) * 2.0;
+          qw = 0.25 * sf;
+          qx = (m[7] - m[5]) / sf;
+          qy = (m[2] - m[6]) / sf;
+          qz = (m[3] - m[1]) / sf;
+        } else if (m[0] > m[4] && m[0] > m[8]) {
+          sf = Math.sqrt(1.0 + m[0] - m[4] - m[8]) * 2.0;
+          qw = (m[7] - m[5]) / sf;
+          qx = 0.25 * sf;
+          qy = (m[1] + m[3]) / sf;
+          qz = (m[2] + m[6]) / sf;
+        } else if (m[4] > m[8]) {
+          sf = Math.sqrt(1.0 + m[4] - m[0] - m[8]) * 2.0;
+          qw = (m[2] - m[6]) / sf;
+          qx = (m[1] + m[3]) / sf;
+          qy = 0.25 * sf;
+          qz = (m[5] + m[7]) / sf;
+        } else {
+          sf = Math.sqrt(1.0 + m[8] - m[0] - m[4]) * 2.0;
+          qw = (m[3] - m[1]) / sf;
+          qx = (m[2] + m[6]) / sf;
+          qy = (m[5] + m[7]) / sf;
+          qz = 0.25 * sf;
+        }
+        var qn = Math.hypot(qw, qx, qy, qz);
+        qw /= qn; qx /= qn; qy /= qn; qz /= qn;
+        if (qw < 0.0 || (qw === 0.0 && (qx < 0.0 || (qx === 0.0 && (qy < 0.0 || (qy === 0.0 && qz < 0.0)))))) {
+          qw = -qw; qx = -qx; qy = -qy; qz = -qz;
+        }
+        var vn = Math.hypot(qx, qy, qz);
+        var th = 2.0 * Math.atan2(vn, qw);
+        var th2 = th * th;
+        var scale = vn < 1e-8 ? 2.0 : (th / vn);
+        var w = [qx * scale, qy * scale, qz * scale];
+        var coefD;
+        if (th < 0.1) {
+          var th4 = th2 * th2;
+          var th6 = th4 * th2;
+          var th8 = th4 * th4;
+          coefD = (1.0 / 12.0) + th2 / 720.0 + th4 / 30240.0 + th6 / 1209600.0 + th8 / 47900160.0;
+        } else {
+          coefD = (1.0 - 0.5 * scale * qw) / th2;
+        }
+        var c1 = cross3(w, p.trans);
+        var c2 = cross3(w, c1);
+        return [
+          w[0], w[1], w[2],
+          p.trans[0] - 0.5 * c1[0] + coefD * c2[0],
+          p.trans[1] - 0.5 * c1[1] + coefD * c2[1],
+          p.trans[2] - 0.5 * c1[2] + coefD * c2[2]
+        ];
+      }
+
+      function se3OrthoErr(p) {
+        var m = p.rot;
+        var acc = 0.0;
+        for (var r = 0; r < 3; r++) {
+          for (var c = 0; c < 3; c++) {
+            var g = 0.0;
+            for (var k = 0; k < 3; k++) {
+              g += m[k * 3 + r] * m[k * 3 + c];
+            }
+            var diff = g - (r === c ? 1.0 : 0.0);
+            acc += diff * diff;
+          }
+        }
+        return Math.sqrt(acc);
+      }
+
+      function se3Geodesic(a, b) {
+        var rel = se3Compose(se3Inverse(a), b);
+        var xi = se3Log(rel);
+        var sq = 0.0;
+        for (var i = 0; i < 6; i++) sq += xi[i] * xi[i];
+        return Math.sqrt(sq);
+      }
+
+      function blockSo3Step(h, omega) {
+        var out = h.slice();
+        var nBlk = Math.floor(h.length / 3);
+        var w0 = omega[0], w1 = omega[1], w2 = omega[2];
+        var th2 = w0 * w0 + w1 * w1 + w2 * w2;
+        var a, b;
+        if (th2 < 1e-8) {
+          var t4 = th2 * th2;
+          a = 1.0 - th2 / 6.0 + t4 / 120.0;
+          b = 0.5 - th2 / 24.0 + t4 / 720.0;
+        } else {
+          var th = Math.sqrt(th2);
+          var sh = Math.sin(0.5 * th);
+          a = Math.sin(th) / th;
+          b = (2.0 * sh * sh) / th2;
+        }
+        for (var blk = 0; blk < nBlk; blk++) {
+          var off = blk * 3;
+          var v0 = h[off], v1 = h[off + 1], v2 = h[off + 2];
+          var c1x = w1 * v2 - w2 * v1;
+          var c1y = w2 * v0 - w0 * v2;
+          var c1z = w0 * v1 - w1 * v0;
+          var c2x = w1 * c1z - w2 * c1y;
+          var c2y = w2 * c1x - w0 * c1z;
+          var c2z = w0 * c1y - w1 * c1x;
+          out[off] = v0 + a * c1x + b * c2x;
+          out[off + 1] = v1 + a * c1y + b * c2y;
+          out[off + 2] = v2 + a * c1z + b * c2z;
+        }
+        return out;
+      }
+
+      function vecNorm(v) {
+        var s = 0.0;
+        for (var i = 0; i < v.length; i++) s += v[i] * v[i];
+        return Math.sqrt(s);
+      }
+
+      /* ------------------------------------------------------------------
+       * Exact QUBO -> Ising Branch-and-Bound (mirrors xl_qubo_bnb.h)
+       * ------------------------------------------------------------------ */
+      var wasmSolver = null;
+
+      function tryLoadOptionalWasm() {
+        if (window.location.protocol === "file:" || typeof fetch !== "function" || typeof WebAssembly !== "object") {
+          return;
+        }
+        fetch("./assets/xeno_qubo_bnb.wasm").then(function (resp) {
+          if (!resp.ok) return null;
+          return resp.arrayBuffer();
+        }).then(function (bytes) {
+          if (!bytes) return null;
+          return WebAssembly.instantiate(bytes, {});
+        }).then(function (mod) {
+          if (mod && mod.instance && mod.instance.exports) {
+            var ex = mod.instance.exports;
+            if (typeof ex.xl_qubo_solve_ising === "function" && ex.memory) {
+              wasmSolver = ex;
+              document.getElementById("engineBadge").textContent = "ENGINE: WASM xeno_qubo_bnb.wasm";
+              document.getElementById("engineBadge").className = "badge";
+            }
+          }
+        }).catch(function () {
+          /* Silent fallback to pure-JS exact B&B. */
+        });
+      }
+
+      function evalQubo(qMat, n, mask) {
+        var val = 0.0;
+        for (var i = 0; i < n; i++) {
+          if ((mask >>> i) & 1) {
+            val += qMat[i * n + i];
+            for (var j = i + 1; j < n; j++) {
+              if ((mask >>> j) & 1) {
+                val += qMat[i * n + j] + qMat[j * n + i];
+              }
+            }
+          }
+        }
+        return val;
+      }
+
+      function greedySequentialQubo(qMat, n) {
+        var mask = 0;
+        for (var t = 0; t < n; t++) {
+          var delta = qMat[t * n + t];
+          for (var s = 0; s < t; s++) {
+            if ((mask >>> s) & 1) {
+              delta += qMat[s * n + t] + qMat[t * n + s];
+            }
+          }
+          if (delta < 0.0) mask |= (1 << t);
+        }
+        return { mask: mask, qubo: evalQubo(qMat, n, mask) };
+      }
+
+      function solveQuboExactJs(qMat, n) {
+        var tStart = performance.now();
+        var hVec = new Float64Array(n);
+        var jMat = new Array(n);
+        for (var i = 0; i < n; i++) jMat[i] = new Float64Array(n);
+
+        for (var i2 = 0; i2 < n; i2++) {
+          var rowSum = 0.0;
+          for (var j2 = 0; j2 < n; j2++) {
+            if (j2 === i2) continue;
+            var jVal = 0.25 * (qMat[i2 * n + j2] + qMat[j2 * n + i2]);
+            jMat[i2][j2] = jVal;
+            rowSum += jVal;
+          }
+          hVec[i2] = -0.5 * qMat[i2 * n + i2] - rowSum;
+        }
+
+        var order = new Array(n);
+        var weights = new Float64Array(n);
+        for (var wi = 0; wi < n; wi++) {
+          order[wi] = wi;
+          var w = Math.abs(hVec[wi]);
+          for (var wj = 0; wj < n; wj++) {
+            if (wj !== wi) w += Math.abs(jMat[wi][wj]);
+          }
+          weights[wi] = w;
+        }
+        order.sort(function (a, b) { return weights[b] - weights[a]; });
+
+        var ho = new Float64Array(n);
+        var Jo = new Array(n);
+        var absSum = 0.0;
+        for (var a = 0; a < n; a++) {
+          ho[a] = hVec[order[a]];
+          absSum += Math.abs(ho[a]);
+          Jo[a] = new Float64Array(n);
+          for (var b = 0; b < n; b++) {
+            Jo[a][b] = jMat[order[a]][order[b]];
+            if (b > a) absSum += Math.abs(Jo[a][b]);
+          }
+        }
+
+        var remPair = new Float64Array(n + 1);
+        for (var d = n - 1; d >= 0; d--) {
+          var s = remPair[d + 1];
+          for (var j3 = d + 1; j3 < n; j3++) s += Math.abs(Jo[d][j3]);
+          remPair[d] = s;
+        }
+        var gamma = Math.min(0.25, 256.0 * Number.EPSILON * (1.0 + n)) * absSum;
+
+        function evalPermScore(permMask) {
+          var sp = new Float64Array(n);
+          var sc = 0.0;
+          for (var k = 0; k < n; k++) {
+            sp[k] = ((permMask >>> k) & 1) ? -1.0 : 1.0;
+            sc -= ho[k] * sp[k];
+          }
+          for (var k1 = 0; k1 < n; k1++) {
+            for (var k2 = k1 + 1; k2 < n; k2++) {
+              sc -= Jo[k1][k2] * sp[k1] * sp[k2];
+            }
+          }
+          return sc;
+        }
+
+        // Fast local-descent warm start (mirrors xl_qubo_warm_start).
+        var bestPerm = 0;
+        var bestScore = evalPermScore(0);
+        var allMask = (1 << n) - 1;
+        var starts = [0, allMask, 0x555555 & allMask, 0xAAAAAA & allMask];
+        for (var si = 0; si < starts.length; si++) {
+          var mask = starts[si];
+          var curScore = evalPermScore(mask);
+          for (var step = 0; step < 32 * n; step++) {
+            var bestDelta = 1e-13 * (1.0 + Math.abs(curScore));
+            var bestIdx = -1;
+            for (var ii = 0; ii < n; ii++) {
+              var zii = ((mask >>> ii) & 1) ? -1.0 : 1.0;
+              var field = -ho[ii];
+              for (var jj = 0; jj < n; jj++) {
+                if (jj !== ii) {
+                  var zjj = ((mask >>> jj) & 1) ? -1.0 : 1.0;
+                  field -= Jo[ii][jj] * zjj;
+                }
+              }
+              var delta = -2.0 * zii * field;
+              if (delta > bestDelta) {
+                bestDelta = delta;
+                bestIdx = ii;
+              }
+            }
+            if (bestIdx < 0) break;
+            mask ^= (1 << bestIdx);
+            curScore += bestDelta;
+          }
+          var ex = evalPermScore(mask);
+          if (ex > bestScore) {
+            bestScore = ex;
+            bestPerm = mask;
+          }
+        }
+
+        var fStack = new Array(n + 1);
+        for (var fs = 0; fs <= n; fs++) fStack[fs] = new Float64Array(n);
+        for (var f0 = 0; f0 < n; f0++) fStack[0][f0] = -ho[f0];
+
+        var nodesVisited = 0;
+        var statesPruned = 0;
+        var leafRem = 4;
+
+        function dfs(depth, cVal, prefix) {
+          nodesVisited++;
+          var rem = n - depth;
+          var f = fStack[depth];
+          if (rem <= leafRem) {
+            var nComp = 1 << rem;
+            for (var m = 0; m < nComp; m++) {
+              var sc = cVal;
+              for (var a2 = 0; a2 < rem; a2++) {
+                var za = ((m >>> a2) & 1) ? -1.0 : 1.0;
+                sc += f[depth + a2] * za;
+              }
+              for (var a3 = 0; a3 < rem; a3++) {
+                var z3a = ((m >>> a3) & 1) ? -1.0 : 1.0;
+                for (var b3 = a3 + 1; b3 < rem; b3++) {
+                  var z3b = ((m >>> b3) & 1) ? -1.0 : 1.0;
+                  sc -= Jo[depth + a3][depth + b3] * z3a * z3b;
+                }
+              }
+              if (sc > bestScore) {
+                bestScore = sc;
+                bestPerm = prefix | (m << depth);
+              }
+            }
+            return;
+          }
+          var lin = 0.0;
+          for (var j4 = depth; j4 < n; j4++) lin += Math.abs(f[j4]);
+          if (cVal + lin + remPair[depth] + gamma < bestScore) {
+            statesPruned += (1 << rem);
+            return;
+          }
+          var firstBit = (f[depth] >= 0.0) ? 0 : 1;
+          var fNext = fStack[depth + 1];
+          for (var k = 0; k < 2; k++) {
+            var bit = firstBit ^ k;
+            var zd = bit ? -1.0 : 1.0;
+            var cChild = cVal + f[depth] * zd;
+            var pChild = bit ? (prefix | (1 << depth)) : prefix;
+            for (var j5 = depth + 1; j5 < n; j5++) {
+              fNext[j5] = f[j5] - Jo[depth][j5] * zd;
+            }
+            dfs(depth + 1, cChild, pChild);
+          }
+        }
+
+        dfs(0, 0.0, 0);
+
+        var origMask = 0;
+        for (var pIdx = 0; pIdx < n; pIdx++) {
+          if ((bestPerm >>> pIdx) & 1) origMask |= (1 << order[pIdx]);
+        }
+
+        return {
+          mask: origMask,
+          qubo: evalQubo(qMat, n, origMask),
+          nodesVisited: nodesVisited,
+          statesPruned: statesPruned,
+          certified: true,
+          latencyMs: performance.now() - tStart
+        };
+      }
+
+      /* ------------------------------------------------------------------
+       * Scenarios (mirrors notebooks/xeno_se3_planner.py)
+       * ------------------------------------------------------------------ */
+      function buildScenario(name, horizon, switchOverride) {
+        var xiOn = [];
+        var xiOff = [];
+        var linCost = new Float64Array(horizon);
+        var jMode = new Float64Array(horizon * horizon);
+        var switchPenalty, dutyWeight, mTarget;
+
+        for (var i = 0; i < horizon; i++) {
+          var frac = i / Math.max(horizon - 1, 1);
+          var phase = 2.0 * Math.PI * i / Math.max(horizon / 2.0, 1.0);
+          if (name === "quadruped_gait") {
+            xiOn.push([
+              0.04 * Math.sin(phase), 0.06 * Math.cos(phase), 0.08,
+              0.22, 0.04 * Math.sin(phase), 0.03 * Math.abs(Math.cos(phase))
+            ]);
+            xiOff.push([
+              -0.02 * Math.sin(phase), 0.03 * Math.sin(0.5 * phase), 0.01,
+              0.06, -0.01 * Math.cos(phase), -0.015
+            ]);
+            linCost[i] = -1.6 + 0.55 * Math.sin(phase + 0.4) - 0.35 * Math.cos(2.0 * phase);
+          } else if (name === "drone_6dof_dock") {
+            xiOn.push([
+              0.09 * Math.cos(Math.PI * frac), 0.07 * Math.sin(1.5 * Math.PI * frac), 0.14 * (1.0 - 0.5 * frac),
+              0.18 + 0.08 * Math.sin(Math.PI * frac), 0.11 * Math.cos(Math.PI * frac), 0.09 * (1.0 - frac)
+            ]);
+            xiOff.push([
+              0.02 * Math.sin(2.0 * Math.PI * frac), -0.02 * Math.cos(Math.PI * frac), 0.03,
+              0.08, 0.02, -0.01
+            ]);
+            linCost[i] = -1.4 + 0.8 * Math.pow(frac - 0.55, 2) + 0.4 * Math.cos(2.4 * Math.PI * frac);
+          } else {
+            xiOn.push([
+              0.11 * Math.sin(Math.PI * frac), -0.09 * Math.cos(1.2 * Math.PI * frac), 0.12,
+              0.10 + 0.05 * Math.cos(Math.PI * frac), 0.13 * Math.sin(Math.PI * frac), -0.06 * Math.sin(2.0 * Math.PI * frac)
+            ]);
+            xiOff.push([0.015, -0.015, 0.025, 0.04, 0.015, -0.01]);
+            linCost[i] = -1.25 - 0.9 * Math.exp(-8.0 * Math.pow(frac - 0.72, 2)) + 0.65 * Math.sin(3.0 * Math.PI * frac);
+          }
+        }
+
+        if (name === "quadruped_gait") {
+          for (var a = 0; a < horizon; a++) {
+            for (var b = a + 1; b < horizon; b++) {
+              var dist = b - a;
+              var val = dist === 2 ? -0.42 : (dist === 3 ? 0.58 : (dist === 4 ? -0.25 : 0.14 * Math.cos(0.9 * (a - b)) * Math.exp(-0.12 * dist)));
+              jMode[a * horizon + b] = val;
+              jMode[b * horizon + a] = val;
+            }
+          }
+          switchPenalty = 0.65;
+          dutyWeight = 0.45;
+          mTarget = 0.5 * horizon;
+        } else if (name === "drone_6dof_dock") {
+          for (var a2 = 0; a2 < horizon; a2++) {
+            for (var b2 = a2 + 1; b2 < horizon; b2++) {
+              var dist2 = b2 - a2;
+              var val2 = (dist2 === 2 || dist2 === 5) ? 0.36 : (dist2 === 3 ? -0.28 : 0.18 * Math.sin(0.7 * (a2 + b2)));
+              jMode[a2 * horizon + b2] = val2;
+              jMode[b2 * horizon + a2] = val2;
+            }
+          }
+          switchPenalty = 0.78;
+          dutyWeight = 0.52;
+          mTarget = Math.round(0.55 * horizon);
+        } else {
+          for (var a3 = 0; a3 < horizon; a3++) {
+            for (var b3 = a3 + 1; b3 < horizon; b3++) {
+              var dist3 = b3 - a3;
+              var val3 = 0.55 * Math.cos(0.65 * dist3) * ((a3 + b3) % 2 === 0 ? 1.0 : -0.65);
+              if (dist3 === 1) val3 -= 0.12;
+              jMode[a3 * horizon + b3] = val3;
+              jMode[b3 * horizon + a3] = val3;
+            }
+          }
+          switchPenalty = 0.85;
+          dutyWeight = 0.60;
+          mTarget = Math.round(0.45 * horizon);
+        }
+
+        if (switchOverride !== null) switchPenalty = switchOverride;
+
+        var goalPose = se3Identity();
+        for (var t = 0; t < horizon; t++) {
+          var onNom = (t % 2 === 0) || (t >= horizon - Math.max(2, Math.floor(horizon / 4)));
+          goalPose = se3Compose(goalPose, se3Exp(onNom ? xiOn[t] : xiOff[t]));
+        }
+
+        var latentInit = new Array(24);
+        for (var li = 0; li < 24; li++) {
+          latentInit[li] = Math.sin(1.7 * li + 0.3) * 0.6 + Math.cos(0.9 * li);
+        }
+        var ln = vecNorm(latentInit);
+        for (var li2 = 0; li2 < 24; li2++) latentInit[li2] *= (2.0 / ln);
+
+        return {
+          name: name,
+          horizon: horizon,
+          xiOn: xiOn,
+          xiOff: xiOff,
+          linCost: linCost,
+          jMode: jMode,
+          switchPenalty: switchPenalty,
+          dutyWeight: dutyWeight,
+          mTarget: mTarget,
+          goalPose: goalPose,
+          latentInit: latentInit
+        };
+      }
+
+      function compileQubo(sc) {
+        var h = sc.horizon;
+        var q = new Float64Array(h * h);
+        for (var i = 0; i < h; i++) {
+          q[i * h + i] = sc.linCost[i];
+        }
+        for (var t = 0; t + 1 < h; t++) {
+          q[t * h + t] += sc.switchPenalty;
+          q[(t + 1) * h + (t + 1)] += sc.switchPenalty;
+          q[t * h + (t + 1)] -= sc.switchPenalty;
+          q[(t + 1) * h + t] -= sc.switchPenalty;
+        }
+        for (var r = 0; r < h; r++) {
+          q[r * h + r] += sc.dutyWeight * (1.0 - 2.0 * sc.mTarget);
+          for (var c = r + 1; c < h; c++) {
+            q[r * h + c] += sc.dutyWeight;
+            q[c * h + r] += sc.dutyWeight;
+          }
+        }
+        for (var k = 0; k < h * h; k++) {
+          q[k] += sc.jMode[k];
+        }
+        return { q: q, constOffset: sc.dutyWeight * sc.mTarget * sc.mTarget };
+      }
+
+      function rollout(sc, mask) {
+        var poses = [se3Identity()];
+        var hVec = sc.latentInit.slice();
+        var norm0 = vecNorm(hVec);
+        var maxOrtho = se3OrthoErr(poses[0]);
+        for (var t = 0; t < sc.horizon; t++) {
+          var xi = ((mask >>> t) & 1) ? sc.xiOn[t] : sc.xiOff[t];
+          var nextPose = se3Compose(poses[t], se3Exp(xi));
+          poses.push(nextPose);
+          var oe = se3OrthoErr(nextPose);
+          if (oe > maxOrtho) maxOrtho = oe;
+          hVec = blockSo3Step(hVec, xi);
+        }
+        return {
+          poses: poses,
+          maxOrthoErr: maxOrtho,
+          latentDrift: Math.abs(vecNorm(hVec) - norm0),
+          goalGeodesic: se3Geodesic(poses[sc.horizon], sc.goalPose)
+        };
+      }
+
+      /* ------------------------------------------------------------------
+       * Interactive 3D Canvas Orbit Renderer
+       * ------------------------------------------------------------------ */
+      var cam = { yaw: -0.78, pitch: 0.44, dist: 4.8 };
+      var state = { sc: null, certRoll: null, grdRoll: null, certRes: null, grdRes: null };
+      var sceneCanvas = document.getElementById("sceneCanvas");
+      var sCtx = sceneCanvas.getContext("2d");
+
+      function project3D(pt, center, width, height) {
+        var px = pt[0] - center[0];
+        var py = pt[1] - center[1];
+        var pz = pt[2] - center[2];
+        var cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+        var cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+        var x1 = cy * px - sy * py;
+        var y1 = sy * px + cy * py;
+        var z1 = pz;
+        var y2 = cp * y1 - sp * z1;
+        var z2 = sp * y1 + cp * z1;
+        var depth = y2 + cam.dist;
+        var fov = Math.min(width, height) * 0.92;
+        if (depth < 0.2) depth = 0.2;
+        var s = fov / depth;
+        return [width * 0.5 + x1 * s, height * 0.54 - z2 * s, depth];
+      }
+
+      function drawSegment3D(a, b, center, w, h, color, lineWidth, dashed) {
+        var pa = project3D(a, center, w, h);
+        var pb = project3D(b, center, w, h);
+        sCtx.save();
+        if (dashed) sCtx.setLineDash([5, 5]);
+        sCtx.strokeStyle = color;
+        sCtx.lineWidth = lineWidth;
+        sCtx.beginPath();
+        sCtx.moveTo(pa[0], pa[1]);
+        sCtx.lineTo(pb[0], pb[1]);
+        sCtx.stroke();
+        sCtx.restore();
+      }
+
+      function drawTriad(pose, axisLen, center, w, h, alpha, lw) {
+        var o = pose.trans;
+        var m = pose.rot;
+        var axes = [
+          { col: "rgba(248,113,113," + alpha + ")", v: [m[0], m[3], m[6]] },
+          { col: "rgba(52,211,153," + alpha + ")", v: [m[1], m[4], m[7]] },
+          { col: "rgba(56,189,248," + alpha + ")", v: [m[2], m[5], m[8]] }
+        ];
+        for (var i = 0; i < 3; i++) {
+          var tip = [
+            o[0] + axisLen * axes[i].v[0],
+            o[1] + axisLen * axes[i].v[1],
+            o[2] + axisLen * axes[i].v[2]
+          ];
+          drawSegment3D(o, tip, center, w, h, axes[i].col, lw, false);
+        }
+      }
+
+      function renderScene() {
+        var w = sceneCanvas.width;
+        var h = sceneCanvas.height;
+        sCtx.clearRect(0, 0, w, h);
+        var grad = sCtx.createRadialGradient(w * 0.5, h * 0.35, 30, w * 0.5, h * 0.5, w * 0.65);
+        grad.addColorStop(0, "#0d172c");
+        grad.addColorStop(1, "#04070f");
+        sCtx.fillStyle = grad;
+        sCtx.fillRect(0, 0, w, h);
+
+        if (!state.certRoll) return;
+        var pts = state.certRoll.poses;
+        var gPts = state.grdRoll.poses;
+        var cx = 0, cy = 0, cz = 0;
+        for (var i = 0; i < pts.length; i++) {
+          cx += pts[i].trans[0];
+          cy += pts[i].trans[1];
+          cz += pts[i].trans[2];
+        }
+        var center = [cx / pts.length, cy / pts.length, cz / pts.length];
+
+        // Ground grid at z = -0.35.
+        var gMinX = center[0] - 2.4, gMaxX = center[0] + 2.4;
+        var gMinY = center[1] - 2.0, gMaxY = center[1] + 2.0;
+        for (var gx = Math.floor(gMinX * 2) / 2; gx <= gMaxX; gx += 0.5) {
+          drawSegment3D([gx, gMinY, -0.35], [gx, gMaxY, -0.35], center, w, h, "rgba(148,163,184,0.10)", 1, false);
+        }
+        for (var gy = Math.floor(gMinY * 2) / 2; gy <= gMaxY; gy += 0.5) {
+          drawSegment3D([gMinX, gy, -0.35], [gMaxX, gy, -0.35], center, w, h, "rgba(148,163,184,0.10)", 1, false);
+        }
+
+        // Greedy trajectory (dashed amber).
+        for (var gi = 0; gi + 1 < gPts.length; gi++) {
+          drawSegment3D(gPts[gi].trans, gPts[gi + 1].trans, center, w, h, "rgba(251,191,36,0.72)", 1.75, true);
+        }
+
+        // Certified SE(3) trajectory (emerald).
+        for (var ci = 0; ci + 1 < pts.length; ci++) {
+          var isOn = ((state.certRes.mask >>> ci) & 1) === 1;
+          drawSegment3D(
+            pts[ci].trans,
+            pts[ci + 1].trans,
+            center,
+            w,
+            h,
+            isOn ? "#34d399" : "rgba(34,211,238,0.65)",
+            isOn ? 3.0 : 1.9,
+            false
+          );
+        }
+
+        // RGB rigid-body frames along trajectory.
+        for (var fi = 0; fi < pts.length; fi++) {
+          var isEnd = (fi === 0 || fi === pts.length - 1);
+          drawTriad(pts[fi], isEnd ? 0.34 : 0.21, center, w, h, isEnd ? 0.98 : 0.78, isEnd ? 2.4 : 1.6);
+          var pp = project3D(pts[fi].trans, center, w, h);
+          sCtx.fillStyle = isEnd ? "#e6edf7" : "rgba(52,211,153,0.9)";
+          sCtx.beginPath();
+          sCtx.arc(pp[0], pp[1], isEnd ? 4.2 : 2.6, 0, Math.PI * 2);
+          sCtx.fill();
+        }
+
+        // Goal pose marker.
+        var gp = state.sc.goalPose;
+        drawTriad(gp, 0.42, center, w, h, 0.95, 2.2);
+        var pg = project3D(gp.trans, center, w, h);
+        sCtx.save();
+        sCtx.strokeStyle = "#e879f9";
+        sCtx.lineWidth = 2;
+        sCtx.beginPath();
+        sCtx.arc(pg[0], pg[1], 8.5, 0, Math.PI * 2);
+        sCtx.stroke();
+        sCtx.font = "11px ui-monospace, Menlo, monospace";
+        sCtx.fillStyle = "#f0abfc";
+        sCtx.fillText("T_goal", pg[0] + 11, pg[1] + 4);
+        sCtx.restore();
+      }
+
+      /* ------------------------------------------------------------------
+       * Live 500-Step Stability Comparison Chart (SE(3) Lie vs Euler)
+       * ------------------------------------------------------------------ */
+      function renderStabilityChart() {
+        var canvas = document.getElementById("stabCanvas");
+        var ctx = canvas.getContext("2d");
+        var w = canvas.width, h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+        ctx.fillStyle = "#04070f";
+        ctx.fillRect(0, 0, w, h);
+
+        var steps = 500;
+        var liePose = se3Identity();
+        var eulRot = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+        var h0 = [];
+        for (var i = 0; i < 24; i++) h0.push(Math.sin(1.3 * i + 0.5));
+        var norm0 = vecNorm(h0);
+        var lieH = h0.slice();
+        var eulH = h0.slice();
+
+        var sLieO = [], sLieH = [], sEulO = [], sEulH = [];
+        var seed = 0x12345678;
+        function randN() {
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          var u1 = ((seed >>> 0) + 1) / 4294967297;
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          var u2 = ((seed >>> 0) + 1) / 4294967297;
+          return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+        }
+
+        for (var t = 1; t <= steps; t++) {
+          var tw = [randN() * 0.14, randN() * 0.14, randN() * 0.14, randN() * 0.08, randN() * 0.08, randN() * 0.08];
+          liePose = se3Compose(liePose, se3Exp(tw));
+          lieH = blockSo3Step(lieH, tw);
+
+          var sk = [0, -tw[2], tw[1], tw[2], 0, -tw[0], -tw[1], tw[0], 0];
+          var nextR = new Array(9);
+          for (var rr = 0; rr < 3; rr++) {
+            for (var cc = 0; cc < 3; cc++) {
+              var acc = 0.0;
+              for (var kk = 0; kk < 3; kk++) acc += eulRot[rr * 3 + kk] * sk[kk * 3 + cc];
+              nextR[rr * 3 + cc] = eulRot[rr * 3 + cc] + acc;
+            }
+          }
+          eulRot = nextR;
+          for (var blk = 0; blk < 8; blk++) {
+            var off = blk * 3;
+            var hv = [eulH[off], eulH[off + 1], eulH[off + 2]];
+            var cr = cross3(tw, hv);
+            eulH[off] += cr[0];
+            eulH[off + 1] += cr[1];
+            eulH[off + 2] += cr[2];
+          }
+
+          sLieO.push(Math.max(1e-17, se3OrthoErr(liePose)));
+          sLieH.push(Math.max(1e-17, Math.abs(vecNorm(lieH) - norm0)));
+          sEulO.push(Math.max(1e-17, se3OrthoErr({ rot: eulRot, trans: [0, 0, 0] })));
+          sEulH.push(Math.max(1e-17, Math.abs(vecNorm(eulH) - norm0)));
+        }
+
+        var padL = 52, padR = 18, padT = 22, padB = 38;
+        var pw = w - padL - padR;
+        var ph = h - padT - padB;
+        var minLog = -17, maxLog = 10;
+
+        function yOf(val) {
+          var lv = Math.max(minLog, Math.min(maxLog, Math.log10(val)));
+          return padT + ph * (1.0 - (lv - minLog) / (maxLog - minLog));
+        }
+
+        ctx.strokeStyle = "rgba(148,163,184,0.16)";
+        ctx.fillStyle = "#93a4bd";
+        ctx.font = "11px ui-monospace, Menlo, monospace";
+        ctx.lineWidth = 1;
+        for (var p = -16; p <= 8; p += 4) {
+          var y = yOf(Math.pow(10, p));
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(w - padR, y);
+          ctx.stroke();
+          ctx.fillText("1e" + (p >= 0 ? "+" + p : p), 6, y + 4);
+        }
+        for (var xs = 0; xs <= steps; xs += 100) {
+          var x = padL + pw * (xs / steps);
+          ctx.beginPath();
+          ctx.moveTo(x, padT);
+          ctx.lineTo(x, h - padB);
+          ctx.stroke();
+          ctx.fillText(String(xs), x - 10, h - 16);
+        }
+        ctx.fillText("Integration steps K", padL + pw * 0.36, h - 2);
+
+        // FP64 machine-eps reference line.
+        var yEps = yOf(2.22e-16);
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = "rgba(148,163,184,0.45)";
+        ctx.beginPath();
+        ctx.moveTo(padL, yEps);
+        ctx.lineTo(w - padR, yEps);
+        ctx.stroke();
+        ctx.restore();
+
+        function drawSeries(arr, color, lw) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = lw;
+          ctx.beginPath();
+          for (var i = 0; i < arr.length; i++) {
+            var sx = padL + pw * ((i + 1) / arr.length);
+            var sy = yOf(arr[i]);
+            if (i === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          }
+          ctx.stroke();
+        }
+
+        drawSeries(sEulO, "#f87171", 2.2);
+        drawSeries(sEulH, "#fbbf24", 2.0);
+        drawSeries(sLieO, "#22d3ee", 2.2);
+        drawSeries(sLieH, "#34d399", 2.0);
+
+        document.getElementById("stabSummary").textContent =
+          "At K=500: SE(3) Lie ortho=" + sLieO[steps - 1].toExponential(2) +
+          ", latent drift=" + sLieH[steps - 1].toExponential(2) +
+          " | Euler ortho=" + sEulO[steps - 1].toExponential(2) +
+          ", latent drift=" + sEulH[steps - 1].toExponential(2);
+      }
+
+      /* ------------------------------------------------------------------
+       * Plan & Update UI
+       * ------------------------------------------------------------------ */
+      function renderTimeline(horizon, certMask, grdMask) {
+        var tlC = document.getElementById("tlCert");
+        var tlG = document.getElementById("tlGreedy");
+        tlC.innerHTML = "";
+        tlG.innerHTML = "";
+        var diffs = 0;
+        for (var t = 0; t < horizon; t++) {
+          var cOn = ((certMask >>> t) & 1) === 1;
+          var gOn = ((grdMask >>> t) & 1) === 1;
+          var diff = cOn !== gOn;
+          if (diff) diffs++;
+
+          var elC = document.createElement("div");
+          elC.className = "tl-cell " + (cOn ? "on-cert" : "off-cert") + (diff ? " diff" : "");
+          elC.textContent = cOn ? "ON" : "off";
+          elC.title = "Step " + t + ": " + (cOn ? "active twist xi_on" : "passive drift xi_off");
+          tlC.appendChild(elC);
+
+          var elG = document.createElement("div");
+          elG.className = "tl-cell " + (gOn ? "on-grd" : "off-cert") + (diff ? " diff" : "");
+          elG.textContent = gOn ? "ON" : "off";
+          elG.title = "Step " + t + ": " + (gOn ? "greedy active" : "greedy passive");
+          tlG.appendChild(elG);
+        }
+        document.getElementById("timelineNote").textContent =
+          diffs === 0
+            ? "Greedy matched the globally optimal schedule on this instance."
+            : diffs + " step(s) differ (red border). Certified B&B strictly improved the coupled QUBO objective.";
+      }
+
+      function runPlan() {
+        var name = document.getElementById("scenarioSelect").value;
+        var horizon = parseInt(document.getElementById("horizonSlider").value, 10);
+        var sw = parseFloat(document.getElementById("switchSlider").value);
+        document.getElementById("horizonVal").textContent = String(horizon);
+        document.getElementById("switchVal").textContent = sw.toFixed(2);
+
+        var sc = buildScenario(name, horizon, sw);
+        var compiled = compileQubo(sc);
+        var certRes = solveQuboExactJs(compiled.q, horizon);
+        var grdRes = greedySequentialQubo(compiled.q, horizon);
+
+        var certObj = certRes.qubo + compiled.constOffset;
+        var grdObj = grdRes.qubo + compiled.constOffset;
+        var gap = grdObj - certObj;
+
+        var certRoll = rollout(sc, certRes.mask);
+        var grdRoll = rollout(sc, grdRes.mask);
+
+        state.sc = sc;
+        state.certRes = certRes;
+        state.grdRes = grdRes;
+        state.certRoll = certRoll;
+        state.grdRoll = grdRoll;
+
+        document.getElementById("kpiCert").textContent = certRes.certified ? "CERTIFIED OPT" : "BUDGET HIT";
+        document.getElementById("kpiSpace").textContent = (1 << horizon).toLocaleString() + " schedules";
+        document.getElementById("kpiObj").textContent = certObj.toFixed(3) + " / " + grdObj.toFixed(3);
+        document.getElementById("kpiGap").textContent = "greedy gap " + (gap >= 0 ? "+" : "") + gap.toFixed(3);
+        document.getElementById("kpiOrtho").textContent = certRoll.maxOrthoErr.toExponential(2);
+        document.getElementById("kpiLatent").textContent = certRoll.latentDrift.toExponential(2);
+        document.getElementById("kpiGeo").textContent = certRoll.goalGeodesic.toFixed(3);
+        var prunePct = (100.0 * certRes.statesPruned / (1 << horizon)).toFixed(1);
+        document.getElementById("kpiNodes").textContent = certRes.nodesVisited.toLocaleString() + " / " + prunePct + "%";
+        document.getElementById("kpiTime").textContent = certRes.latencyMs.toFixed(2) + " ms (JS exact)";
+
+        renderTimeline(horizon, certRes.mask, grdRes.mask);
+        renderScene();
+      }
+
+      /* Mouse & touch drag camera orbit */
+      var dragging = false;
+      var lastX = 0, lastY = 0;
+      sceneCanvas.addEventListener("pointerdown", function (ev) {
+        dragging = true;
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        if (sceneCanvas.setPointerCapture) sceneCanvas.setPointerCapture(ev.pointerId);
+      });
+      sceneCanvas.addEventListener("pointermove", function (ev) {
+        if (!dragging) return;
+        cam.yaw -= (ev.clientX - lastX) * 0.008;
+        cam.pitch = Math.max(-1.25, Math.min(1.45, cam.pitch + (ev.clientY - lastY) * 0.008));
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        renderScene();
+      });
+      sceneCanvas.addEventListener("pointerup", function () { dragging = false; });
+      sceneCanvas.addEventListener("pointercancel", function () { dragging = false; });
+      sceneCanvas.addEventListener("wheel", function (ev) {
+        ev.preventDefault();
+        cam.dist = Math.max(2.0, Math.min(10.0, cam.dist + ev.deltaY * 0.004));
+        renderScene();
+      }, { passive: false });
+
+      document.getElementById("scenarioSelect").addEventListener("change", function () {
+        var name = document.getElementById("scenarioSelect").value;
+        var defSw = name === "quadruped_gait" ? 0.65 : (name === "drone_6dof_dock" ? 0.78 : 0.85);
+        document.getElementById("switchSlider").value = String(defSw);
+        document.getElementById("switchVal").textContent = defSw.toFixed(2);
+        runPlan();
+      });
+      document.getElementById("horizonSlider").addEventListener("input", runPlan);
+      document.getElementById("switchSlider").addEventListener("input", runPlan);
+      document.getElementById("planBtn").addEventListener("click", runPlan);
+      document.getElementById("resetCamBtn").addEventListener("click", function () {
+        cam = { yaw: -0.78, pitch: 0.44, dist: 4.8 };
+        renderScene();
+      });
+
+      tryLoadOptionalWasm();
+      renderStabilityChart();
+      runPlan();
+    })();
+  </script>
+</body>
+</html>

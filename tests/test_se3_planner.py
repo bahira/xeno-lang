@@ -1,0 +1,304 @@
+# SPDX-License-Identifier: MIT
+"""Tests for runtime/xl_se3_planner.h, notebooks/xeno_se3_planner.py, and docs/xeno_se3_planner.html."""
+
+from __future__ import annotations
+
+import math
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from html.parser import HTMLParser
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+NOTEBOOKS_DIR = REPO_ROOT / "notebooks"
+RUNTIME_DIR = REPO_ROOT / "runtime"
+HTML_PATH = REPO_ROOT / "docs" / "xeno_se3_planner.html"
+HEADER_PATH = RUNTIME_DIR / "xl_se3_planner.h"
+
+if str(NOTEBOOKS_DIR) not in sys.path:
+    sys.path.insert(0, str(NOTEBOOKS_DIR))
+
+import xeno_se3_planner as se3p  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def planner() -> se3p.Se3PlannerLib:
+    with se3p.open_se3_planner() as lib:
+        yield lib
+
+
+def test_c99_strict_and_macro_hygiene() -> None:
+    stub = r"""
+#include "xl_se3_planner.h"
+
+int stub_call(void) {
+    xl_se3_pose_t p_id, p_exp, p_inv, p_cmp;
+    xl_se3_twist_t tw, tw_rt;
+    xl_se3_plan_cfg_t cfg;
+    xl_se3_plan_result_t res;
+    int rc;
+
+    xl_se3_identity(&p_id);
+    tw.omega[0] = 0.1;
+    tw.omega[1] = -0.2;
+    tw.omega[2] = 0.3;
+    tw.vel[0] = 0.4;
+    tw.vel[1] = -0.5;
+    tw.vel[2] = 0.6;
+    if (xl_se3_exp(&tw, &p_exp) != XL_SE3_OK) return 1;
+    if (xl_se3_log(&p_exp, &tw_rt) != XL_SE3_OK) return 2;
+    if (xl_se3_inverse(&p_exp, &p_inv) != XL_SE3_OK) return 3;
+    if (xl_se3_compose(&p_exp, &p_inv, &p_cmp) != XL_SE3_OK) return 4;
+    if (xl_se3_ortho_err(&p_cmp) > 1e-12) return 5;
+    if (xl_se3_geodesic_dist(&p_id, &p_cmp) > 1e-12) return 6;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.horizon = 2;
+    cfg.latent_dim = 6;
+    xl_se3_identity(&cfg.start_pose);
+    xl_se3_identity(&cfg.goal_pose);
+    cfg.latent_init[0] = 1.0;
+    cfg.xi_on[0] = tw;
+    cfg.xi_on[1] = tw;
+    cfg.step_lin_cost[0] = -1.0;
+    cfg.step_lin_cost[1] = -0.5;
+    cfg.switch_penalty = 0.25;
+    cfg.duty_weight = 0.5;
+    cfg.m_target = 1.0;
+    rc = xl_se3_plan_contacts(&cfg, &res);
+    return (rc == XL_SE3_OK && res.certified == 1) ? 0 : 7;
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="xl_se3_hygiene_") as tmp:
+        c_path = Path(tmp) / "stub.c"
+        o_path = Path(tmp) / "stub.o"
+        c_path.write_text(stub, encoding="utf-8")
+
+        cmd = [
+            "gcc",
+            "-O3",
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            "-DA=1",
+            "-DB=1",
+            "-DC=1",
+            "-DD=1",
+            "-DK=1",
+            "-DQ=1",
+            "-DU=1",
+            "-DW=1",
+            f"-I{RUNTIME_DIR}",
+            "-c",
+            str(c_path),
+            "-o",
+            str(o_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
+
+    # Verify zero heap API usage in header.
+    hdr_text = HEADER_PATH.read_text(encoding="utf-8")
+    assert not re.search(r"\b(malloc|calloc|realloc|free)\s*\(", hdr_text)
+
+
+def test_se3_axioms_and_edge_angles(planner: se3p.Se3PlannerLib) -> None:
+    rng = np.random.default_rng(42)
+    eye3 = np.eye(3, dtype=np.float64)
+    zero3 = np.zeros(3, dtype=np.float64)
+
+    # Zero twist
+    r0, t0 = planner.exp(np.zeros(6))
+    np.testing.assert_allclose(r0, eye3, atol=1e-15)
+    np.testing.assert_allclose(t0, zero3, atol=1e-15)
+    np.testing.assert_allclose(planner.log(r0, t0), np.zeros(6), atol=1e-15)
+
+    # Test small angles (1e-8), Taylor/trig boundary (0.099, 0.101), and pi-adjacent.
+    angles = [1e-8, 1e-6, 1e-4, 0.099, 0.1, 0.101, 1.2, math.pi - 1e-4, math.pi - 1e-7, math.pi]
+    for theta in angles:
+        axis = rng.normal(size=3)
+        axis /= np.linalg.norm(axis)
+        vel = rng.normal(0.0, 1.5, size=3)
+        xi = np.concatenate([axis * theta, vel])
+
+        rot, trans = planner.exp(xi)
+        assert planner.ortho_err(rot) < 1e-13
+
+        # T * inv(T) == I and inv(T) * T == I
+        ri, ti = planner.inverse(rot, trans)
+        rp, tp = planner.compose(rot, trans, ri, ti)
+        np.testing.assert_allclose(rp, eye3, atol=1e-13)
+        np.testing.assert_allclose(tp, zero3, atol=1e-13)
+        rp2, tp2 = planner.compose(ri, ti, rot, trans)
+        np.testing.assert_allclose(rp2, eye3, atol=1e-13)
+        np.testing.assert_allclose(tp2, zero3, atol=1e-13)
+
+        # exp(log(T)) == T (always unambiguous even at theta == pi)
+        xi_rt = planner.log(rot, trans)
+        rot_rt, trans_rt = planner.exp(xi_rt)
+        np.testing.assert_allclose(rot_rt, rot, atol=1e-12)
+        np.testing.assert_allclose(trans_rt, trans, atol=1e-12)
+
+        # log(exp(xi)) == xi for theta strictly below pi
+        if theta < math.pi - 1e-5:
+            np.testing.assert_allclose(xi_rt, xi, atol=1e-10)
+            dist = planner.geodesic_dist(eye3, zero3, rot, trans)
+            assert abs(dist - float(np.linalg.norm(xi))) < 1e-10
+        else:
+            assert abs(float(np.linalg.norm(xi_rt[:3])) - theta) < 1e-10
+
+
+@pytest.mark.parametrize("scenario_name", ["quadruped_gait", "drone_6dof_dock", "arm_grasp"])
+@pytest.mark.parametrize("horizon", [8, 12])
+def test_plan_contacts_parity_vs_brute_force(
+    planner: se3p.Se3PlannerLib,
+    scenario_name: str,
+    horizon: int,
+) -> None:
+    sc = se3p.make_scenario(scenario_name, horizon, latent_dim=24, lib=planner)
+    res = planner.plan_contacts(sc, max_nodes=0)
+    assert res["certified"] == 1
+    assert res["max_ortho_err"] < 1e-13
+    assert res["latent_norm_drift"] < 1e-12
+    assert math.isfinite(res["goal_geodesic"])
+
+    bf_mask, bf_qubo = se3p.brute_force_qubo(res["q_mat"])
+    recomp = se3p.eval_qubo(res["q_mat"], res["best_mask"])
+    assert abs(res["best_qubo"] - recomp) <= 1e-12 * (1.0 + abs(bf_qubo))
+    assert abs(res["best_qubo"] - bf_qubo) <= 1e-10 * (1.0 + abs(bf_qubo))
+    assert abs(res["best_obj"] - (bf_qubo + res["const_offset"])) <= 1e-10 * (1.0 + abs(res["best_obj"]))
+    assert res["best_mask"] < (1 << horizon)
+    # Verify brute-force optimal mask matches or ties best_obj.
+    assert se3p.eval_qubo(res["q_mat"], bf_mask) >= res["best_qubo"] - 1e-10
+
+
+@pytest.mark.parametrize("scenario_name", ["quadruped_gait", "drone_6dof_dock", "arm_grasp"])
+@pytest.mark.parametrize("horizon", [16, 20])
+def test_plan_contacts_certified_beats_greedy(
+    planner: se3p.Se3PlannerLib,
+    scenario_name: str,
+    horizon: int,
+) -> None:
+    sc = se3p.make_scenario(scenario_name, horizon, latent_dim=24, lib=planner)
+    res = planner.plan_contacts(sc, max_nodes=0)
+    assert res["certified"] == 1
+    assert res["max_ortho_err"] < 1e-13
+    assert res["latent_norm_drift"] < 1e-12
+    assert res["states_pruned"] > 0
+
+    _, g_qubo = se3p.greedy_sequential_qubo(res["q_mat"])
+    g_obj = g_qubo + res["const_offset"]
+    assert res["best_obj"] < g_obj - 1e-6
+
+
+def test_long_horizon_stability_and_non_mult3_latent(planner: se3p.Se3PlannerLib) -> None:
+    rng = np.random.default_rng(777)
+    # latent_dim=25 tests 8 SO(3) blocks + 1 invariant trailing scalar.
+    h0 = rng.normal(size=25)
+    for steps in (100, 500):
+        twists = np.zeros((steps, 6), dtype=np.float64)
+        twists[:, :3] = rng.normal(0.0, 0.14, size=(steps, 3))
+        twists[:, 3:] = rng.normal(0.0, 0.08, size=(steps, 3))
+        lie = planner.lie_stability_run(twists, h0)
+        eul = se3p.euler_stability_run(twists, h0)
+        assert lie["max_ortho_err"] < 1e-13
+        assert lie["latent_norm_drift"] < 1e-12
+        assert lie["final_det_err"] < 1e-13
+        assert eul["max_ortho_err"] > 1.0
+
+
+def test_asymmetric_j_mode_parity(planner: se3p.Se3PlannerLib) -> None:
+    rng = np.random.default_rng(909)
+    h = 10
+    sc = se3p.make_scenario("quadruped_gait", h, latent_dim=12, lib=planner)
+    sc["j_mode"] = rng.normal(0.0, 0.8, size=(h, h))
+    res = planner.plan_contacts(sc, max_nodes=0)
+    assert res["certified"] == 1
+    _, bf_qubo = se3p.brute_force_qubo(res["q_mat"])
+    assert abs(res["best_qubo"] - bf_qubo) <= 1e-10 * (1.0 + abs(bf_qubo))
+
+
+_VOID_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+
+
+class _TagBalanceParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.stack: list[str] = []
+        self.errors: list[str] = []
+        self.scripts: list[str] = []
+        self._in_script = False
+        self._cur_script: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "script":
+            self._in_script = True
+            self._cur_script = []
+        if t not in _VOID_TAGS:
+            self.stack.append(t)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        return
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "script" and self._in_script:
+            self._in_script = False
+            self.scripts.append("".join(self._cur_script))
+        if t in _VOID_TAGS:
+            return
+        if not self.stack or self.stack[-1] != t:
+            self.errors.append(f"Mismatched closing tag </{t}>; stack tail={self.stack[-3:]}")
+            return
+        self.stack.pop()
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self._cur_script.append(data)
+
+
+def test_html_visualizer_offline_and_valid_js() -> None:
+    assert HTML_PATH.exists()
+    text = HTML_PATH.read_text(encoding="utf-8")
+
+    # Zero external CDNs / external URLs
+    assert "http://" not in text and "https://" not in text
+
+    # Required backlinks
+    for link in (
+        "./index.html",
+        "./xeno_qubo_solver.html",
+        "./xeno_mind_demo.html",
+        "./xeno_receipt_verifier.html",
+        "./playground.html",
+    ):
+        assert link in text, f"Missing backlink {link}"
+
+    # Balanced HTML tags
+    parser = _TagBalanceParser()
+    parser.feed(text)
+    parser.close()
+    assert not parser.errors, f"HTML tag errors: {parser.errors}"
+    assert not parser.stack, f"Unclosed HTML tags: {parser.stack}"
+    assert len(parser.scripts) >= 1
+
+    # Inline JS syntax validation via node --check
+    node = shutil.which("node")
+    assert node is not None, "node not found on PATH"
+    with tempfile.TemporaryDirectory(prefix="xl_se3_js_") as tmp:
+        for idx, js in enumerate(parser.scripts):
+            js_path = Path(tmp) / f"inline_{idx}.js"
+            js_path.write_text(js, encoding="utf-8")
+            proc = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, f"node --check failed on script {idx}:\n{proc.stderr}"

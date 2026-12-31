@@ -1,0 +1,925 @@
+/-! # XenoMind — Machine-Checked Core Theorems (Lean 4 core, zero Mathlib)
+
+SPDX-License-Identifier: MIT
+
+Pure Lean 4.16.0 core with zero Mathlib, zero external imports, zero proof
+holes, and zero custom declarations of assumed truth.
+
+Sections:
+  1. `CertStop-K` Global Cauchy-Schwarz Argmax Invariance
+  2. `QUBO / Ising Branch-and-Bound` Pruning Soundness & Exact Decomposition
+     (mirroring `runtime/xl_qubo_bnb.h` & `runtime/xl_qubo_decomp.h`)
+  3. `Block-SO(3)` Rodrigues Isometry & Invertible RevNet Coupling
+     (mirroring `runtime/xl_lie_so3.h`)
+  4. `Proof-of-Thought v2` `F_{2^61-1}` Freivalds Bilinear Completeness
+-/
+
+namespace XenoMind
+
+/-! ## Common Arithmetic Helpers -/
+
+theorem sq_nonneg (x : Int) : 0 ≤ x * x := by
+  by_cases h : 0 ≤ x
+  · exact Int.mul_nonneg h h
+  · have hn : 0 ≤ -x := by omega
+    have hmul : 0 ≤ (-x) * (-x) := Int.mul_nonneg hn hn
+    simpa [Int.neg_mul_neg] using hmul
+
+theorem sq_le_sq_of_nonneg {a b : Int} (ha : 0 ≤ a) (hab : a ≤ b) :
+    a * a ≤ b * b := by
+  have hb : 0 ≤ b := Int.le_trans ha hab
+  exact Int.le_trans
+    (Int.mul_le_mul_of_nonneg_left hab ha)
+    (Int.mul_le_mul_of_nonneg_right hab hb)
+
+theorem le_of_sq_le_sq_nonneg {x b : Int} (hb : 0 ≤ b) (h : x * x ≤ b * b) :
+    x ≤ b := by
+  by_cases hxb : x ≤ b
+  · exact hxb
+  · have hbx : b < x := by omega
+    have h1 : b * b ≤ b * x := Int.mul_le_mul_of_nonneg_left (by omega) hb
+    have h2 : b * x < x * x := by
+      have hxpos : 0 < x := by omega
+      have hdiff : 0 < x - b := by omega
+      have hprod : 0 < (x - b) * x := Int.mul_pos hdiff hxpos
+      have heq : (x - b) * x = x * x - b * x := Int.sub_mul x b x
+      omega
+    omega
+
+theorem neg_le_of_sq_le_sq_nonneg {x b : Int} (hb : 0 ≤ b) (h : x * x ≤ b * b) :
+    -b ≤ x := by
+  have hneg : (-x) * (-x) ≤ b * b := by simpa [Int.neg_mul_neg] using h
+  have hle : -x ≤ b := le_of_sq_le_sq_nonneg hb hneg
+  omega
+
+theorem int_natAbs_nonneg (x : Int) : 0 ≤ (Int.natAbs x : Int) := by
+  omega
+
+theorem int_le_natAbs (x : Int) : x ≤ (Int.natAbs x : Int) := by
+  omega
+
+theorem int_neg_le_natAbs (x : Int) : -x ≤ (Int.natAbs x : Int) := by
+  omega
+
+/-! ## Section 1: CertStop-K Global Cauchy-Schwarz Argmax Invariance -/
+
+def dot : List (Int × Int) → Int
+  | [] => 0
+  | (a, b) :: xs => a * b + dot xs
+
+def normSqL : List (Int × Int) → Int
+  | [] => 0
+  | (a, _) :: xs => a * a + normSqL xs
+
+def normSqR : List (Int × Int) → Int
+  | [] => 0
+  | (_, b) :: xs => b * b + normSqR xs
+
+def lagrangeCross (a b : Int) : List (Int × Int) → Int
+  | [] => 0
+  | (c, d) :: xs => (a * d - b * c) * (a * d - b * c) + lagrangeCross a b xs
+
+def lagrangeDefect : List (Int × Int) → Int
+  | [] => 0
+  | (a, b) :: xs => lagrangeCross a b xs + lagrangeDefect xs
+
+theorem normSqL_nonneg : ∀ xs : List (Int × Int), 0 ≤ normSqL xs
+  | [] => by simp [normSqL]
+  | (a, _) :: xs => by
+    simp only [normSqL]
+    exact Int.add_nonneg (sq_nonneg a) (normSqL_nonneg xs)
+
+theorem normSqR_nonneg : ∀ xs : List (Int × Int), 0 ≤ normSqR xs
+  | [] => by simp [normSqR]
+  | (_, b) :: xs => by
+    simp only [normSqR]
+    exact Int.add_nonneg (sq_nonneg b) (normSqR_nonneg xs)
+
+theorem lagrangeCross_nonneg (a b : Int) : ∀ xs : List (Int × Int), 0 ≤ lagrangeCross a b xs
+  | [] => by simp [lagrangeCross]
+  | (c, d) :: xs => by
+    simp only [lagrangeCross]
+    exact Int.add_nonneg (sq_nonneg (a * d - b * c)) (lagrangeCross_nonneg a b xs)
+
+theorem lagrangeDefect_nonneg : ∀ xs : List (Int × Int), 0 ≤ lagrangeDefect xs
+  | [] => by simp [lagrangeDefect]
+  | (a, b) :: xs => by
+    simp only [lagrangeDefect]
+    exact Int.add_nonneg (lagrangeCross_nonneg a b xs) (lagrangeDefect_nonneg xs)
+
+private theorem sq_sub_expand (x y : Int) :
+    (x - y) * (x - y) = x * x + y * y - 2 * x * y := by
+  simp only [Int.sub_eq_add_neg, Int.add_mul, Int.mul_add, Int.neg_mul, Int.mul_neg,
+    Int.neg_neg]
+  have hcomm : y * x = x * y := Int.mul_comm y x
+  have h2 : 2 * x * y = x * y + x * y := by
+    calc 2 * x * y = (1 + 1) * (x * y) := by rw [Int.mul_assoc]; rfl
+      _ = 1 * (x * y) + 1 * (x * y) := Int.add_mul 1 1 (x * y)
+      _ = x * y + x * y := by simp
+  rw [hcomm, h2]
+  omega
+
+private theorem lagrange_cross_head (a b c d : Int) :
+    (a * d - b * c) * (a * d - b * c) =
+      a * a * (d * d) + b * b * (c * c) - 2 * a * b * (c * d) := by
+  rw [sq_sub_expand]
+  have h1 : a * d * (a * d) = a * a * (d * d) := by
+    rw [Int.mul_assoc a d (a * d), Int.mul_left_comm d a d, ← Int.mul_assoc a a (d * d)]
+  have h2 : b * c * (b * c) = b * b * (c * c) := by
+    rw [Int.mul_assoc b c (b * c), Int.mul_left_comm c b c, ← Int.mul_assoc b b (c * c)]
+  have h3 : 2 * (a * d) * (b * c) = 2 * a * b * (c * d) := by
+    calc 2 * (a * d) * (b * c)
+        = 2 * a * (d * (b * c)) := by simp [Int.mul_assoc]
+      _ = 2 * a * (b * (d * c)) := by rw [Int.mul_left_comm d b c]
+      _ = 2 * a * (b * (c * d)) := by rw [Int.mul_comm d c]
+      _ = 2 * a * b * (c * d) := by simp [Int.mul_assoc]
+  rw [h1, h2, h3]
+
+theorem lagrangeCross_eq (a b : Int) : ∀ xs : List (Int × Int),
+    lagrangeCross a b xs =
+      a * a * normSqR xs + b * b * normSqL xs - 2 * a * b * dot xs
+  | [] => by simp [lagrangeCross, normSqR, normSqL, dot]
+  | (c, d) :: xs => by
+    simp only [lagrangeCross, normSqR, normSqL, dot]
+    rw [lagrangeCross_eq a b xs, lagrange_cross_head a b c d]
+    rw [Int.mul_add (a * a) (d * d) (normSqR xs)]
+    rw [Int.mul_add (b * b) (c * c) (normSqL xs)]
+    rw [Int.mul_add (2 * a * b) (c * d) (dot xs)]
+    omega
+
+theorem lagrange_identity : ∀ xs : List (Int × Int),
+    normSqL xs * normSqR xs - dot xs * dot xs = lagrangeDefect xs
+  | [] => by simp [normSqL, normSqR, dot, lagrangeDefect]
+  | (a, b) :: xs => by
+    simp only [normSqL, normSqR, dot, lagrangeDefect]
+    rw [lagrangeCross_eq a b xs, ← lagrange_identity xs]
+    have hL : (a * a + normSqL xs) * (b * b + normSqR xs) =
+        a * a * (b * b) + a * a * normSqR xs + b * b * normSqL xs +
+        normSqL xs * normSqR xs := by
+      simp only [Int.add_mul, Int.mul_add]
+      have hcomm : normSqL xs * (b * b) = b * b * normSqL xs :=
+        Int.mul_comm (normSqL xs) (b * b)
+      omega
+    have hD : (a * b + dot xs) * (a * b + dot xs) =
+        a * a * (b * b) + 2 * a * b * dot xs + dot xs * dot xs := by
+      simp only [Int.add_mul, Int.mul_add]
+      have h1 : a * b * (a * b) = a * a * (b * b) := by
+        rw [Int.mul_assoc a b (a * b), Int.mul_left_comm b a b, ← Int.mul_assoc a a (b * b)]
+      have hcomm : dot xs * (a * b) = a * b * dot xs := Int.mul_comm _ _
+      have h2 : 2 * a * b * dot xs = a * b * dot xs + a * b * dot xs := by
+        calc 2 * a * b * dot xs
+            = (1 + 1) * (a * b * dot xs) := by simp [Int.mul_assoc]
+          _ = 1 * (a * b * dot xs) + 1 * (a * b * dot xs) := Int.add_mul _ _ _
+          _ = a * b * dot xs + a * b * dot xs := by simp
+      rw [h1, hcomm, h2]
+      omega
+    omega
+
+/-- Discrete N-D Cauchy-Schwarz inequality over `List (Int × Int)`. -/
+theorem cauchy_schwarz_list (xs : List (Int × Int)) :
+    dot xs * dot xs ≤ normSqL xs * normSqR xs := by
+  have h := lagrange_identity xs
+  have hnn := lagrangeDefect_nonneg xs
+  omega
+
+/-- Upper-bound residual dot product from a squared-norm certificate. -/
+theorem certstop_residual_le (res : List (Int × Int)) (remBound : Int)
+    (hrem : 0 ≤ remBound)
+    (hnorm : normSqL res * normSqR res ≤ remBound * remBound) :
+    dot res ≤ remBound := by
+  have hcs := cauchy_schwarz_list res
+  exact le_of_sq_le_sq_nonneg hrem (Int.le_trans hcs hnorm)
+
+/-- Pairwise CertStop-K invariance: certified upper bound implies full score ≤ leader. -/
+theorem certstop_pair_invariance
+    (leaderScore prefixR remBound : Int) (res : List (Int × Int))
+    (hrem : 0 ≤ remBound)
+    (hnorm : normSqL res * normSqR res ≤ remBound * remBound)
+    (hcert : prefixR + remBound ≤ leaderScore) :
+    prefixR + dot res ≤ leaderScore := by
+  have hdot := certstop_residual_le res remBound hrem hnorm
+  omega
+
+/-- Strict pairwise CertStop-K invariance: strict certificate implies rival < leader. -/
+theorem certstop_pair_strict_invariance
+    (leaderScore prefixR remBound : Int) (res : List (Int × Int))
+    (hrem : 0 ≤ remBound)
+    (hnorm : normSqL res * normSqR res ≤ remBound * remBound)
+    (hcert : prefixR + remBound < leaderScore) :
+    prefixR + dot res < leaderScore := by
+  have hdot := certstop_residual_le res remBound hrem hnorm
+  omega
+
+/-- Rival record for global CertStop-K certification. -/
+structure CertRival where
+  prefixScore : Int
+  residual : List (Int × Int)
+  remBound : Int
+  remBound_nonneg : 0 ≤ remBound
+  norm_cert : normSqL residual * normSqR residual ≤ remBound * remBound
+
+def CertRival.fullScore (r : CertRival) : Int :=
+  r.prefixScore + dot r.residual
+
+/-- Global CertStop-K argmax invariance over an arbitrary rival list. -/
+theorem certstop_global_invariance
+    (leaderScore : Int) (rivals : List CertRival)
+    (hAll : ∀ r ∈ rivals, r.prefixScore + r.remBound ≤ leaderScore) :
+    ∀ r ∈ rivals, r.fullScore ≤ leaderScore := by
+  intro r hr
+  exact certstop_pair_invariance leaderScore r.prefixScore r.remBound r.residual
+    r.remBound_nonneg r.norm_cert (hAll r hr)
+
+/-- Strict global CertStop-K unique-argmax invariance over an arbitrary rival list. -/
+theorem certstop_global_strict_invariance
+    (leaderScore : Int) (rivals : List CertRival)
+    (hAll : ∀ r ∈ rivals, r.prefixScore + r.remBound < leaderScore) :
+    ∀ r ∈ rivals, r.fullScore < leaderScore := by
+  intro r hr
+  exact certstop_pair_strict_invariance leaderScore r.prefixScore r.remBound r.residual
+    r.remBound_nonneg r.norm_cert (hAll r hr)
+
+/-! ## Section 2: QUBO / Ising Branch-and-Bound Pruning Soundness & Exact Decomposition -/
+
+/-- Binary Ising spin constraint matching `runtime/xl_qubo_bnb.h`. -/
+def IsSpin (s : Int) : Prop := s = 1 ∨ s = -1
+
+theorem spin_mul_is_spin {a b : Int} (ha : IsSpin a) (hb : IsSpin b) :
+    IsSpin (a * b) := by
+  rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> simp [IsSpin]
+
+theorem spin_term_le_abs (f z : Int) (hz : IsSpin z) :
+    f * z ≤ (Int.natAbs f : Int) := by
+  rcases hz with rfl | rfl <;> omega
+
+theorem neg_spin_pair_le_abs (J za zb : Int) (ha : IsSpin za) (hb : IsSpin zb) :
+    -(J * (za * zb)) ≤ (Int.natAbs J : Int) := by
+  rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> omega
+
+/-- Remaining linear term sum `∑ f_j * z_j` over pairs `(f_j, z_j)`. -/
+def linDot : List (Int × Int) → Int
+  | [] => 0
+  | (f, z) :: xs => f * z + linDot xs
+
+/-- Remaining linear absolute bound `∑ |f_j|`. -/
+def linAbsBound : List (Int × Int) → Int
+  | [] => 0
+  | (f, _) :: xs => (Int.natAbs f : Int) + linAbsBound xs
+
+/-- All spin entries in linear list satisfy `IsSpin`. -/
+def AllLinSpins : List (Int × Int) → Prop
+  | [] => True
+  | (_, z) :: xs => IsSpin z ∧ AllLinSpins xs
+
+/-- Remaining quadratic score sum `∑ (-J_{ab} * z_a * z_b)` over triples `(J_{ab}, z_a, z_b)`. -/
+def quadScore : List (Int × Int × Int) → Int
+  | [] => 0
+  | (J, za, zb) :: xs => -(J * (za * zb)) + quadScore xs
+
+/-- Remaining quadratic absolute bound `∑ |J_{ab}|`. -/
+def quadAbsBound : List (Int × Int × Int) → Int
+  | [] => 0
+  | (J, _, _) :: xs => (Int.natAbs J : Int) + quadAbsBound xs
+
+/-- All spin pairs in quadratic list satisfy `IsSpin`. -/
+def AllQuadSpins : List (Int × Int × Int) → Prop
+  | [] => True
+  | (_, za, zb) :: xs => IsSpin za ∧ IsSpin zb ∧ AllQuadSpins xs
+
+theorem bnb_lin_bound : ∀ (xs : List (Int × Int)), AllLinSpins xs →
+    linDot xs ≤ linAbsBound xs
+  | [], _ => by simp [linDot, linAbsBound]
+  | (f, z) :: xs, ⟨hz, hxs⟩ => by
+    simp only [linDot, linAbsBound]
+    have hhead := spin_term_le_abs f z hz
+    have htail := bnb_lin_bound xs hxs
+    omega
+
+theorem bnb_quad_bound : ∀ (xs : List (Int × Int × Int)), AllQuadSpins xs →
+    quadScore xs ≤ quadAbsBound xs
+  | [], _ => by simp [quadScore, quadAbsBound]
+  | (J, za, zb) :: xs, ⟨ha, hb, hxs⟩ => by
+    simp only [quadScore, quadAbsBound]
+    have hhead := neg_spin_pair_le_abs J za zb ha hb
+    have htail := bnb_quad_bound xs hxs
+    omega
+
+/-- Branch-and-Bound upper-bound admissibility matching `xl_qubo_dfs`. -/
+theorem bnb_upper_bound_admissible
+    (c gamma : Int) (lin : List (Int × Int)) (quad : List (Int × Int × Int))
+    (hgamma : 0 ≤ gamma) (hl : AllLinSpins lin) (hq : AllQuadSpins quad) :
+    c + linDot lin + quadScore quad ≤
+      c + linAbsBound lin + quadAbsBound quad + gamma := by
+  have h1 := bnb_lin_bound lin hl
+  have h2 := bnb_quad_bound quad hq
+  omega
+
+/-- Branch-and-Bound pruning soundness: zero false prunes. -/
+theorem bnb_prune_sound
+    (c gamma bestScore : Int)
+    (lin : List (Int × Int)) (quad : List (Int × Int × Int))
+    (hgamma : 0 ≤ gamma) (hl : AllLinSpins lin) (hq : AllQuadSpins quad)
+    (hprune : c + linAbsBound lin + quadAbsBound quad + gamma < bestScore) :
+    c + linDot lin + quadScore quad < bestScore := by
+  have hadm := bnb_upper_bound_admissible c gamma lin quad hgamma hl hq
+  omega
+
+/-- Exact connected-component decomposition optimality matching `xl_qubo_decomp.h`. -/
+theorem decomp_add_opt {α β : Type}
+    (validA : α → Prop) (validB : β → Prop)
+    (eA : α → Int) (eB : β → Int)
+    (aStar : α) (bStar : β)
+    (hAopt : ∀ a, validA a → eA aStar ≤ eA a)
+    (hBopt : ∀ b, validB b → eB bStar ≤ eB b) :
+    ∀ a b, validA a → validB b → eA aStar + eB bStar ≤ eA a + eB b := by
+  intro a b ha hb
+  have h1 := hAopt a ha
+  have h2 := hBopt b hb
+  omega
+
+/-- Generalized exact optimality over a finite list of decoupled components. -/
+def compEnergySum : List Int → Int
+  | [] => 0
+  | e :: es => e + compEnergySum es
+
+theorem decomp_list_opt : ∀ (opt cur : List Int) (hlen : opt.length = cur.length),
+    (∀ i (hi : i < opt.length), opt[i] ≤ cur[i]'(hlen ▸ hi)) →
+    compEnergySum opt ≤ compEnergySum cur
+  | [], [], _, _ => by simp [compEnergySum]
+  | o :: os, c :: cs, hlen, hle => by
+    simp only [compEnergySum]
+    have hhead : o ≤ c := hle 0 (by simp)
+    have htail_len : os.length = cs.length := by simp at hlen; omega
+    have htail : compEnergySum os ≤ compEnergySum cs :=
+      decomp_list_opt os cs htail_len (fun i hi => by
+        have := hle (i + 1) (by simp; omega)
+        simpa using this)
+    omega
+
+/-- Exact conditional-field LNS single-flip energy delta matching `xl_qubo_decomp.h`.
+For `E(z) = restE + (h_i + crossField) * z_i`, flipping `z_i ↦ -z_i` yields
+`E_new - E_old = -2 * z_i * (h_i + crossField)`. -/
+theorem lns_cond_field_delta (restE h_i crossField z_i : Int) :
+    (restE + (h_i + crossField) * (-z_i)) - (restE + (h_i + crossField) * z_i) =
+      -2 * z_i * (h_i + crossField) := by
+  have hneg : (h_i + crossField) * (-z_i) = -((h_i + crossField) * z_i) :=
+    Int.mul_neg (h_i + crossField) z_i
+  have hcomm : (h_i + crossField) * z_i = z_i * (h_i + crossField) :=
+    Int.mul_comm _ _
+  have h2 : -2 * z_i * (h_i + crossField) =
+      -(z_i * (h_i + crossField)) - (z_i * (h_i + crossField)) := by
+    calc -2 * z_i * (h_i + crossField)
+        = (-1 + (-1)) * (z_i * (h_i + crossField)) := by simp [Int.mul_assoc]
+      _ = (-1) * (z_i * (h_i + crossField)) + (-1) * (z_i * (h_i + crossField)) :=
+          Int.add_mul _ _ _
+      _ = -(z_i * (h_i + crossField)) - (z_i * (h_i + crossField)) := by
+          simp [Int.sub_eq_add_neg]
+  rw [hneg, hcomm, h2]
+  omega
+
+/-- Exact incremental field update after flipping spin `z_u ↦ newSpin = -z_u`
+matching `xl_qubo_decomp.h:192-198` (`loc_field[b] += 2 * new_spin * J_{uv}`). -/
+theorem lns_field_update_exact (baseField j_uv oldSpin : Int) :
+    (baseField + j_uv * oldSpin) + (2 * (-oldSpin)) * j_uv =
+      baseField + j_uv * (-oldSpin) := by
+  have h1 : j_uv * (-oldSpin) = -(j_uv * oldSpin) := Int.mul_neg _ _
+  have h2 : 2 * (-oldSpin) * j_uv = -(j_uv * oldSpin) - (j_uv * oldSpin) := by
+    calc 2 * (-oldSpin) * j_uv
+        = (1 + 1) * (-(j_uv * oldSpin)) := by
+          rw [Int.mul_assoc, Int.mul_comm (-oldSpin) j_uv, h1]
+          rfl
+      _ = 1 * (-(j_uv * oldSpin)) + 1 * (-(j_uv * oldSpin)) := Int.add_mul _ _ _
+      _ = -(j_uv * oldSpin) - (j_uv * oldSpin) := by simp [Int.sub_eq_add_neg]
+  rw [h1, h2]
+  omega
+
+/-! ## Section 3: Block-SO(3) Rodrigues Isometry & Invertible RevNet Coupling -/
+
+abbrev Vec3 := Int × Int × Int
+
+def vec3Add (u v : Vec3) : Vec3 :=
+  (u.1 + v.1, u.2.1 + v.2.1, u.2.2 + v.2.2)
+
+def vec3Sub (u v : Vec3) : Vec3 :=
+  (u.1 - v.1, u.2.1 - v.2.1, u.2.2 - v.2.2)
+
+def scale3 (k : Int) (v : Vec3) : Vec3 :=
+  (k * v.1, k * v.2.1, k * v.2.2)
+
+def dot3 (u v : Vec3) : Int :=
+  u.1 * v.1 + u.2.1 * v.2.1 + u.2.2 * v.2.2
+
+def normSq3 (v : Vec3) : Int :=
+  dot3 v v
+
+def cross3 (u v : Vec3) : Vec3 :=
+  (u.2.1 * v.2.2 - u.2.2 * v.2.1,
+   u.2.2 * v.1 - u.1 * v.2.2,
+   u.1 * v.2.1 - u.2.1 * v.1)
+
+private theorem int_mul3 (a b c : Int) : a * b * c = a * (b * c) :=
+  Int.mul_assoc a b c
+
+/-- Orthogonality: `v · (w × v) = 0`. -/
+theorem dot3_right_cross3 (w v : Vec3) : dot3 v (cross3 w v) = 0 := by
+  rcases w with ⟨wx, wy, wz⟩
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [dot3, cross3, Int.mul_sub]
+  have h1 : vx * (wy * vz) = vz * (wy * vx) := by
+    calc vx * (wy * vz) = wy * (vx * vz) := Int.mul_left_comm _ _ _
+      _ = wy * (vz * vx) := by rw [Int.mul_comm vx vz]
+      _ = vz * (wy * vx) := Int.mul_left_comm _ _ _
+  have h2 : vx * (wz * vy) = vy * (wz * vx) := by
+    calc vx * (wz * vy) = wz * (vx * vy) := Int.mul_left_comm _ _ _
+      _ = wz * (vy * vx) := by rw [Int.mul_comm vx vy]
+      _ = vy * (wz * vx) := Int.mul_left_comm _ _ _
+  have h3 : vy * (wx * vz) = vz * (wx * vy) := by
+    calc vy * (wx * vz) = wx * (vy * vz) := Int.mul_left_comm _ _ _
+      _ = wx * (vz * vy) := by rw [Int.mul_comm vy vz]
+      _ = vz * (wx * vy) := Int.mul_left_comm _ _ _
+  rw [h1, h2, h3]
+  omega
+
+/-- Orthogonality: `w · (w × v) = 0`. -/
+theorem dot3_left_cross3 (w v : Vec3) : dot3 w (cross3 w v) = 0 := by
+  rcases w with ⟨wx, wy, wz⟩
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [dot3, cross3, Int.mul_sub]
+  have h1 : wx * (wy * vz) = wy * (wx * vz) := Int.mul_left_comm _ _ _
+  have h2 : wx * (wz * vy) = wz * (wx * vy) := Int.mul_left_comm _ _ _
+  have h3 : wy * (wz * vx) = wz * (wy * vx) := Int.mul_left_comm _ _ _
+  rw [h1, h2, h3]
+  omega
+
+private theorem mul4_rearr (a b c d : Int) :
+    (a * b) * (c * d) = (a * c) * (b * d) := by
+  calc (a * b) * (c * d)
+      = a * (b * (c * d)) := Int.mul_assoc a b (c * d)
+    _ = a * (c * (b * d)) := by rw [Int.mul_left_comm b c d]
+    _ = (a * c) * (b * d) := (Int.mul_assoc a c (b * d)).symm
+
+private theorem cross_pair_cancel (a b c d : Int) :
+    2 * (a * b) * (c * d) = 2 * ((a * d) * (b * c)) := by
+  rw [Int.mul_assoc 2 (a * b) (c * d)]
+  congr 1
+  calc (a * b) * (c * d)
+      = (a * b) * (d * c) := by rw [Int.mul_comm c d]
+    _ = (a * d) * (b * c) := mul4_rearr a b d c
+
+/-- Lagrange 3D identity: `‖w × v‖² = ‖w‖² ‖v‖² - (w · v)²`. -/
+theorem lagrange3_identity (w v : Vec3) :
+    normSq3 (cross3 w v) = normSq3 w * normSq3 v - dot3 w v * dot3 w v := by
+  rcases w with ⟨wx, wy, wz⟩
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [normSq3, dot3, cross3]
+  rw [sq_sub_expand (wy * vz) (wz * vy),
+      sq_sub_expand (wz * vx) (wx * vz),
+      sq_sub_expand (wx * vy) (wy * vx)]
+  have hA : (wx * wx + wy * wy + wz * wz) * (vx * vx + vy * vy + vz * vz) =
+      (wx * wx) * (vx * vx) + (wx * wx) * (vy * vy) + (wx * wx) * (vz * vz) +
+      (wy * wy) * (vx * vx) + (wy * wy) * (vy * vy) + (wy * wy) * (vz * vz) +
+      (wz * wz) * (vx * vx) + (wz * wz) * (vy * vy) + (wz * wz) * (vz * vz) := by
+    simp only [Int.add_mul, Int.mul_add]
+    omega
+  have hB : (wx * vx + wy * vy + wz * vz) * (wx * vx + wy * vy + wz * vz) =
+      (wx * vx) * (wx * vx) + (wy * vy) * (wy * vy) + (wz * vz) * (wz * vz) +
+      2 * ((wx * vx) * (wy * vy)) +
+      2 * ((wx * vx) * (wz * vz)) +
+      2 * ((wy * vy) * (wz * vz)) := by
+    simp only [Int.add_mul, Int.mul_add]
+    have c1 : (wy * vy) * (wx * vx) = (wx * vx) * (wy * vy) := Int.mul_comm _ _
+    have c2 : (wz * vz) * (wx * vx) = (wx * vx) * (wz * vz) := Int.mul_comm _ _
+    have c3 : (wz * vz) * (wy * vy) = (wy * vy) * (wz * vz) := Int.mul_comm _ _
+    have t1 : 2 * ((wx * vx) * (wy * vy)) = (wx * vx) * (wy * vy) + (wx * vx) * (wy * vy) := by
+      rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul]; simp
+    have t2 : 2 * ((wx * vx) * (wz * vz)) = (wx * vx) * (wz * vz) + (wx * vx) * (wz * vz) := by
+      rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul]; simp
+    have t3 : 2 * ((wy * vy) * (wz * vz)) = (wy * vy) * (wz * vz) + (wy * vy) * (wz * vz) := by
+      rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul]; simp
+    rw [c1, c2, c3, t1, t2, t3]
+    omega
+  rw [hA, hB]
+  rw [mul4_rearr wy vz wy vz, mul4_rearr wz vy wz vy,
+      mul4_rearr wz vx wz vx, mul4_rearr wx vz wx vz,
+      mul4_rearr wx vy wx vy, mul4_rearr wy vx wy vx,
+      mul4_rearr wx vx wx vx, mul4_rearr wy vy wy vy, mul4_rearr wz vz wz vz]
+  rw [cross_pair_cancel wy vz wz vy,
+      cross_pair_cancel wz vx wx vz,
+      cross_pair_cancel wx vy wy vx]
+  have n1 : vz * wz = wz * vz := Int.mul_comm _ _
+  have n2 : vx * wx = wx * vx := Int.mul_comm _ _
+  have n3 : vy * wy = wy * vy := Int.mul_comm _ _
+  have c1 : (wz * vz) * (wx * vx) = (wx * vx) * (wz * vz) := Int.mul_comm _ _
+  rw [n1, n2, n3, c1]
+  omega
+
+/-- BAC-CAB identity: `w × (w × v) = (w · v) w - ‖w‖² v`. -/
+theorem bac_cab (w v : Vec3) :
+    cross3 w (cross3 w v) =
+      vec3Sub (scale3 (dot3 w v) w) (scale3 (normSq3 w) v) := by
+  rcases w with ⟨wx, wy, wz⟩
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [cross3, vec3Sub, scale3, dot3, normSq3,
+    Int.mul_sub, Int.mul_add, Int.add_mul, Prod.mk.injEq]
+  refine ⟨?_, ?_, ?_⟩
+  · have a1 : wy * (wx * vy) = (wy * vy) * wx := by
+      rw [Int.mul_left_comm wy wx vy, Int.mul_comm wx (wy * vy)]
+    have a2 : wy * (wy * vx) = (wy * wy) * vx := (Int.mul_assoc wy wy vx).symm
+    have a3 : wz * (wz * vx) = (wz * wz) * vx := (Int.mul_assoc wz wz vx).symm
+    have a4 : wz * (wx * vz) = (wz * vz) * wx := by
+      rw [Int.mul_left_comm wz wx vz, Int.mul_comm wx (wz * vz)]
+    have a5 : (wx * vx) * wx = (wx * wx) * vx := by
+      rw [Int.mul_assoc, Int.mul_comm vx wx, ← Int.mul_assoc]
+    rw [a1, a2, a3, a4, a5]; omega
+  · have b1 : wz * (wy * vz) = (wz * vz) * wy := by
+      rw [Int.mul_left_comm wz wy vz, Int.mul_comm wy (wz * vz)]
+    have b2 : wz * (wz * vy) = (wz * wz) * vy := (Int.mul_assoc wz wz vy).symm
+    have b3 : wx * (wx * vy) = (wx * wx) * vy := (Int.mul_assoc wx wx vy).symm
+    have b4 : wx * (wy * vx) = (wx * vx) * wy := by
+      rw [Int.mul_left_comm wx wy vx, Int.mul_comm wy (wx * vx)]
+    have b5 : (wy * vy) * wy = (wy * wy) * vy := by
+      rw [Int.mul_assoc, Int.mul_comm vy wy, ← Int.mul_assoc]
+    rw [b1, b2, b3, b4, b5]; omega
+  · have c1 : wx * (wz * vx) = (wx * vx) * wz := by
+      rw [Int.mul_left_comm wx wz vx, Int.mul_comm wz (wx * vx)]
+    have c2 : wx * (wx * vz) = (wx * wx) * vz := (Int.mul_assoc wx wx vz).symm
+    have c3 : wy * (wy * vz) = (wy * wy) * vz := (Int.mul_assoc wy wy vz).symm
+    have c4 : wy * (wz * vy) = (wy * vy) * wz := by
+      rw [Int.mul_left_comm wy wz vy, Int.mul_comm wz (wy * vy)]
+    have c5 : (wz * vz) * wz = (wz * wz) * vz := by
+      rw [Int.mul_assoc, Int.mul_comm vz wz, ← Int.mul_assoc]
+    rw [c1, c2, c3, c4, c5]; omega
+
+/-- Vector algebra linearity helpers for Rodrigues proofs. -/
+theorem dot3_comm (u v : Vec3) : dot3 u v = dot3 v u := by
+  rcases u with ⟨ux, uy, uz⟩; rcases v with ⟨vx, vy, vz⟩
+  simp only [dot3, Int.mul_comm]
+
+theorem dot3_add_left (u v w : Vec3) :
+    dot3 (vec3Add u v) w = dot3 u w + dot3 v w := by
+  rcases u with ⟨ux, uy, uz⟩; rcases v with ⟨vx, vy, vz⟩; rcases w with ⟨wx, wy, wz⟩
+  simp only [dot3, vec3Add, Int.add_mul]; omega
+
+theorem dot3_add_right (u v w : Vec3) :
+    dot3 u (vec3Add v w) = dot3 u v + dot3 u w := by
+  rw [dot3_comm u, dot3_add_left, dot3_comm v, dot3_comm w]
+
+theorem dot3_scale_left (k : Int) (u v : Vec3) :
+    dot3 (scale3 k u) v = k * dot3 u v := by
+  rcases u with ⟨ux, uy, uz⟩; rcases v with ⟨vx, vy, vz⟩
+  simp only [dot3, scale3, Int.mul_add, Int.mul_assoc]
+
+theorem dot3_scale_right (k : Int) (u v : Vec3) :
+    dot3 u (scale3 k v) = k * dot3 u v := by
+  rw [dot3_comm u, dot3_scale_left, dot3_comm v]
+
+theorem cross3_add_right (w u v : Vec3) :
+    cross3 w (vec3Add u v) = vec3Add (cross3 w u) (cross3 w v) := by
+  rcases w with ⟨wx, wy, wz⟩; rcases u with ⟨ux, uy, uz⟩; rcases v with ⟨vx, vy, vz⟩
+  simp only [cross3, vec3Add, Int.mul_add, Prod.mk.injEq]
+  refine ⟨by omega, by omega, by omega⟩
+
+theorem cross3_scale_right (k : Int) (w v : Vec3) :
+    cross3 w (scale3 k v) = scale3 k (cross3 w v) := by
+  rcases w with ⟨wx, wy, wz⟩; rcases v with ⟨vx, vy, vz⟩
+  simp only [cross3, scale3, Int.mul_sub, Prod.mk.injEq]
+  refine ⟨by simp only [Int.mul_left_comm], by simp only [Int.mul_left_comm],
+    by simp only [Int.mul_left_comm]⟩
+
+theorem cross3_self (w : Vec3) : cross3 w w = (0, 0, 0) := by
+  rcases w with ⟨wx, wy, wz⟩
+  simp only [cross3, Prod.mk.injEq]
+  refine ⟨by rw [Int.mul_comm]; omega, by rw [Int.mul_comm]; omega,
+    by rw [Int.mul_comm]; omega⟩
+
+/-- Scaled Rodrigues rotation `d · R(w, θ) v` for unit axis `‖w‖² = 1` and
+`c = d cos θ`, `s = d sin θ` (`c² + s² = d²`):
+`rodrigues3 c s d w v = c v + s (w × v) + (d - c) (w · v) w`.
+Equivalently `d v + s (w × v) + (d - c) (w × (w × v))` (matching `xl_lie_so3.h`). -/
+def rodrigues3 (c s d : Int) (w v : Vec3) : Vec3 :=
+  vec3Add (scale3 c v)
+    (vec3Add (scale3 s (cross3 w v))
+      (scale3 ((d - c) * dot3 w v) w))
+
+/-- Exact equivalence between projection form and double-cross form in `xl_lie_so3.h`. -/
+theorem rodrigues3_eq_double_cross (c s d : Int) (w v : Vec3)
+    (hw : normSq3 w = 1) :
+    rodrigues3 c s d w v =
+      vec3Add (scale3 d v)
+        (vec3Add (scale3 s (cross3 w v))
+          (scale3 (d - c) (cross3 w (cross3 w v)))) := by
+  rw [bac_cab w v, hw]
+  rcases w with ⟨wx, wy, wz⟩
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [rodrigues3, vec3Add, vec3Sub, scale3, cross3, dot3,
+    Int.mul_sub, Int.sub_mul, Int.mul_assoc, Int.one_mul, Prod.mk.injEq]
+  refine ⟨by omega, by omega, by omega⟩
+
+/-- Projection of rotated vector onto rotation axis scales by `d`. -/
+theorem dot3_axis_rodrigues3 (c s d : Int) (w v : Vec3) (hw : normSq3 w = 1) :
+    dot3 w (rodrigues3 c s d w v) = d * dot3 w v := by
+  simp only [rodrigues3, dot3_add_right, dot3_scale_right, dot3_left_cross3]
+  have hww : dot3 w w = 1 := hw
+  rw [hww, Int.mul_zero, Int.mul_one, Int.zero_add, Int.sub_mul]
+  omega
+
+/-- Scaled Rodrigues exact norm preservation: `‖rodrigues3 c s d w v‖² = d² ‖v‖²`. -/
+theorem rodrigues3_norm_preserved (c s d : Int) (w v : Vec3)
+    (hw : normSq3 w = 1) (hpyth : c * c + s * s = d * d) :
+    normSq3 (rodrigues3 c s d w v) = d * d * normSq3 v := by
+  have hwu : dot3 w (cross3 w v) = 0 := dot3_left_cross3 w v
+  have hvu : dot3 v (cross3 w v) = 0 := dot3_right_cross3 w v
+  have huw : dot3 (cross3 w v) w = 0 := by rw [dot3_comm]; exact hwu
+  have huv : dot3 (cross3 w v) v = 0 := by rw [dot3_comm]; exact hvu
+  have hvw : dot3 v w = dot3 w v := dot3_comm v w
+  have hww : dot3 w w = 1 := hw
+  have huu : dot3 (cross3 w v) (cross3 w v) = dot3 v v - dot3 w v * dot3 w v := by
+    have hl := lagrange3_identity w v
+    simp only [normSq3] at hl hw
+    rw [hw, Int.one_mul] at hl
+    exact hl
+  simp only [normSq3, rodrigues3, dot3_add_left, dot3_add_right,
+    dot3_scale_left, dot3_scale_right]
+  rw [hwu, hvu, huw, huv, hvw, hww, huu]
+  simp only [Int.mul_zero, Int.mul_one, Int.add_zero, Int.zero_add, Int.mul_add]
+  have hcc : c * (c * dot3 v v) = (c * c) * dot3 v v := (Int.mul_assoc c c _).symm
+  have hss : s * (s * (dot3 v v - dot3 w v * dot3 w v)) =
+      (s * s) * (dot3 v v - dot3 w v * dot3 w v) :=
+    (Int.mul_assoc s s _).symm
+  have hck : c * (((d - c) * dot3 w v) * dot3 w v) =
+      (c * (d - c)) * (dot3 w v * dot3 w v) := by
+    simp only [Int.mul_assoc]
+  have hkc : ((d - c) * dot3 w v) * (c * dot3 w v) =
+      (c * (d - c)) * (dot3 w v * dot3 w v) := by
+    rw [mul4_rearr (d - c) (dot3 w v) c (dot3 w v), Int.mul_comm (d - c) c]
+  have hkk : ((d - c) * dot3 w v) * ((d - c) * dot3 w v) =
+      ((d - c) * (d - c)) * (dot3 w v * dot3 w v) :=
+    mul4_rearr (d - c) (dot3 w v) (d - c) (dot3 w v)
+  rw [hcc, hss, hck, hkc, hkk]
+  have hp_coef : 2 * (c * (d - c)) + (d - c) * (d - c) = d * d - c * c := by
+    rw [sq_sub_expand d c, Int.mul_sub c d c,
+        show (2 : Int) * (c * d - c * c) = 2 * (c * d) - 2 * (c * c) from Int.mul_sub _ _ _]
+    have hcd : 2 * d * c = 2 * (c * d) := by rw [Int.mul_assoc, Int.mul_comm d c]
+    rw [hcd]; omega
+  have hss_val : s * s = d * d - c * c := by omega
+  have hp_sum :
+      c * (d - c) * (dot3 w v * dot3 w v) +
+      c * (d - c) * (dot3 w v * dot3 w v) +
+      (d - c) * (d - c) * (dot3 w v * dot3 w v) =
+      (s * s) * (dot3 w v * dot3 w v) := by
+    calc c * (d - c) * (dot3 w v * dot3 w v) +
+         c * (d - c) * (dot3 w v * dot3 w v) +
+         (d - c) * (d - c) * (dot3 w v * dot3 w v)
+        = (2 * (c * (d - c)) + (d - c) * (d - c)) * (dot3 w v * dot3 w v) := by
+          simp only [Int.add_mul]
+          have h2 : 2 * (c * (d - c)) = c * (d - c) + c * (d - c) := by
+            rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul]; simp
+          rw [h2]; simp only [Int.add_mul]
+      _ = (d * d - c * c) * (dot3 w v * dot3 w v) := by rw [hp_coef]
+      _ = (s * s) * (dot3 w v * dot3 w v) := by rw [← hss_val]
+  rw [Int.mul_sub (s * s) (dot3 v v) (dot3 w v * dot3 w v)]
+  have hdv : (c * c) * dot3 v v + (s * s) * dot3 v v = (d * d) * dot3 v v := by
+    rw [← Int.add_mul, hpyth]
+  omega
+
+/-- Scaled Rodrigues exact reverse inverse:
+`rodrigues3 c (-s) d w (rodrigues3 c s d w v) = scale3 (d^2) v`. -/
+theorem rodrigues3_inverse (c s d : Int) (w v : Vec3)
+    (hw : normSq3 w = 1) (hpyth : c * c + s * s = d * d) :
+    rodrigues3 c (-s) d w (rodrigues3 c s d w v) = scale3 (d * d) v := by
+  have hdot : dot3 w (rodrigues3 c s d w v) = d * dot3 w v :=
+    dot3_axis_rodrigues3 c s d w v hw
+  have hcross : cross3 w (rodrigues3 c s d w v) =
+      vec3Add (scale3 c (cross3 w v))
+        (scale3 s (vec3Sub (scale3 (dot3 w v) w) v)) := by
+    simp only [rodrigues3, cross3_add_right, cross3_scale_right, cross3_self]
+    rw [bac_cab w v, hw]
+    rcases w with ⟨wx, wy, wz⟩
+    rcases v with ⟨vx, vy, vz⟩
+    simp only [vec3Add, vec3Sub, scale3, cross3, dot3, Int.mul_zero, Int.add_zero, Int.one_mul]
+  rw [rodrigues3, hdot, hcross]
+  rcases w with ⟨wx, wy, wz⟩
+  rcases v with ⟨vx, vy, vz⟩
+  have coord_eq (p vc uc wc : Int)
+      (hzero : c * ((d - c) * p) + (-s) * (s * p) + (d - c) * (d * p) = 0) :
+      c * (c * vc + (s * uc + (d - c) * p * wc)) +
+        ((-s) * (c * uc + s * (p * wc - vc)) + (d - c) * (d * p) * wc) =
+      d * d * vc := by
+    have h1 : c * (c * vc + (s * uc + (d - c) * p * wc)) =
+        c * c * vc + c * s * uc + c * ((d - c) * p) * wc := by
+      simp only [Int.mul_add, Int.mul_assoc]; omega
+    have h2 : (-s) * (c * uc + s * (p * wc - vc)) =
+        -(c * s * uc) + (-s) * (s * p) * wc + s * s * vc := by
+      simp only [Int.mul_add, Int.mul_sub, Int.neg_mul, Int.mul_neg, Int.mul_assoc]
+      rw [Int.mul_left_comm s c uc]
+      omega
+    rw [h1, h2]
+    have hpc : c * ((d - c) * p) * wc + (-s) * (s * p) * wc + (d - c) * (d * p) * wc = 0 := by
+      rw [← Int.add_mul, ← Int.add_mul, hzero, Int.zero_mul]
+    have hvc : c * c * vc + s * s * vc = d * d * vc := by
+      rw [← Int.add_mul, hpyth]
+    omega
+  have hcoeff (p : Int) :
+      c * ((d - c) * p) + (-s) * (s * p) + (d - c) * (d * p) = 0 := by
+    have h1 : c * ((d - c) * p) = (c * d - c * c) * p := by
+      rw [← Int.mul_assoc, Int.mul_sub]
+    have h2 : (-s) * (s * p) = (-(s * s)) * p := by
+      rw [← Int.mul_assoc, Int.neg_mul]
+    have h3 : (d - c) * (d * p) = (d * d - c * d) * p := by
+      rw [← Int.mul_assoc, Int.sub_mul, Int.mul_comm c d]
+    rw [h1, h2, h3, ← Int.add_mul, ← Int.add_mul]
+    have hz : c * d - c * c + -(s * s) + (d * d - c * d) = 0 := by omega
+    rw [hz, Int.zero_mul]
+  simp only [rodrigues3, vec3Add, vec3Sub, scale3, cross3, dot3, Prod.mk.injEq]
+  refine ⟨?_, ?_, ?_⟩
+  · exact coord_eq (wx * vx + wy * vy + wz * vz) vx (wy * vz - wz * vy) wx (hcoeff _)
+  · exact coord_eq (wx * vx + wy * vy + wz * vz) vy (wz * vx - wx * vz) wy (hcoeff _)
+  · exact coord_eq (wx * vx + wy * vy + wz * vz) vz (wx * vy - wy * vx) wz (hcoeff _)
+
+/-- 2-half RevNet forward coupling matching `xl_block_so3_revnet_step_f64`. -/
+def revnetFwd {L R : Type}
+    (stepL : R → L → L) (stepR : L → R → R) (state : L × R) : L × R :=
+  let hL' := stepL state.2 state.1
+  let hR' := stepR hL' state.2
+  (hL', hR')
+
+/-- 2-half RevNet inverse coupling matching `xl_block_so3_revnet_inv_f64`. -/
+def revnetInv {L R : Type}
+    (invL : R → L → L) (invR : L → R → R) (state : L × R) : L × R :=
+  let hR := invR state.1 state.2
+  let hL := invL hR state.1
+  (hL, hR)
+
+/-- Exact 2-half RevNet invertibility for any invertible coupling steps. -/
+theorem revnet_exact_inverse {L R : Type}
+    (stepL : R → L → L) (invL : R → L → L)
+    (stepR : L → R → R) (invR : L → R → R)
+    (hInvL : ∀ r l, invL r (stepL r l) = l)
+    (hInvR : ∀ l r, invR l (stepR l r) = r)
+    (hL : L) (hR : R) :
+    revnetInv invL invR (revnetFwd stepL stepR (hL, hR)) = (hL, hR) := by
+  simp only [revnetFwd, revnetInv, hInvR, hInvL]
+
+/-- Concrete 2-half `rodrigues3` RevNet step with exact scaled invertibility. -/
+structure UnitRodriguesTwist where
+  c : Int
+  s : Int
+  d : Int
+  axis : Vec3
+  unit_axis : normSq3 axis = 1
+  pyth : c * c + s * s = d * d
+
+def applyTwistFwd (t : UnitRodriguesTwist) (v : Vec3) : Vec3 :=
+  rodrigues3 t.c t.s t.d t.axis v
+
+def applyTwistInv (t : UnitRodriguesTwist) (v : Vec3) : Vec3 :=
+  rodrigues3 t.c (-t.s) t.d t.axis v
+
+/-- Norm squared after a single 2-half `rodrigues3` RevNet layer. -/
+theorem revnet_rodrigues3_norm_preserved
+    (g f : Vec3 → UnitRodriguesTwist) (hL hR : Vec3) :
+    let out := revnetFwd (fun r l => applyTwistFwd (g r) l)
+                         (fun l r => applyTwistFwd (f l) r) (hL, hR)
+    normSq3 out.1 + normSq3 out.2 =
+      (g hR).d * (g hR).d * normSq3 hL +
+      (f (applyTwistFwd (g hR) hL)).d * (f (applyTwistFwd (g hR) hL)).d * normSq3 hR := by
+  simp only [revnetFwd, applyTwistFwd]
+  rw [rodrigues3_norm_preserved (g hR).c (g hR).s (g hR).d (g hR).axis hL
+        (g hR).unit_axis (g hR).pyth,
+      rodrigues3_norm_preserved (f _).c (f _).s (f _).d (f _).axis hR
+        (f _).unit_axis (f _).pyth]
+
+/-- Exact inverse of a 2-half `rodrigues3` RevNet layer when `g` is invariant to positive
+`d²` scaling of the right half (matching directional twist maps). -/
+theorem revnet_rodrigues3_scaled_inverse
+    (g f : Vec3 → UnitRodriguesTwist) (hL hR : Vec3)
+    (hgScale : g (scale3 ((f (applyTwistFwd (g hR) hL)).d *
+                          (f (applyTwistFwd (g hR) hL)).d) hR) = g hR) :
+    let fwd := revnetFwd (fun r l => applyTwistFwd (g r) l)
+                         (fun l r => applyTwistFwd (f l) r) (hL, hR)
+    let inv := revnetInv (fun r l => applyTwistInv (g r) l)
+                         (fun l r => applyTwistInv (f l) r) fwd
+    inv = (scale3 ((g hR).d * (g hR).d) hL,
+           scale3 ((f fwd.1).d * (f fwd.1).d) hR) := by
+  simp only [applyTwistFwd] at hgScale
+  simp only [revnetFwd, revnetInv, applyTwistFwd, applyTwistInv]
+  rw [rodrigues3_inverse (f _).c (f _).s (f _).d (f _).axis hR
+        (f _).unit_axis (f _).pyth,
+      hgScale,
+      rodrigues3_inverse (g hR).c (g hR).s (g hR).d (g hR).axis hL
+        (g hR).unit_axis (g hR).pyth]
+
+/-! ## Section 4: Proof-of-Thought v2 `F_{2^61-1}` Freivalds Bilinear Completeness -/
+
+/-- Mersenne prime modulus `2^61 - 1 = 2305843009213693951`. -/
+def mersenne61 : Int := (2 : Int) ^ 61 - 1
+
+theorem mersenne61_pos : (0 : Int) < mersenne61 := by
+  decide
+
+/-- Finite sum `∑_{i=0}^{n-1} f i`. -/
+def sumRange : Nat → (Nat → Int) → Int
+  | 0, _ => 0
+  | n + 1, f => sumRange n f + f n
+
+theorem sumRange_zero : ∀ n : Nat, sumRange n (fun _ => 0) = 0
+  | 0 => rfl
+  | n + 1 => by simp [sumRange, sumRange_zero n]
+
+theorem sumRange_add (f g : Nat → Int) : ∀ n : Nat,
+    sumRange n (fun i => f i + g i) = sumRange n f + sumRange n g
+  | 0 => by simp [sumRange]
+  | n + 1 => by
+    simp only [sumRange, sumRange_add f g n]
+    omega
+
+theorem sumRange_mul_left (c : Int) (f : Nat → Int) : ∀ n : Nat,
+    c * sumRange n f = sumRange n (fun i => c * f i)
+  | 0 => by simp [sumRange]
+  | n + 1 => by
+    simp only [sumRange, Int.mul_add, sumRange_mul_left c f n]
+
+theorem sumRange_mul_right (f : Nat → Int) (c : Int) : ∀ n : Nat,
+    sumRange n f * c = sumRange n (fun i => f i * c)
+  | 0 => by simp [sumRange]
+  | n + 1 => by
+    simp only [sumRange, Int.add_mul, sumRange_mul_right f c n]
+
+/-- Finite Fubini exchange of double sums. -/
+theorem sumRange_comm (f : Nat → Nat → Int) : ∀ K J : Nat,
+    sumRange K (fun k => sumRange J (fun j => f k j)) =
+    sumRange J (fun j => sumRange K (fun k => f k j))
+  | 0, J => by simp [sumRange, sumRange_zero]
+  | K + 1, J => by
+    simp only [sumRange, sumRange_comm f K J, ← sumRange_add]
+
+/-- Exact integer bilinear associativity for Freivalds verification. -/
+theorem freivalds_bilinear_eq (K J : Nat)
+    (v : Nat → Int) (W : Nat → Nat → Int) (h : Nat → Int) :
+    sumRange K (fun k => v k * sumRange J (fun j => W k j * h j)) =
+    sumRange J (fun j => sumRange K (fun k => v k * W k j) * h j) := by
+  calc sumRange K (fun k => v k * sumRange J (fun j => W k j * h j))
+      = sumRange K (fun k => sumRange J (fun j => v k * (W k j * h j))) := by
+        congr 1; funext k; exact sumRange_mul_left (v k) (fun j => W k j * h j) J
+    _ = sumRange J (fun j => sumRange K (fun k => v k * (W k j * h j))) :=
+        sumRange_comm (fun k j => v k * (W k j * h j)) K J
+    _ = sumRange J (fun j => sumRange K (fun k => (v k * W k j) * h j)) := by
+        congr 1; funext j; congr 1; funext k; exact (Int.mul_assoc _ _ _).symm
+    _ = sumRange J (fun j => sumRange K (fun k => v k * W k j) * h j) := by
+        congr 1; funext j; exact (sumRange_mul_right (fun k => v k * W k j) (h j) K).symm
+
+/-- Freivalds bilinear completeness modulo any `m > 0`:
+`((∑_k v_k * (∑_j W_{k,j} h_j)) % m) = ((∑_j (∑_k v_k W_{k,j}) * h_j) % m)`. -/
+theorem freivalds_matvec_complete (K J : Nat)
+    (v : Nat → Int) (W : Nat → Nat → Int) (h : Nat → Int)
+    (m : Int) (_hm : 0 < m) :
+    (sumRange K (fun k => v k * sumRange J (fun j => W k j * h j))) % m =
+    (sumRange J (fun j => sumRange K (fun k => v k * W k j) * h j)) % m := by
+  rw [freivalds_bilinear_eq K J v W h]
+
+/-- Modular-sum helper: reducing every summand mod `m` preserves total sum mod `m`. -/
+theorem sumRange_emod (f : Nat → Int) (m : Int) : ∀ n : Nat,
+    (sumRange n (fun i => f i % m)) % m = (sumRange n f) % m
+  | 0 => rfl
+  | n + 1 => by
+    simp only [sumRange]
+    rw [Int.add_emod, sumRange_emod f m n, Int.emod_emod, ← Int.add_emod]
+
+/-- Freivalds bilinear completeness with intermediate inner-sum reduction mod `m`. -/
+theorem freivalds_matvec_mod_inner (K J : Nat)
+    (v : Nat → Int) (W : Nat → Nat → Int) (h : Nat → Int)
+    (m : Int) (hm : 0 < m) :
+    (sumRange K (fun k => v k * ((sumRange J (fun j => W k j * h j)) % m))) % m =
+    (sumRange J (fun j => ((sumRange K (fun k => v k * W k j)) % m) * h j)) % m := by
+  have hL : (sumRange K (fun k => v k * ((sumRange J (fun j => W k j * h j)) % m))) % m =
+      (sumRange K (fun k => v k * sumRange J (fun j => W k j * h j))) % m := by
+    rw [← sumRange_emod _ m K]
+    have hpt : ∀ k, (v k * ((sumRange J (fun j => W k j * h j)) % m)) % m =
+        (v k * sumRange J (fun j => W k j * h j)) % m := by
+      intro k
+      rw [Int.mul_emod, Int.emod_emod, ← Int.mul_emod]
+    rw [show (fun k => (v k * ((sumRange J (fun j => W k j * h j)) % m)) % m) =
+             (fun k => (v k * sumRange J (fun j => W k j * h j)) % m) from funext hpt]
+    exact sumRange_emod _ m K
+  have hR : (sumRange J (fun j => ((sumRange K (fun k => v k * W k j)) % m) * h j)) % m =
+      (sumRange J (fun j => sumRange K (fun k => v k * W k j) * h j)) % m := by
+    rw [← sumRange_emod _ m J]
+    have hpt : ∀ j, (((sumRange K (fun k => v k * W k j)) % m) * h j) % m =
+        (sumRange K (fun k => v k * W k j) * h j) % m := by
+      intro j
+      rw [Int.mul_emod, Int.emod_emod, ← Int.mul_emod]
+    rw [show (fun j => (((sumRange K (fun k => v k * W k j)) % m) * h j) % m) =
+             (fun j => (sumRange K (fun k => v k * W k j) * h j) % m) from funext hpt]
+    exact sumRange_emod _ m J
+  rw [hL, hR]
+  exact freivalds_matvec_complete K J v W h m hm
+
+/-- Specialization of Freivalds bilinear completeness to `F_{2^61-1}`. -/
+theorem freivalds_matvec_complete_m61 (K J : Nat)
+    (v : Nat → Int) (W : Nat → Nat → Int) (h : Nat → Int) :
+    (sumRange K (fun k => v k * sumRange J (fun j => W k j * h j))) % mersenne61 =
+    (sumRange J (fun j => sumRange K (fun k => v k * W k j) * h j)) % mersenne61 :=
+  freivalds_matvec_complete K J v W h mersenne61 mersenne61_pos
+
+end XenoMind
+

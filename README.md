@@ -54,7 +54,7 @@ xl-mind mcp-config                                        # print Claude/Cursor/
 xl-mind vertical portfolio --input portfolio.json --json  # auditable Ed25519 receipt (portfolio|placement|scheduling)
 ```
 
-Full reference: [`docs/XENO_MIND.md`](https://github.com/bahira/xeno-lang/blob/main/docs/XENO_MIND.md) · MCP guide & fixtures: [`docs/MCP.md`](https://github.com/bahira/xeno-lang/blob/main/docs/MCP.md) & [`examples/mcp/`](https://github.com/bahira/xeno-lang/tree/main/examples/mcp) · Live demos: [PoT v2 Demo](https://bahira.github.io/xeno-lang/xeno_mind_demo.html) · [Ed25519 Receipt Verifier](https://bahira.github.io/xeno-lang/xeno_receipt_verifier.html).
+Full reference: [`docs/XENO_MIND.md`](https://github.com/bahira/xeno-lang/blob/main/docs/XENO_MIND.md) · Lean 4 proofs (`0 sorry / 0 axiom`, `65` theorems): [`proofs/XenoMind.lean`](https://github.com/bahira/xeno-lang/blob/main/proofs/XenoMind.lean) · MCP guide & fixtures: [`docs/MCP.md`](https://github.com/bahira/xeno-lang/blob/main/docs/MCP.md) & [`examples/mcp/`](https://github.com/bahira/xeno-lang/tree/main/examples/mcp) · Live 0-CDN demos: [QUBO WASM Solver](https://bahira.github.io/xeno-lang/xeno_qubo_solver.html) · [SE(3)+QUBO Planner](https://bahira.github.io/xeno-lang/xeno_se3_planner.html) · [PoT v2 Demo](https://bahira.github.io/xeno-lang/xeno_mind_demo.html) · [Ed25519 Receipt Verifier](https://bahira.github.io/xeno-lang/xeno_receipt_verifier.html).
 
 ### Real Hugging Face checkpoint
 

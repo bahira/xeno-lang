@@ -1,0 +1,2455 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XENO-MIND QUBO WASM Solver &mdash; Exact Branch-and-Bound + Ed25519 Receipts</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #060913;
+      --surface: rgba(14, 21, 38, 0.90);
+      --surface-alt: #080d1a;
+      --border: rgba(148, 163, 184, 0.20);
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #22d3ee;
+      --accent2: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      color: var(--text);
+      background:
+        radial-gradient(960px 480px at 10% -5%, rgba(34,211,238,0.13), transparent 60%),
+        radial-gradient(820px 420px at 90% 5%, rgba(52,211,153,0.09), transparent 58%),
+        var(--bg);
+      line-height: 1.55;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 1.05rem 1.2rem;
+      border-bottom: 1px solid var(--border);
+    }
+    header a { color: var(--accent); text-decoration: none; font-size: 0.88rem; }
+    header a:hover { text-decoration: underline; }
+    nav { display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; }
+    main { max-width: 1200px; margin: 0 auto; padding: 1.8rem 1.2rem 4rem; }
+    h1 { margin: 0 0 0.45rem; font-size: clamp(1.6rem, 3.1vw, 2.35rem); }
+    h2 { margin: 0 0 0.55rem; font-size: 1.18rem; }
+    h3 { margin: 0 0 0.45rem; font-size: 1rem; }
+    .sub { color: var(--muted); margin: 0 0 1.2rem; max-width: 86ch; }
+    .badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.9rem; }
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      padding: 0.22rem 0.62rem;
+      border-radius: 999px;
+      border: 1px solid rgba(52,211,153,0.45);
+      color: var(--accent2);
+      background: rgba(52,211,153,0.08);
+    }
+    .badge.cyan {
+      border-color: rgba(34,211,238,0.45);
+      color: var(--accent);
+      background: rgba(34,211,238,0.08);
+    }
+    .badge.warn {
+      border-color: rgba(251,191,36,0.45);
+      color: var(--warn);
+      background: rgba(251,191,36,0.08);
+    }
+    .badge.err {
+      border-color: rgba(248,113,113,0.55);
+      color: var(--err);
+      background: rgba(248,113,113,0.10);
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.15rem 1.2rem;
+      margin: 1.1rem 0;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      align-items: center;
+      margin-bottom: 0.85rem;
+    }
+    .field-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 0.75rem;
+      margin: 0.85rem 0;
+    }
+    .field { display: flex; flex-direction: column; gap: 0.25rem; }
+    .field label {
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      color: var(--muted);
+    }
+    input[type="text"], input[type="number"], select, textarea {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.48rem 0.65rem;
+      font-family: var(--font-mono);
+      font-size: 0.79rem;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: rgba(34,211,238,0.65);
+    }
+    textarea {
+      width: 100%;
+      min-height: 225px;
+      line-height: 1.45;
+      resize: vertical;
+    }
+    textarea.receipt-box { min-height: 260px; font-size: 0.75rem; }
+    button, .file-btn {
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #041016;
+      border: 0;
+      border-radius: 8px;
+      padding: 0.52rem 0.96rem;
+      font-weight: 700;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary, .file-btn {
+      background: rgba(34,211,238,0.10);
+      color: var(--accent);
+      border: 1px solid rgba(34,211,238,0.38);
+      font-weight: 600;
+    }
+    button.secondary:hover:not(:disabled), .file-btn:hover { background: rgba(34,211,238,0.20); }
+    button.active-preset {
+      background: rgba(52,211,153,0.18);
+      color: var(--accent2);
+      border-color: rgba(52,211,153,0.55);
+    }
+    .file-btn input[type="file"] { display: none; }
+    .meta { font-family: var(--font-mono); font-size: 0.76rem; color: var(--muted); }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 0.75rem;
+      margin: 0.8rem 0;
+    }
+    .stat-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.72rem 0.88rem;
+    }
+    .stat-card.pass { border-color: rgba(52,211,153,0.55); background: rgba(52,211,153,0.06); }
+    .stat-card.fail { border-color: rgba(248,113,113,0.60); background: rgba(248,113,113,0.08); }
+    .stat-card.warn { border-color: rgba(251,191,36,0.50); background: rgba(251,191,36,0.06); }
+    .stat-card .label {
+      color: var(--muted);
+      font-size: 0.72rem;
+      font-family: var(--font-mono);
+      letter-spacing: 0.03em;
+    }
+    .stat-card .val {
+      font-size: 1.08rem;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      margin-top: 0.2rem;
+    }
+    .stat-card.pass .val { color: var(--accent2); }
+    .stat-card.fail .val { color: var(--err); }
+    .stat-card.warn .val { color: var(--warn); }
+    .compare-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 0.95rem;
+      margin-top: 0.85rem;
+    }
+    .compare-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem;
+    }
+    .compare-card.opt { border-color: rgba(52,211,153,0.48); }
+    .compare-card.greedy-fail { border-color: rgba(248,113,113,0.52); }
+    .compare-card.greedy-ok { border-color: rgba(251,191,36,0.45); }
+    .compare-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.65rem;
+    }
+    .kv {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      gap: 0.32rem 0.9rem;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      margin: 0.45rem 0;
+    }
+    .kv .k { color: var(--muted); }
+    .kv .v { word-break: break-all; }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.38rem;
+      margin-top: 0.65rem;
+    }
+    .chip {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      padding: 0.18rem 0.55rem;
+      border-radius: 6px;
+      border: 1px solid rgba(52,211,153,0.42);
+      background: rgba(52,211,153,0.10);
+      color: var(--accent2);
+    }
+    .chip.greedy {
+      border-color: rgba(248,113,113,0.42);
+      background: rgba(248,113,113,0.10);
+      color: #fecaca;
+    }
+    .out {
+      margin-top: 0.7rem;
+      padding: 0.72rem 0.9rem;
+      border-radius: 10px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .out.ok { border-color: rgba(52,211,153,0.45); color: var(--accent2); }
+    .out.err { border-color: rgba(248,113,113,0.55); color: var(--err); }
+    .seed-row {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 0.55rem;
+      align-items: center;
+      margin-top: 0.75rem;
+    }
+    @media (max-width: 680px) {
+      .seed-row { grid-template-columns: 1fr; }
+    }
+    code { font-family: var(--font-mono); font-size: 0.88em; color: var(--accent); }
+    footer {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 1rem 1.2rem 2.2rem;
+      color: var(--muted);
+      font-size: 0.8rem;
+      border-top: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>XENO-MIND</strong> &mdash; QUBO WASM32 Certified Solver</div>
+    <nav>
+      <a href="./index.html">&larr; Overview</a>
+      <a href="./xeno_mind_demo.html">Proof-of-Thought Demo</a>
+      <a href="./xeno_receipt_verifier.html">Receipt Verifier</a>
+      <a href="./xeno_se3_planner.html">SE(3) Planner</a>
+      <a href="./playground.html">XL Playground</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="badges">
+      <span class="badge cyan" id="badge-wasm-status">WASM: loading...</span>
+      <span class="badge" id="badge-wasm-bytes">size: &mdash;</span>
+      <span class="badge" id="badge-wasm-imports">imports: &mdash;</span>
+      <span class="badge cyan" id="badge-wasm-simd">SIMD128: &mdash;</span>
+      <span class="badge">zero CDNs &middot; 100% offline</span>
+      <span class="badge cyan">FIPS 180-4 + RFC 8032 Ed25519</span>
+    </div>
+
+    <h1>Exact QUBO branch-and-bound in your browser, signed offline</h1>
+    <p class="sub">
+      Runs compiled freestanding <code>runtime/xl_qubo_bnb.h</code> (<code>xeno_qubo_bnb.wasm</code>,
+      0 imports, &lt; 20 KiB) directly inside WebAssembly to certify the global optimum for
+      portfolio, job placement, and on-call scheduling CSVs &mdash; then emits a genuine
+      <code>xl.mind.vertical.receipt.v1</code> JSON receipt signed with pure-JS RFC 8032 Ed25519
+      that validates in both <a href="./xeno_receipt_verifier.html" style="color:var(--accent);">Receipt Verifier</a>
+      and Python <code>xlc_core.verticals.verify_receipt()</code>.
+    </p>
+
+    <section class="panel">
+      <h2>1. Choose Preset or Supply Custom CSV</h2>
+      <div class="controls">
+        <button class="secondary active-preset" id="btn-preset-portfolio" type="button">Portfolio N=12</button>
+        <button class="secondary" id="btn-preset-placement" type="button">Job Placement N=12</button>
+        <button class="secondary" id="btn-preset-scheduling" type="button">On-Call Scheduling N=12</button>
+        <label class="file-btn">
+          Upload .csv
+          <input id="csv-file-input" type="file" accept=".csv,text/csv,text/plain">
+        </label>
+        <label class="file-btn" id="wasm-file-label" title="Fallback loader when opening via file://">
+          Load .wasm
+          <input id="wasm-file-input" type="file" accept=".wasm,application/wasm">
+        </label>
+        <span class="meta" id="preset-meta">preset: portfolio (examples/mcp/portfolio_demo.csv)</span>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="input-domain">domain</label>
+          <select id="input-domain">
+            <option value="portfolio">portfolio</option>
+            <option value="placement">placement</option>
+            <option value="scheduling">scheduling</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="input-target-k">target_k (empty = free)</label>
+          <input id="input-target-k" type="number" min="0" max="32" step="1" value="6">
+        </div>
+        <div class="field">
+          <label for="input-max-sector">max_per_sector (portfolio: 1)</label>
+          <input id="input-max-sector" type="number" min="1" max="1" step="1" value="1">
+        </div>
+        <div class="field">
+          <label for="input-weight" id="label-weight">risk_weight</label>
+          <input id="input-weight" type="number" min="0" step="0.1" value="1">
+        </div>
+      </div>
+
+      <textarea id="csv-input" spellcheck="false" aria-label="CSV input"></textarea>
+
+      <div class="seed-row">
+        <div class="field">
+          <label for="input-seed">Ed25519 signing seed (64 hex chars, client-side only)</label>
+          <input id="input-seed" type="text" spellcheck="false" maxlength="64" placeholder="64 hexadecimal chars">
+        </div>
+        <button class="secondary" id="btn-seed-random" type="button" style="margin-top:1.1rem;">Random Seed</button>
+        <button class="secondary" id="btn-seed-demo" type="button" style="margin-top:1.1rem;">RFC 8032 Demo Seed</button>
+      </div>
+
+      <div class="controls" style="margin-top:0.9rem; margin-bottom:0;">
+        <button id="btn-solve" type="button" disabled>Solve in WASM + Sign Ed25519</button>
+        <span class="meta" id="solve-status">loading WASM module...</span>
+      </div>
+      <div class="out err" id="error-box" style="display:none;"></div>
+    </section>
+
+    <section class="panel">
+      <h2>2. Certified Optimum vs Greedy Baseline</h2>
+      <div class="stats-grid">
+        <div class="stat-card" id="card-latency">
+          <div class="label">WASM LATENCY</div>
+          <div class="val" id="stat-latency">&mdash;</div>
+        </div>
+        <div class="stat-card" id="card-nodes">
+          <div class="label">NODES VISITED</div>
+          <div class="val" id="stat-nodes">&mdash;</div>
+        </div>
+        <div class="stat-card" id="card-pruned">
+          <div class="label">STATES PRUNED</div>
+          <div class="val" id="stat-pruned">&mdash;</div>
+        </div>
+        <div class="stat-card" id="card-verify">
+          <div class="label">SELF-VERIFY (OFFLINE)</div>
+          <div class="val" id="stat-verify">&mdash;</div>
+        </div>
+      </div>
+
+      <div class="compare-grid">
+        <div class="compare-card opt" id="card-opt">
+          <div class="compare-head">
+            <h3>WASM Certified Optimum</h3>
+            <span class="badge" id="badge-opt-feas">waiting</span>
+          </div>
+          <div class="kv">
+            <div class="k">feasible</div><div class="v" id="opt-feasible">&mdash;</div>
+            <div class="k">selected_count</div><div class="v" id="opt-count">&mdash;</div>
+            <div class="k">gross_return</div><div class="v" id="opt-gross">&mdash;</div>
+            <div class="k">risk_cost</div><div class="v" id="opt-risk">&mdash;</div>
+            <div class="k">net_objective</div><div class="v" id="opt-net">&mdash;</div>
+            <div class="k">conflicts_violated</div><div class="v" id="opt-conflicts">&mdash;</div>
+            <div class="k">certified</div><div class="v" id="opt-cert">&mdash;</div>
+          </div>
+          <div class="chips" id="opt-chips"></div>
+        </div>
+
+        <div class="compare-card" id="card-greedy">
+          <div class="compare-head">
+            <h3>Greedy Baseline</h3>
+            <span class="badge warn" id="badge-greedy-feas">waiting</span>
+          </div>
+          <div class="kv">
+            <div class="k">greedy_feasible</div><div class="v" id="greedy-feasible">&mdash;</div>
+            <div class="k">greedy_selected_count</div><div class="v" id="greedy-count">&mdash;</div>
+            <div class="k">greedy_conflicts_violated</div><div class="v" id="greedy-conflicts">&mdash;</div>
+            <div class="k">greedy_cardinality_ok</div><div class="v" id="greedy-card">&mdash;</div>
+            <div class="k">greedy_net_objective</div><div class="v" id="greedy-net">&mdash;</div>
+            <div class="k">gap vs optimum</div><div class="v" id="greedy-gap">&mdash;</div>
+          </div>
+          <div class="chips" id="greedy-chips"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>3. Signed Receipt (<code>xl.mind.vertical.receipt.v1</code>)</h2>
+      <div class="controls">
+        <button class="secondary" id="btn-download" type="button" disabled>Download Receipt .json</button>
+        <button class="secondary" id="btn-copy" type="button" disabled>Copy Receipt</button>
+        <span class="badge" id="badge-receipt-self">Self-Verify: &mdash;</span>
+        <span class="meta" id="copy-status"></span>
+      </div>
+      <textarea class="receipt-box" id="receipt-output" readonly spellcheck="false" aria-label="Signed receipt JSON"></textarea>
+    </section>
+  </main>
+
+  <footer>
+    MIT License &middot; Compiled from <code>runtime/xl_qubo_bnb.h</code> via
+    <code>tools/build_qubo_wasm.py</code>. Pure offline JS matches
+    <code>xlc_core/csv_vertical.py</code>, <code>xlc_core/verticals.py</code>,
+    and <code>xlc_core/ed25519.py</code>.
+  </footer>
+
+  <script>
+// === XENO_QUBO_SOLVER_CORE_START ===
+"use strict";
+
+const _VERTICAL_SCHEMA = "xl.mind.vertical.receipt.v1";
+const _VALID_DOMAINS = new Set(["portfolio", "placement", "scheduling"]);
+const _HEX_RE = /^[0-9a-fA-F]+$/;
+const _DEMO_SEED_HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+const _DOMAIN_SPECS = {
+  portfolio: {
+    itemsKey: "assets",
+    valueCol: "expected_return",
+    required: ["id", "expected_return"],
+    weightName: "risk_weight",
+  },
+  placement: {
+    itemsKey: "jobs",
+    valueCol: "priority",
+    required: ["id", "priority"],
+    weightName: "cost_weight",
+  },
+  scheduling: {
+    itemsKey: "shifts",
+    valueCol: "coverage_score",
+    required: ["id", "coverage_score"],
+    weightName: "fatigue_weight",
+  },
+};
+
+const PRESETS = {
+  portfolio: {
+    label: "portfolio (examples/mcp/portfolio_demo.csv)",
+    domain: "portfolio",
+    target_k: 6,
+    max_per_sector: 1,
+    risk_weight: 1.0,
+    fatigue_weight: 1.0,
+    csv: [
+      "id,expected_return,sector,risk_diag,conflicts",
+      "NVDA,0.22,tech,0.045,UNH;JNJ",
+      "MSFT,0.14,tech,0.018,",
+      "UNH,0.17,health,0.020,NVDA",
+      "JNJ,0.11,health,0.012,NVDA",
+      "XOM,0.16,energy,0.026,JPM",
+      "CVX,0.13,energy,0.022,",
+      "JPM,0.15,finance,0.021,XOM",
+      "BRK,0.12,finance,0.014,",
+      "COST,0.145,consumer,0.016,",
+      "PG,0.10,consumer,0.010,",
+      "CAT,0.135,industrials,0.024,",
+      "HON,0.115,industrials,0.015,",
+    ].join("\n"),
+  },
+  placement: {
+    label: "job placement N=12 (anti-affinity greedy trap)",
+    domain: "placement",
+    target_k: 7,
+    max_per_sector: null,
+    risk_weight: 1.0,
+    fatigue_weight: 1.0,
+    csv: [
+      "id,priority,anti_affinity",
+      "job-llm-train,98,job-gpu-infer;job-rag-idx;job-eval;job-vec-sync",
+      "job-gpu-infer,95,job-llm-train;job-canary",
+      "job-db-primary,90,job-db-replica;job-etl-batch;job-audit-log",
+      "job-db-replica,82,job-db-primary",
+      "job-rag-idx,88,job-llm-train",
+      "job-vec-sync,84,job-llm-train",
+      "job-eval,80,job-llm-train",
+      "job-canary,78,job-gpu-infer",
+      "job-etl-batch,76,job-db-primary",
+      "job-audit-log,74,job-db-primary",
+      "job-cache-warm,72,job-metrics-agg",
+      "job-metrics-agg,68,job-cache-warm",
+    ].join("\n"),
+  },
+  scheduling: {
+    label: "on-call scheduling N=12 (conflicts + fatigue)",
+    domain: "scheduling",
+    target_k: 6,
+    max_per_sector: null,
+    risk_weight: 1.0,
+    fatigue_weight: 1.0,
+    csv: [
+      "id,coverage_score,conflicts,fatigue",
+      "mon-day,96,mon-eve;mon-night;tue-day;tue-eve,wed-day:4",
+      "mon-eve,92,mon-day;tue-eve,wed-day:3",
+      "mon-night,88,mon-day;tue-night,tue-eve:5",
+      "tue-day,90,mon-day;tue-night,wed-day:2",
+      "tue-eve,85,mon-day;mon-eve,mon-night:5",
+      "tue-night,82,mon-night;tue-day,wed-day:4",
+      "wed-day,87,wed-eve;wed-night;thu-day,mon-day:4;mon-eve:3;tue-day:2;tue-night:4",
+      "wed-eve,83,wed-day;thu-eve,thu-day:3",
+      "wed-night,79,wed-day;thu-night,",
+      "thu-day,81,wed-day;thu-eve,wed-eve:3",
+      "thu-eve,77,wed-eve;thu-day,",
+      "thu-night,74,wed-night,",
+    ].join("\n"),
+  },
+};
+
+function utf8Encode(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    let code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i++;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(
+        0xe0 | (code >> 12),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function bytesToHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || hex.length % 2 !== 0 || (hex.length > 0 && !_HEX_RE.test(hex))) {
+    throw new Error("invalid hex string");
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function _isHexString(val, expectedLen) {
+  return typeof val === "string" && val.length === expectedLen && _HEX_RE.test(val);
+}
+
+// ---------------------------------------------------------------------------
+// WASM binary inspection (0-import & SIMD128 opcode scan)
+// ---------------------------------------------------------------------------
+
+function _readUleb(bytes, st) {
+  let val = 0;
+  let shift = 0;
+  while (st.pos < bytes.length) {
+    const b = bytes[st.pos++];
+    val |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return val >>> 0;
+    shift += 7;
+  }
+  return val >>> 0;
+}
+
+function _readSleb(bytes, st) {
+  let val = 0;
+  let shift = 0;
+  while (st.pos < bytes.length) {
+    const b = bytes[st.pos++];
+    val |= (b & 0x7f) << shift;
+    shift += 7;
+    if ((b & 0x80) === 0) {
+      if (shift < 32 && (b & 0x40)) val |= (~0) << shift;
+      return val;
+    }
+  }
+  return val;
+}
+
+function _scanCodeForSimd128(bytes, start, end) {
+  const st = { pos: start };
+  const nDecls = _readUleb(bytes, st);
+  for (let i = 0; i < nDecls; i++) {
+    _readUleb(bytes, st);
+    st.pos += 1;
+  }
+  while (st.pos < end) {
+    const op = bytes[st.pos++];
+    if (op === 0xfd) return true;
+    if (op === 0x02 || op === 0x03 || op === 0x04) {
+      const bt = bytes[st.pos];
+      if (bt === 0x40 || (bt >= 0x7c && bt <= 0x7f) || bt === 0x7b || bt === 0x70 || bt === 0x6f) {
+        st.pos += 1;
+      } else {
+        _readSleb(bytes, st);
+      }
+    } else if (
+      op === 0x0c || op === 0x0d || op === 0x10 ||
+      (op >= 0x20 && op <= 0x26) || op === 0xd0 || op === 0xd2
+    ) {
+      _readUleb(bytes, st);
+    } else if (op === 0x0e) {
+      const cnt = _readUleb(bytes, st);
+      for (let i = 0; i < cnt + 1; i++) _readUleb(bytes, st);
+    } else if (op === 0x11) {
+      _readUleb(bytes, st);
+      _readUleb(bytes, st);
+    } else if (op === 0x1c) {
+      st.pos += _readUleb(bytes, st);
+    } else if (op === 0x3f || op === 0x40) {
+      st.pos += 1;
+    } else if (op >= 0x28 && op <= 0x3e) {
+      _readUleb(bytes, st);
+      _readUleb(bytes, st);
+    } else if (op === 0x41) {
+      _readSleb(bytes, st);
+    } else if (op === 0x42) {
+      _readSleb(bytes, st);
+    } else if (op === 0x43) {
+      st.pos += 4;
+    } else if (op === 0x44) {
+      st.pos += 8;
+    } else if (op === 0xfc) {
+      const sub = _readUleb(bytes, st);
+      if (sub === 8 || sub === 10 || sub === 12 || sub === 14) {
+        _readUleb(bytes, st);
+        _readUleb(bytes, st);
+      } else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) {
+        _readUleb(bytes, st);
+      }
+    }
+  }
+  return false;
+}
+
+function inspectWasmBytes(wasmBuf) {
+  const bytes = wasmBuf instanceof Uint8Array ? wasmBuf : new Uint8Array(wasmBuf);
+  if (bytes.length < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+    throw new Error("Invalid WASM binary: missing magic header");
+  }
+  const st = { pos: 8 };
+  let imports = 0;
+  const exports = [];
+  let hasSimd128 = false;
+  while (st.pos < bytes.length) {
+    const secId = bytes[st.pos++];
+    const secSize = _readUleb(bytes, st);
+    const secEnd = st.pos + secSize;
+    if (secId === 2) {
+      imports += _readUleb(bytes, { pos: st.pos });
+    } else if (secId === 7) {
+      const es = { pos: st.pos };
+      const cnt = _readUleb(bytes, es);
+      for (let i = 0; i < cnt; i++) {
+        const nlen = _readUleb(bytes, es);
+        let name = "";
+        for (let k = 0; k < nlen; k++) name += String.fromCharCode(bytes[es.pos + k]);
+        es.pos += nlen + 1;
+        _readUleb(bytes, es);
+        exports.push(name);
+      }
+    } else if (secId === 10) {
+      const cs = { pos: st.pos };
+      const nBodies = _readUleb(bytes, cs);
+      for (let i = 0; i < nBodies; i++) {
+        const bodySz = _readUleb(bytes, cs);
+        const bodyEnd = cs.pos + bodySz;
+        if (!hasSimd128 && _scanCodeForSimd128(bytes, cs.pos, bodyEnd)) {
+          hasSimd128 = true;
+        }
+        cs.pos = bodyEnd;
+      }
+    }
+    st.pos = secEnd;
+  }
+  return { bytes: bytes.length, imports, exports, has_simd128: hasSimd128 };
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON parser preserving raw numeric tokens (matching receipt verifier)
+// ---------------------------------------------------------------------------
+
+const _NUM_TAG = Symbol("XenoJsonNumber");
+
+function _isJsonNum(v) {
+  return v !== null && typeof v === "object" && v[_NUM_TAG] === true;
+}
+
+function _numValue(v) {
+  return _isJsonNum(v) ? v.value : v;
+}
+
+function _isJsonInt(v) {
+  if (_isJsonNum(v)) {
+    return (
+      !v.raw.includes(".") &&
+      !v.raw.includes("e") &&
+      !v.raw.includes("E") &&
+      Number.isSafeInteger(v.value)
+    );
+  }
+  return typeof v === "number" && Number.isSafeInteger(v);
+}
+
+function _isFiniteReal(v) {
+  const n = _numValue(v);
+  return typeof n === "number" && Number.isFinite(n);
+}
+
+function _normalizeZero(n) {
+  return n === 0 ? 0 : n;
+}
+
+function parseJsonPreservingNumbers(rawText) {
+  if (typeof rawText !== "string") {
+    throw new Error("JSON input must be a string");
+  }
+  let pos = 0;
+  const len = rawText.length;
+
+  function skipWs() {
+    while (pos < len) {
+      const c = rawText.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos++;
+      else break;
+    }
+  }
+
+  function parseString() {
+    if (rawText.charCodeAt(pos) !== 0x22) throw new Error("Expected '\"' at offset " + pos);
+    const start = pos;
+    pos++;
+    while (pos < len) {
+      const c = rawText.charCodeAt(pos);
+      if (c === 0x22) {
+        pos++;
+        return JSON.parse(rawText.slice(start, pos));
+      }
+      if (c === 0x5c) pos += 2;
+      else if (c < 0x20) throw new Error("Unescaped control character in JSON string");
+      else pos++;
+    }
+    throw new Error("Unterminated JSON string");
+  }
+
+  function parseNumber() {
+    const start = pos;
+    if (rawText[pos] === "-") pos++;
+    if (pos >= len) throw new Error("Unexpected end of number");
+    if (rawText[pos] === "0") {
+      pos++;
+      if (pos < len && rawText[pos] >= "0" && rawText[pos] <= "9") {
+        throw new Error("Leading zero in JSON number");
+      }
+    } else if (rawText[pos] >= "1" && rawText[pos] <= "9") {
+      while (pos < len && rawText[pos] >= "0" && rawText[pos] <= "9") pos++;
+    } else {
+      throw new Error("Invalid JSON number");
+    }
+    if (pos < len && rawText[pos] === ".") {
+      pos++;
+      if (pos >= len || rawText[pos] < "0" || rawText[pos] > "9") {
+        throw new Error("Invalid fractional part in JSON number");
+      }
+      while (pos < len && rawText[pos] >= "0" && rawText[pos] <= "9") pos++;
+    }
+    if (pos < len && (rawText[pos] === "e" || rawText[pos] === "E")) {
+      pos++;
+      if (pos < len && (rawText[pos] === "+" || rawText[pos] === "-")) pos++;
+      if (pos >= len || rawText[pos] < "0" || rawText[pos] > "9") {
+        throw new Error("Invalid exponent in JSON number");
+      }
+      while (pos < len && rawText[pos] >= "0" && rawText[pos] <= "9") pos++;
+    }
+    const raw = rawText.slice(start, pos);
+    const value = Number(raw);
+    if (!Number.isFinite(value)) throw new Error("Non-finite JSON number: " + raw);
+    return { [_NUM_TAG]: true, raw, value };
+  }
+
+  function parseValue() {
+    skipWs();
+    if (pos >= len) throw new Error("Unexpected end of JSON input");
+    const ch = rawText[pos];
+    if (ch === "{") {
+      pos++;
+      const obj = Object.create(null);
+      const seen = new Set();
+      skipWs();
+      if (rawText[pos] === "}") {
+        pos++;
+        return obj;
+      }
+      while (true) {
+        skipWs();
+        const key = parseString();
+        if (seen.has(key)) throw new Error("Duplicate JSON object key: " + JSON.stringify(key));
+        seen.add(key);
+        skipWs();
+        if (rawText[pos] !== ":") throw new Error("Expected ':' after key");
+        pos++;
+        obj[key] = parseValue();
+        skipWs();
+        if (rawText[pos] === "}") {
+          pos++;
+          return obj;
+        }
+        if (rawText[pos] !== ",") throw new Error("Expected ',' or '}'");
+        pos++;
+      }
+    }
+    if (ch === "[") {
+      pos++;
+      const arr = [];
+      skipWs();
+      if (rawText[pos] === "]") {
+        pos++;
+        return arr;
+      }
+      while (true) {
+        arr.push(parseValue());
+        skipWs();
+        if (rawText[pos] === "]") {
+          pos++;
+          return arr;
+        }
+        if (rawText[pos] !== ",") throw new Error("Expected ',' or ']'");
+        pos++;
+      }
+    }
+    if (ch === '"') return parseString();
+    if (ch === "t" && rawText.startsWith("true", pos)) { pos += 4; return true; }
+    if (ch === "f" && rawText.startsWith("false", pos)) { pos += 5; return false; }
+    if (ch === "n" && rawText.startsWith("null", pos)) { pos += 4; return null; }
+    if (ch === "-" || (ch >= "0" && ch <= "9")) return parseNumber();
+    throw new Error("Unexpected token '" + ch + "' at offset " + pos);
+  }
+
+  const root = parseValue();
+  skipWs();
+  if (pos !== len) throw new Error("Trailing data in JSON at offset " + pos);
+  return root;
+}
+
+function _compareCodePoints(a, b) {
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length && ib < b.length) {
+    const ca = a.codePointAt(ia);
+    const cb = b.codePointAt(ib);
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    ia += ca > 0xffff ? 2 : 1;
+    ib += cb > 0xffff ? 2 : 1;
+  }
+  if (ia < a.length) return 1;
+  if (ib < b.length) return -1;
+  return 0;
+}
+
+function _pyQuoteString(str) {
+  let out = '"';
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code === 0x22) out += '\\"';
+    else if (code === 0x5c) out += "\\\\";
+    else if (code === 0x08) out += "\\b";
+    else if (code === 0x0c) out += "\\f";
+    else if (code === 0x0a) out += "\\n";
+    else if (code === 0x0d) out += "\\r";
+    else if (code === 0x09) out += "\\t";
+    else if (code < 0x20 || code >= 0x80) out += "\\u" + code.toString(16).padStart(4, "0");
+    else out += str[i];
+  }
+  return out + '"';
+}
+
+function _formatJsNumberForPython(n) {
+  if (!Number.isFinite(n)) throw new Error("Out of range float values are not JSON compliant");
+  if (Object.is(n, -0)) return "0";
+  return String(n);
+}
+
+function canonicalJson(obj) {
+  if (obj === null) return "null";
+  if (obj === true) return "true";
+  if (obj === false) return "false";
+  if (typeof obj === "string") return _pyQuoteString(obj);
+  if (typeof obj === "number") return _formatJsNumberForPython(obj);
+  if (typeof obj === "bigint") return obj.toString(10);
+  if (_isJsonNum(obj)) {
+    if (!Number.isFinite(obj.value)) throw new Error("Out of range float values are not JSON compliant");
+    return obj.raw;
+  }
+  if (Array.isArray(obj)) {
+    let out = "[";
+    for (let i = 0; i < obj.length; i++) {
+      if (i > 0) out += ",";
+      out += canonicalJson(obj[i]);
+    }
+    return out + "]";
+  }
+  if (typeof obj === "object") {
+    const keys = Object.keys(obj).sort(_compareCodePoints);
+    let out = "{";
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (i > 0) out += ",";
+      out += _pyQuoteString(k) + ":" + canonicalJson(obj[k]);
+    }
+    return out + "}";
+  }
+  throw new Error("Unsupported value type in canonicalJson: " + typeof obj);
+}
+
+function canonicalJsonText(rawText) {
+  return canonicalJson(parseJsonPreservingNumbers(rawText));
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS FIPS 180-4 SHA-256
+// ---------------------------------------------------------------------------
+
+const _H256 = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+
+const _K256 = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function _rotr32(x, n) {
+  return ((x >>> n) | (x << (32 - n))) >>> 0;
+}
+
+function sha256Hex(input) {
+  const msg = input instanceof Uint8Array ? input : utf8Encode(String(input));
+  const msgLen = msg.length;
+  const bitLen = BigInt(msgLen) * 8n;
+  const padLen = ((msgLen + 9 + 63) & ~63);
+  const buf = new Uint8Array(padLen);
+  buf.set(msg, 0);
+  buf[msgLen] = 0x80;
+  for (let i = 0; i < 8; i++) {
+    buf[padLen - 1 - i] = Number((bitLen >> BigInt(i * 8)) & 0xffn);
+  }
+  let h0 = _H256[0], h1 = _H256[1], h2 = _H256[2], h3 = _H256[3];
+  let h4 = _H256[4], h5 = _H256[5], h6 = _H256[6], h7 = _H256[7];
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      w[i] = ((buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (_rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (_rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = (_rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)) >>> 0;
+      const ch = ((e & f) ^ ((~e) & g)) >>> 0;
+      const temp1 = (h + S1 + ch + _K256[i] + w[i]) >>> 0;
+      const S0 = (_rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => x.toString(16).padStart(8, "0")).join("");
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS FIPS 180-4 SHA-512 (BigInt)
+// ---------------------------------------------------------------------------
+
+const _M64 = 0xffffffffffffffffn;
+const _H512 = [
+  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+];
+const _K512 = [
+  0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+  0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+  0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+  0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+  0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+  0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+  0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+  0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+  0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+  0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+  0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+  0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+  0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+  0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+  0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+  0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+  0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+  0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+  0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+  0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
+];
+
+function _rotr64(x, n) {
+  return ((x >> n) | (x << (64n - n))) & _M64;
+}
+
+function sha512Bytes(input) {
+  const msg = input instanceof Uint8Array ? input : utf8Encode(String(input));
+  const msgLen = msg.length;
+  const bitLen = BigInt(msgLen) * 8n;
+  const padLen = ((msgLen + 17 + 127) & ~127);
+  const buf = new Uint8Array(padLen);
+  buf.set(msg, 0);
+  buf[msgLen] = 0x80;
+  for (let i = 0; i < 16; i++) {
+    buf[padLen - 1 - i] = Number((bitLen >> BigInt(i * 8)) & 0xffn);
+  }
+  let h0 = _H512[0], h1 = _H512[1], h2 = _H512[2], h3 = _H512[3];
+  let h4 = _H512[4], h5 = _H512[5], h6 = _H512[6], h7 = _H512[7];
+  const w = new Array(80);
+  for (let off = 0; off < padLen; off += 128) {
+    for (let i = 0; i < 16; i++) {
+      let v = 0n;
+      const j = off + i * 8;
+      for (let b = 0; b < 8; b++) v = (v << 8n) | BigInt(buf[j + b]);
+      w[i] = v;
+    }
+    for (let i = 16; i < 80; i++) {
+      const x15 = w[i - 15];
+      const x2 = w[i - 2];
+      const s0 = _rotr64(x15, 1n) ^ _rotr64(x15, 8n) ^ (x15 >> 7n);
+      const s1 = _rotr64(x2, 19n) ^ _rotr64(x2, 61n) ^ (x2 >> 6n);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & _M64;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 80; i++) {
+      const S1 = _rotr64(e, 14n) ^ _rotr64(e, 18n) ^ _rotr64(e, 41n);
+      const ch = (e & f) ^ ((~e & _M64) & g);
+      const temp1 = (h + S1 + ch + _K512[i] + w[i]) & _M64;
+      const S0 = _rotr64(a, 28n) ^ _rotr64(a, 34n) ^ _rotr64(a, 39n);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) & _M64;
+      h = g; g = f; f = e; e = (d + temp1) & _M64;
+      d = c; c = b; b = a; a = (temp1 + temp2) & _M64;
+    }
+    h0 = (h0 + a) & _M64; h1 = (h1 + b) & _M64; h2 = (h2 + c) & _M64; h3 = (h3 + d) & _M64;
+    h4 = (h4 + e) & _M64; h5 = (h5 + f) & _M64; h6 = (h6 + g) & _M64; h7 = (h7 + h) & _M64;
+  }
+  const out = new Uint8Array(64);
+  const words = [h0, h1, h2, h3, h4, h5, h6, h7];
+  for (let i = 0; i < 8; i++) {
+    let v = words[i];
+    for (let b = 7; b >= 0; b--) {
+      out[i * 8 + b] = Number(v & 0xffn);
+      v >>= 8n;
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS RFC 8032 Ed25519 Signer & Verifier (matching xlc_core/ed25519.py)
+// ---------------------------------------------------------------------------
+
+const _ED_Q = (1n << 255n) - 19n;
+const _ED_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+
+function _mod(a, m) {
+  const r = a % m;
+  return r < 0n ? r + m : r;
+}
+
+function _modPow(base, exp, mod) {
+  let result = 1n;
+  let b = _mod(base, mod);
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % mod;
+    b = (b * b) % mod;
+    e >>= 1n;
+  }
+  return result;
+}
+
+function _edInv(x) {
+  return _modPow(x, _ED_Q - 2n, _ED_Q);
+}
+
+const _ED_D = _mod(-121665n * _edInv(121666n), _ED_Q);
+const _ED_I = _modPow(2n, (_ED_Q - 1n) / 4n, _ED_Q);
+
+function _edXRecover(y) {
+  const yy = _mod(y * y, _ED_Q);
+  const xx = _mod((yy - 1n) * _edInv(_ED_D * yy + 1n), _ED_Q);
+  let x = _modPow(xx, (_ED_Q + 3n) / 8n, _ED_Q);
+  if (_mod(x * x - xx, _ED_Q) !== 0n) x = _mod(x * _ED_I, _ED_Q);
+  if ((x & 1n) !== 0n) x = _ED_Q - x;
+  return x;
+}
+
+const _ED_BY = _mod(4n * _edInv(5n), _ED_Q);
+const _ED_BX = _edXRecover(_ED_BY);
+const _ED_BASE_EXT = [_ED_BX, _ED_BY, 1n, _mod(_ED_BX * _ED_BY, _ED_Q)];
+const _ED_NEUTRAL_EXT = [0n, 1n, 1n, 0n];
+
+function _edwardsAdd(p, q) {
+  const [x1, y1, z1, t1] = p;
+  const [x2, y2, z2, t2] = q;
+  const a = _mod((y1 - x1) * (y2 - x2), _ED_Q);
+  const b = _mod((y1 + x1) * (y2 + x2), _ED_Q);
+  const c = _mod(t1 * 2n * _ED_D * t2, _ED_Q);
+  const d = _mod(z1 * 2n * z2, _ED_Q);
+  const e = _mod(b - a, _ED_Q);
+  const f = _mod(d - c, _ED_Q);
+  const g = _mod(d + c, _ED_Q);
+  const h = _mod(b + a, _ED_Q);
+  return [_mod(e * f, _ED_Q), _mod(g * h, _ED_Q), _mod(f * g, _ED_Q), _mod(e * h, _ED_Q)];
+}
+
+function _edScalarMult(p, e) {
+  let res = _ED_NEUTRAL_EXT;
+  let cur = p;
+  let k = e;
+  while (k > 0n) {
+    if (k & 1n) res = _edwardsAdd(res, cur);
+    cur = _edwardsAdd(cur, cur);
+    k >>= 1n;
+  }
+  return res;
+}
+
+function _bytesToBigIntLE(bytes) {
+  let val = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    val = (val << 8n) | BigInt(bytes[i]);
+  }
+  return val;
+}
+
+function _bigIntToBytesLE(val, len) {
+  const out = new Uint8Array(len);
+  let v = val;
+  for (let i = 0; i < len; i++) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+function _edEncodePoint(p) {
+  const [x, y, z] = p;
+  const zi = _edInv(z);
+  const xp = _mod(x * zi, _ED_Q);
+  const yp = _mod(y * zi, _ED_Q);
+  return _bigIntToBytesLE(yp | ((xp & 1n) << 255n), 32);
+}
+
+function _edDecodePoint(bytes) {
+  if (bytes.length !== 32) return null;
+  const val = _bytesToBigIntLE(bytes);
+  const y = val & ((1n << 255n) - 1n);
+  if (y >= _ED_Q) return null;
+  const xSign = (val >> 255n) & 1n;
+  const yy = _mod(y * y, _ED_Q);
+  const x2 = _mod((yy - 1n) * _edInv(_ED_D * yy + 1n), _ED_Q);
+  if (x2 === 0n) {
+    if (xSign !== 0n) return null;
+    return [0n, y, 1n, 0n];
+  }
+  let x = _modPow(x2, (_ED_Q + 3n) / 8n, _ED_Q);
+  if (_mod(x * x - x2, _ED_Q) !== 0n) x = _mod(x * _ED_I, _ED_Q);
+  if (_mod(x * x - x2, _ED_Q) !== 0n) return null;
+  if ((x & 1n) !== xSign) x = _ED_Q - x;
+  return [x, y, 1n, _mod(x * y, _ED_Q)];
+}
+
+function _bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function _clampScalar(low32) {
+  const a = new Uint8Array(low32);
+  a[0] &= 248;
+  a[31] &= 127;
+  a[31] |= 64;
+  return _bytesToBigIntLE(a);
+}
+
+function ed25519PublicKeyFromSeed(seedBytes) {
+  if (!(seedBytes instanceof Uint8Array) || seedBytes.length !== 32) {
+    throw new Error("Ed25519 seed must be 32 bytes");
+  }
+  const h = sha512Bytes(seedBytes);
+  const a = _clampScalar(h.subarray(0, 32));
+  return _edEncodePoint(_edScalarMult(_ED_BASE_EXT, a));
+}
+
+function ed25519Sign(seedBytes, msgBytes) {
+  if (!(seedBytes instanceof Uint8Array) || seedBytes.length !== 32) {
+    throw new Error("Ed25519 seed must be 32 bytes");
+  }
+  if (!(msgBytes instanceof Uint8Array)) {
+    throw new Error("Ed25519 message must be Uint8Array");
+  }
+  const h = sha512Bytes(seedBytes);
+  const a = _clampScalar(h.subarray(0, 32));
+  const prefix = h.subarray(32, 64);
+  const pub = _edEncodePoint(_edScalarMult(_ED_BASE_EXT, a));
+
+  const rInput = new Uint8Array(32 + msgBytes.length);
+  rInput.set(prefix, 0);
+  rInput.set(msgBytes, 32);
+  const r = _mod(_bytesToBigIntLE(sha512Bytes(rInput)), _ED_L);
+  const rBytes = _edEncodePoint(_edScalarMult(_ED_BASE_EXT, r));
+
+  const kInput = new Uint8Array(64 + msgBytes.length);
+  kInput.set(rBytes, 0);
+  kInput.set(pub, 32);
+  kInput.set(msgBytes, 64);
+  const k = _mod(_bytesToBigIntLE(sha512Bytes(kInput)), _ED_L);
+  const s = _mod(r + k * a, _ED_L);
+
+  const sig = new Uint8Array(64);
+  sig.set(rBytes, 0);
+  sig.set(_bigIntToBytesLE(s, 32), 32);
+  return { publicKey: pub, signature: sig };
+}
+
+function ed25519Verify(pubHex, msgBytes, sigHex) {
+  if (!_isHexString(pubHex, 64) || !_isHexString(sigHex, 128)) return false;
+  if (!(msgBytes instanceof Uint8Array)) return false;
+  try {
+    const pub = hexToBytes(pubHex);
+    const sig = hexToBytes(sigHex);
+    const aPt = _edDecodePoint(pub);
+    const rBytes = sig.subarray(0, 32);
+    const rPt = _edDecodePoint(rBytes);
+    if (aPt === null || rPt === null) return false;
+    const s = _bytesToBigIntLE(sig.subarray(32, 64));
+    if (s >= _ED_L) return false;
+    const hInput = new Uint8Array(64 + msgBytes.length);
+    hInput.set(rBytes, 0);
+    hInput.set(pub, 32);
+    hInput.set(msgBytes, 64);
+    const k = _mod(_bytesToBigIntLE(sha512Bytes(hInput)), _ED_L);
+    const lhs = _edScalarMult(_ED_BASE_EXT, s);
+    const rhs = _edwardsAdd(rPt, _edScalarMult(aPt, k));
+    return _bytesEqual(_edEncodePoint(lhs), _edEncodePoint(rhs));
+  } catch (_err) {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CSV parser (matching xlc_core/csv_vertical.py)
+// ---------------------------------------------------------------------------
+
+function _parseCsvRows(text) {
+  const src = text.startsWith("\ufeff") ? text.slice(1) : text;
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let inQuotes = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && src[i + 1] === "\n") i++;
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+  if (inQuotes) throw new Error("Unterminated quoted field in CSV input");
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function _parseFiniteFloat(raw, fieldName, rowNum) {
+  const text = String(raw).trim();
+  if (!text) throw new Error("Row " + rowNum + ": " + fieldName + " cannot be empty");
+  const val = Number(text);
+  if (!Number.isFinite(val)) {
+    throw new Error("Row " + rowNum + ": invalid finite float for " + fieldName + ": " + JSON.stringify(text));
+  }
+  return _normalizeZero(val);
+}
+
+function _splitTokens(raw) {
+  if (!raw) return [];
+  return raw.split(";").map((t) => t.trim()).filter((t) => t.length > 0);
+}
+
+function _dedupUndirectedPairs(rawPairs, ids, idToIdx, fieldName) {
+  const seen = new Map();
+  for (const [rowNum, srcId, dstId] of rawPairs) {
+    if (!idToIdx.has(dstId)) {
+      throw new Error("Row " + rowNum + ": unknown " + fieldName + " id " + JSON.stringify(dstId) + " referenced by " + JSON.stringify(srcId));
+    }
+    const u = idToIdx.get(srcId);
+    const v = idToIdx.get(dstId);
+    if (u === v) {
+      throw new Error("Row " + rowNum + ": self-loop in " + fieldName + " for id " + JSON.stringify(srcId));
+    }
+    const a = u < v ? u : v;
+    const b = u < v ? v : u;
+    seen.set(a + ":" + b, [a, b]);
+  }
+  return Array.from(seen.values())
+    .sort((p, q) => p[0] - q[0] || p[1] - q[1])
+    .map(([u, v]) => [ids[u], ids[v]]);
+}
+
+function _dedupFatiguePairs(rawTokens, ids, idToIdx) {
+  const edges = new Map();
+  for (const [rowNum, srcId, token] of rawTokens) {
+    let dstId;
+    let weight;
+    if (idToIdx.has(token)) {
+      dstId = token;
+      weight = 1.0;
+    } else if (token.includes(":")) {
+      const idx = token.lastIndexOf(":");
+      dstId = token.slice(0, idx).trim();
+      const weightPart = token.slice(idx + 1);
+      if (!idToIdx.has(dstId)) {
+        throw new Error("Row " + rowNum + ": unknown fatigue id " + JSON.stringify(dstId) + " referenced by " + JSON.stringify(srcId));
+      }
+      weight = _parseFiniteFloat(weightPart, "fatigue[" + srcId + "->" + dstId + "]", rowNum);
+    } else {
+      throw new Error("Row " + rowNum + ": unknown fatigue id " + JSON.stringify(token) + " referenced by " + JSON.stringify(srcId));
+    }
+    const u = idToIdx.get(srcId);
+    const v = idToIdx.get(dstId);
+    if (u === v) {
+      throw new Error("Row " + rowNum + ": self-loop in fatigue for id " + JSON.stringify(srcId));
+    }
+    const a = u < v ? u : v;
+    const b = u < v ? v : u;
+    const key = a + ":" + b;
+    if (edges.has(key)) {
+      const prev = edges.get(key).w;
+      if (Math.abs(prev - weight) > Math.max(1e-12 * Math.max(Math.abs(prev), Math.abs(weight)), 1e-12)) {
+        throw new Error("Row " + rowNum + ": conflicting symmetric fatigue weight for (" + ids[a] + ", " + ids[b] + "): " + prev + " vs " + weight);
+      }
+      continue;
+    }
+    edges.set(key, { u: a, v: b, w: weight });
+  }
+  return Array.from(edges.values())
+    .sort((p, q) => p.u - q.u || p.v - q.v)
+    .map(({ u, v, w }) => [ids[u], ids[v], w]);
+}
+
+function loadCsvVertical(domain, csvText, opts = {}) {
+  if (!_VALID_DOMAINS.has(domain)) {
+    throw new Error("Unsupported vertical domain " + JSON.stringify(domain));
+  }
+  const targetK = opts.target_k === undefined ? null : opts.target_k;
+  const maxPerSector = opts.max_per_sector === undefined ? null : opts.max_per_sector;
+  const riskWeight = opts.risk_weight === undefined ? 1.0 : opts.risk_weight;
+  const fatigueWeight = opts.fatigue_weight === undefined ? 1.0 : opts.fatigue_weight;
+
+  if (domain !== "portfolio" && maxPerSector !== null) {
+    throw new Error("max_per_sector is only supported for domain='portfolio'");
+  }
+  const spec = _DOMAIN_SPECS[domain];
+  const rawRows = _parseCsvRows(String(csvText || ""));
+  let header = null;
+  let headerRowNum = 0;
+  const rowsWithNum = [];
+
+  for (let i = 0; i < rawRows.length; i++) {
+    const rawRow = rawRows[i];
+    const rowNum = i + 1;
+    if (!rawRow.length || rawRow.every((c) => !c.trim())) continue;
+    if (header === null) {
+      const cleaned = rawRow.map((c) => c.trim());
+      if (cleaned.some((c) => !c)) throw new Error("Row " + rowNum + ": empty column name in CSV header");
+      const seen = new Set();
+      for (const col of cleaned) {
+        if (seen.has(col)) throw new Error("Row " + rowNum + ": duplicate CSV header column: " + col);
+        seen.add(col);
+      }
+      const missing = spec.required.filter((req) => !seen.has(req));
+      if (missing.length > 0) {
+        throw new Error("Missing required CSV columns for '" + domain + "': " + missing.join(", "));
+      }
+      header = cleaned;
+      headerRowNum = rowNum;
+    } else {
+      if (rawRow.length > header.length) {
+        throw new Error("Row " + rowNum + ": expected at most " + header.length + " columns (header at row " + headerRowNum + "), got " + rawRow.length);
+      }
+      rowsWithNum.push([rowNum, rawRow]);
+    }
+  }
+
+  if (header === null) throw new Error("CSV input is empty (missing header row)");
+  if (rowsWithNum.length === 0) throw new Error("CSV input contains no data rows");
+
+  const colIdx = new Map();
+  header.forEach((name, idx) => colIdx.set(name, idx));
+  function cell(row, col) {
+    if (!colIdx.has(col)) return "";
+    const idx = colIdx.get(col);
+    return idx >= row.length ? "" : row[idx].trim();
+  }
+
+  const items = [];
+  const ids = [];
+  const idToIdx = new Map();
+  const riskDiag = [];
+  const rawConflicts = [];
+  const rawFatigue = [];
+
+  for (const [rowNum, rawRow] of rowsWithNum) {
+    const itemId = cell(rawRow, "id");
+    if (!itemId) throw new Error("Row " + rowNum + ": id cannot be empty");
+    if (idToIdx.has(itemId)) throw new Error("Row " + rowNum + ": duplicate id " + JSON.stringify(itemId));
+    const val = _parseFiniteFloat(cell(rawRow, spec.valueCol), spec.valueCol, rowNum);
+    const item = { id: itemId };
+    item[spec.valueCol] = val;
+    idToIdx.set(itemId, ids.length);
+    ids.push(itemId);
+
+    if (domain === "portfolio") {
+      const sector = cell(rawRow, "sector");
+      if (sector) item.sector = sector;
+      const rdRaw = cell(rawRow, "risk_diag");
+      riskDiag.push(rdRaw ? _parseFiniteFloat(rdRaw, "risk_diag", rowNum) : 0.0);
+      for (const tok of _splitTokens(cell(rawRow, "conflicts"))) {
+        rawConflicts.push([rowNum, itemId, tok]);
+      }
+    } else if (domain === "placement") {
+      for (const tok of _splitTokens(cell(rawRow, "anti_affinity"))) {
+        rawConflicts.push([rowNum, itemId, tok]);
+      }
+    } else {
+      for (const tok of _splitTokens(cell(rawRow, "conflicts"))) {
+        rawConflicts.push([rowNum, itemId, tok]);
+      }
+      for (const tok of _splitTokens(cell(rawRow, "fatigue"))) {
+        rawFatigue.push([rowNum, itemId, tok]);
+      }
+    }
+    items.push(item);
+  }
+
+  const n = ids.length;
+  if (n > 32) {
+    throw new Error("In-browser WASM exact B&B supports n <= 32, got " + n);
+  }
+
+  if (domain === "portfolio") {
+    const riskMatrix = Array.from({ length: n }, (_, i) =>
+      Array.from({ length: n }, (__, j) => (i === j ? riskDiag[i] : 0.0))
+    );
+    return {
+      assets: items,
+      target_k: targetK,
+      risk_matrix: riskMatrix,
+      conflict_pairs: _dedupUndirectedPairs(rawConflicts, ids, idToIdx, "conflicts"),
+      max_per_sector: maxPerSector,
+      risk_weight: riskWeight,
+    };
+  }
+  if (domain === "placement") {
+    return {
+      jobs: items,
+      target_k: targetK,
+      anti_affinity_pairs: _dedupUndirectedPairs(rawConflicts, ids, idToIdx, "anti_affinity"),
+    };
+  }
+  return {
+    shifts: items,
+    target_k: targetK,
+    conflict_pairs: _dedupUndirectedPairs(rawConflicts, ids, idToIdx, "conflicts"),
+    fatigue_pairs: _dedupFatiguePairs(rawFatigue, ids, idToIdx),
+    fatigue_weight: fatigueWeight,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Exact QUBO builder, Ising conversion, audit & greedy baseline
+// (matching xlc_core/verticals.py verbatim)
+// ---------------------------------------------------------------------------
+
+function _evalObjectiveAndAudit(bits, ids, values, mat, weight, conflicts, targetK) {
+  const n = ids.length;
+  const selectedIdx = [];
+  const selectedIds = [];
+  for (let i = 0; i < n; i++) {
+    if (bits[i]) {
+      selectedIdx.push(i);
+      selectedIds.push(ids[i]);
+    }
+  }
+  const selectedCount = selectedIdx.length;
+  let grossReturn = 0.0;
+  for (const i of selectedIdx) grossReturn += values[i];
+  let quad = 0.0;
+  for (const i of selectedIdx) {
+    const row = mat[i];
+    for (const j of selectedIdx) quad += row[j];
+  }
+  const riskCost = _normalizeZero(weight * quad);
+  const netObjective = _normalizeZero(grossReturn - riskCost);
+  grossReturn = _normalizeZero(grossReturn);
+
+  const selectedSet = new Set(selectedIdx);
+  const violatedPairs = [];
+  for (const [u, v] of conflicts) {
+    if (selectedSet.has(u) && selectedSet.has(v)) violatedPairs.push([ids[u], ids[v]]);
+  }
+  const conflictsViolated = violatedPairs.length;
+  const cardinalityOk = targetK === null ? true : selectedCount === targetK;
+  const feasible = cardinalityOk && conflictsViolated === 0;
+  return {
+    selected_indices: selectedIdx,
+    selected_ids: selectedIds,
+    selected_count: selectedCount,
+    cardinality_ok: cardinalityOk,
+    conflicts_violated: conflictsViolated,
+    violated_pairs: violatedPairs,
+    feasible,
+    gross_return: grossReturn,
+    risk_cost: riskCost,
+    net_objective: netObjective,
+  };
+}
+
+function runGreedyBaseline(ids, values, mat, weight, conflicts, targetK) {
+  const n = ids.length;
+  const adj = Array.from({ length: n }, () => new Set());
+  for (const [u, v] of conflicts) {
+    adj[u].add(v);
+    adj[v].add(u);
+  }
+  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => {
+    if (values[b] !== values[a]) return values[b] - values[a];
+    return _compareCodePoints(ids[a], ids[b]);
+  });
+  const bits = new Array(n).fill(0);
+  const selected = [];
+  for (const i of order) {
+    if (targetK !== null && selected.length >= targetK) break;
+    if (selected.some((j) => adj[i].has(j))) continue;
+    if (targetK === null) {
+      let pairSum = 0.0;
+      for (const j of selected) pairSum += mat[i][j] + mat[j][i];
+      const marginal = values[i] - weight * (mat[i][i] + pairSum);
+      if (marginal <= 0.0) continue;
+    }
+    bits[i] = 1;
+    selected.push(i);
+  }
+  const audit = _evalObjectiveAndAudit(bits, ids, values, mat, weight, conflicts, targetK);
+  return {
+    greedy_selected_ids: audit.selected_ids,
+    greedy_selected_count: audit.selected_count,
+    greedy_conflicts_violated: audit.conflicts_violated,
+    greedy_cardinality_ok: audit.cardinality_ok,
+    greedy_feasible: audit.feasible,
+    greedy_net_objective: audit.net_objective,
+  };
+}
+
+function _computeAutoPenalty(values, mat, weight) {
+  const n = values.length;
+  let linSpan = 0.0;
+  for (let i = 0; i < n; i++) linSpan += Math.abs(-values[i] + weight * mat[i][i]);
+  let pairSpan = 0.0;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) pairSpan += Math.abs(weight * (mat[i][j] + mat[j][i]));
+  }
+  const penalty = (linSpan + pairSpan) * 1.25 + 1.0;
+  if (!Number.isFinite(penalty) || penalty <= 0.0) {
+    throw new Error("Failed to compute a finite positive auto penalty");
+  }
+  return penalty;
+}
+
+function buildQuboIsing(values, mat, weight, conflicts, targetK, penaltyOpt = null) {
+  const n = values.length;
+  const penaltyUsed = penaltyOpt === null ? _computeAutoPenalty(values, mat, weight) : penaltyOpt;
+  const qFlat = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    qFlat[i * n + i] = -values[i] + weight * mat[i][i];
+    for (let j = 0; j < n; j++) {
+      if (i !== j) qFlat[i * n + j] = weight * mat[i][j];
+    }
+  }
+  const halfPen = 0.5 * penaltyUsed;
+  for (const [u, v] of conflicts) {
+    qFlat[u * n + v] += halfPen;
+    qFlat[v * n + u] += halfPen;
+  }
+  if (targetK !== null) {
+    const diagPen = penaltyUsed * (1.0 - 2.0 * targetK);
+    for (let i = 0; i < n; i++) {
+      qFlat[i * n + i] += diagPen;
+      for (let j = 0; j < n; j++) {
+        if (i !== j) qFlat[i * n + j] += penaltyUsed;
+      }
+    }
+  }
+  const hVec = new Float64Array(n);
+  const jFlat = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    let rowSum = 0.0;
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      const jv = 0.25 * (qFlat[i * n + j] + qFlat[j * n + i]);
+      if (!Number.isFinite(jv)) throw new Error("Non-finite Ising coupling J_ij");
+      jFlat[i * n + j] = jv;
+      rowSum += jv;
+    }
+    const hi = -0.5 * qFlat[i * n + i] - rowSum;
+    if (!Number.isFinite(hi)) throw new Error("Non-finite Ising field h_i");
+    hVec[i] = hi;
+  }
+  return { hVec, jFlat, qFlat, penaltyUsed };
+}
+
+// ---------------------------------------------------------------------------
+// WASM solver wrapper (fixed 48-byte result layout from build_qubo_wasm.py)
+// ---------------------------------------------------------------------------
+
+function _readWasmResult(memoryBuffer, outPtr) {
+  const dv = new DataView(memoryBuffer, outPtr, 48);
+  return {
+    best_mask: dv.getBigUint64(0, true),
+    best_energy: dv.getFloat64(8, true),
+    best_qubo: dv.getFloat64(16, true),
+    nodes_visited: dv.getBigUint64(24, true),
+    states_pruned: dv.getBigUint64(32, true),
+    certified: dv.getInt32(40, true) !== 0,
+    rc: dv.getInt32(44, true),
+  };
+}
+
+function solveIsingWasm(exports, hArr, jFlatArr, nq, maxNodes = 50000000n) {
+  if (nq < 1 || nq > 32) throw new Error("nq must be in [1, 32], got " + nq);
+  exports.xl_qubo_wasm_reset();
+  const hPtr = exports.xl_qubo_wasm_alloc(nq * 8);
+  const jPtr = exports.xl_qubo_wasm_alloc(nq * nq * 8);
+  const outPtr = exports.xl_qubo_wasm_alloc(48);
+  if (!hPtr || !jPtr || !outPtr) throw new Error("WASM arena allocation failed");
+  new Float64Array(exports.memory.buffer, hPtr, nq).set(hArr);
+  new Float64Array(exports.memory.buffer, jPtr, nq * nq).set(jFlatArr);
+  const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const rc = exports.xl_qubo_wasm_solve_ising(hPtr, jPtr, nq, BigInt(maxNodes), outPtr);
+  const elapsedMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+  if (rc !== 0) throw new Error("xl_qubo_wasm_solve_ising failed with code " + rc);
+  const raw = _readWasmResult(exports.memory.buffer, outPtr);
+  const bits = new Array(nq);
+  for (let i = 0; i < nq; i++) bits[i] = Number((raw.best_mask >> BigInt(i)) & 1n);
+  return {
+    n: nq,
+    best_mask: raw.best_mask,
+    best_bits: bits,
+    best_energy: _normalizeZero(raw.best_energy),
+    best_qubo: _normalizeZero(raw.best_qubo),
+    nodes_visited: Number(raw.nodes_visited),
+    states_pruned: Number(raw.states_pruned),
+    certified: raw.certified,
+    elapsed_ms: _normalizeZero(Math.max(0, elapsedMs)),
+    solver: "xl_qubo_bnb_wasm",
+  };
+}
+
+function solveQuboWasm(exports, qFlatArr, nq, maxNodes = 50000000n) {
+  if (nq < 1 || nq > 32) throw new Error("nq must be in [1, 32], got " + nq);
+  exports.xl_qubo_wasm_reset();
+  const qPtr = exports.xl_qubo_wasm_alloc(nq * nq * 8);
+  const outPtr = exports.xl_qubo_wasm_alloc(48);
+  if (!qPtr || !outPtr) throw new Error("WASM arena allocation failed");
+  new Float64Array(exports.memory.buffer, qPtr, nq * nq).set(qFlatArr);
+  const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const rc = exports.xl_qubo_wasm_solve_qubo(qPtr, nq, BigInt(maxNodes), outPtr);
+  const elapsedMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+  if (rc !== 0) throw new Error("xl_qubo_wasm_solve_qubo failed with code " + rc);
+  const raw = _readWasmResult(exports.memory.buffer, outPtr);
+  const bits = new Array(nq);
+  for (let i = 0; i < nq; i++) bits[i] = Number((raw.best_mask >> BigInt(i)) & 1n);
+  return {
+    n: nq,
+    best_mask: raw.best_mask,
+    best_bits: bits,
+    best_energy: _normalizeZero(raw.best_energy),
+    best_qubo: _normalizeZero(raw.best_qubo),
+    nodes_visited: Number(raw.nodes_visited),
+    states_pruned: Number(raw.states_pruned),
+    certified: raw.certified,
+    elapsed_ms: _normalizeZero(Math.max(0, elapsedMs)),
+    solver: "xl_qubo_bnb_wasm",
+  };
+}
+
+function evalEnergyWasm(exports, hArr, jFlatArr, nq, maskBigInt) {
+  exports.xl_qubo_wasm_reset();
+  const hPtr = exports.xl_qubo_wasm_alloc(nq * 8);
+  const jPtr = exports.xl_qubo_wasm_alloc(nq * nq * 8);
+  new Float64Array(exports.memory.buffer, hPtr, nq).set(hArr);
+  new Float64Array(exports.memory.buffer, jPtr, nq * nq).set(jFlatArr);
+  return exports.xl_qubo_wasm_eval_energy(hPtr, jPtr, nq, BigInt(maskBigInt));
+}
+
+// ---------------------------------------------------------------------------
+// Full CSV -> WASM B&B -> Canonical SHA-256 -> Ed25519 Receipt Pipeline
+// ---------------------------------------------------------------------------
+
+function _sortUniqueEdges(edgeList, idToIdx) {
+  const seen = new Map();
+  for (const [a, b] of edgeList) {
+    const u = idToIdx.get(a);
+    const v = idToIdx.get(b);
+    const lo = u < v ? u : v;
+    const hi = u < v ? v : u;
+    seen.set(lo + ":" + hi, [lo, hi]);
+  }
+  return Array.from(seen.values()).sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+}
+
+function optimizeCsvVerticalWasm(exports, domain, csvText, opts = {}) {
+  const payload = loadCsvVertical(domain, csvText, opts);
+  const spec = _DOMAIN_SPECS[domain];
+  const items = payload[spec.itemsKey];
+  const n = items.length;
+  const ids = items.map((x) => x.id);
+  const values = items.map((x) => x[spec.valueCol]);
+  const idToIdx = new Map();
+  ids.forEach((id, i) => idToIdx.set(id, i));
+
+  let targetK = payload.target_k;
+  if (targetK !== null) {
+    if (!Number.isInteger(targetK) || targetK < 0 || targetK > n) {
+      throw new Error("target_k must be an integer in [0, " + n + "], got " + targetK);
+    }
+  }
+
+  let weight;
+  let mat;
+  let conflicts;
+  let sectorConflictsAdded = 0;
+  let inputPayload;
+
+  if (domain === "portfolio") {
+    weight = Number(payload.risk_weight);
+    if (!Number.isFinite(weight) || weight < 0) throw new Error("risk_weight must be finite and >= 0");
+    mat = payload.risk_matrix;
+    conflicts = _sortUniqueEdges(payload.conflict_pairs, idToIdx);
+    const mps = payload.max_per_sector;
+    if (mps !== null) {
+      if (!Number.isInteger(mps) || mps < 1) throw new Error("max_per_sector must be >= 1");
+      if (mps > 1) {
+        throw new Error("max_per_sector=" + mps + " (> 1) requires slack-bit encoding; use max_per_sector=1 or explicit conflicts");
+      }
+      const edgeSet = new Set(conflicts.map(([u, v]) => u + ":" + v));
+      const buckets = new Map();
+      items.forEach((it, idx) => {
+        if (it.sector) {
+          if (!buckets.has(it.sector)) buckets.set(it.sector, []);
+          buckets.get(it.sector).push(idx);
+        }
+      });
+      for (const members of buckets.values()) {
+        for (let a = 0; a < members.length; a++) {
+          for (let b = a + 1; b < members.length; b++) {
+            const lo = members[a] < members[b] ? members[a] : members[b];
+            const hi = members[a] < members[b] ? members[b] : members[a];
+            const key = lo + ":" + hi;
+            if (!edgeSet.has(key)) {
+              edgeSet.add(key);
+              conflicts.push([lo, hi]);
+              sectorConflictsAdded++;
+            }
+          }
+        }
+      }
+      conflicts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+    }
+    inputPayload = {
+      domain: "portfolio",
+      assets: items,
+      target_k: targetK,
+      risk_matrix: mat,
+      conflict_pairs: conflicts,
+      max_per_sector: mps,
+      risk_weight: weight,
+      penalty: null,
+    };
+  } else if (domain === "placement") {
+    weight = 1.0;
+    mat = Array.from({ length: n }, () => new Array(n).fill(0.0));
+    conflicts = _sortUniqueEdges(payload.anti_affinity_pairs, idToIdx);
+    inputPayload = {
+      domain: "placement",
+      jobs: items,
+      target_k: targetK,
+      anti_affinity_pairs: conflicts,
+      cost_matrix: mat,
+      penalty: null,
+    };
+  } else {
+    weight = Number(payload.fatigue_weight);
+    if (!Number.isFinite(weight) || weight < 0) throw new Error("fatigue_weight must be finite and >= 0");
+    conflicts = _sortUniqueEdges(payload.conflict_pairs, idToIdx);
+    mat = Array.from({ length: n }, () => new Array(n).fill(0.0));
+    for (const [a, b, fw] of payload.fatigue_pairs) {
+      const u = idToIdx.get(a);
+      const v = idToIdx.get(b);
+      const half = 0.5 * fw;
+      mat[u][v] += half;
+      mat[v][u] += half;
+    }
+    inputPayload = {
+      domain: "scheduling",
+      shifts: items,
+      target_k: targetK,
+      conflict_pairs: conflicts,
+      fatigue_matrix: mat,
+      fatigue_weight: weight,
+      penalty: null,
+    };
+  }
+
+  const maxNodes = opts.max_nodes === undefined ? 50000000n : BigInt(opts.max_nodes);
+  const qubo = buildQuboIsing(values, mat, weight, conflicts, targetK, null);
+  const wasmResult = solveIsingWasm(exports, qubo.hVec, qubo.jFlat, n, maxNodes);
+  const audit = _evalObjectiveAndAudit(wasmResult.best_bits, ids, values, mat, weight, conflicts, targetK);
+  const greedy = runGreedyBaseline(ids, values, mat, weight, conflicts, targetK);
+
+  const inputSha256 = sha256Hex(utf8Encode(canonicalJson(inputPayload)));
+  const unsigned = {
+    schema: _VERTICAL_SCHEMA,
+    domain,
+    input_sha256: inputSha256,
+    decision: {
+      selected_ids: audit.selected_ids,
+      selected_indices: audit.selected_indices,
+      selected_bits: wasmResult.best_bits,
+    },
+    audit: {
+      cardinality_ok: audit.cardinality_ok,
+      selected_count: audit.selected_count,
+      target_k: targetK,
+      conflicts_violated: audit.conflicts_violated,
+      violated_pairs: audit.violated_pairs,
+      feasible: audit.feasible,
+      gross_return: audit.gross_return,
+      risk_cost: audit.risk_cost,
+      net_objective: audit.net_objective,
+      penalty_used: qubo.penaltyUsed,
+      weight_used: weight,
+      sector_conflicts_added: sectorConflictsAdded,
+      num_items: n,
+      num_conflicts: conflicts.length,
+    },
+    baseline_greedy: greedy,
+    solver: {
+      name: wasmResult.solver,
+      n: wasmResult.n,
+      certified: wasmResult.certified,
+      decomp: false,
+      num_components: 1,
+      max_component_size: wasmResult.n,
+      nodes_visited: wasmResult.nodes_visited,
+      states_pruned: wasmResult.states_pruned,
+      lns_sweeps_done: 0,
+      best_energy: wasmResult.best_energy,
+      elapsed_ms: wasmResult.elapsed_ms,
+    },
+    certified: wasmResult.certified,
+  };
+
+  const decisionSha256 = sha256Hex(utf8Encode(canonicalJson(unsigned)));
+  const receipt = Object.assign({}, unsigned, { decision_sha256: decisionSha256 });
+
+  if (opts.sign_seed_hex !== null && opts.sign_seed_hex !== undefined) {
+    if (!_isHexString(opts.sign_seed_hex, 64)) {
+      throw new Error("sign_seed_hex must be exactly 64 hexadecimal characters (32 bytes)");
+    }
+    const seedBytes = hexToBytes(opts.sign_seed_hex);
+    const sigRes = ed25519Sign(seedBytes, hexToBytes(decisionSha256));
+    receipt.signature = {
+      alg: "ed25519",
+      public_key_hex: bytesToHex(sigRes.publicKey),
+      signature_hex: bytesToHex(sigRes.signature),
+    };
+  }
+
+  const receiptJson = canonicalJson(receipt);
+  return { receipt, receiptJson, wasmResult, greedy, audit };
+}
+
+// ---------------------------------------------------------------------------
+// Offline Receipt Verifier (matching xeno_receipt_verifier.html & verticals.py)
+// ---------------------------------------------------------------------------
+
+function _isPlainObj(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v) && !_isJsonNum(v);
+}
+
+function _isClose(a, b, relTol = 1e-9, absTol = 1e-9) {
+  return Math.abs(a - b) <= Math.max(relTol * Math.max(Math.abs(a), Math.abs(b)), absTol);
+}
+
+function _verifySignature(receipt, digestHex, errors) {
+  if (!Object.prototype.hasOwnProperty.call(receipt, "signature")) return null;
+  const sigObj = receipt.signature;
+  if (!_isPlainObj(sigObj)) { errors.push("signature must be a dict"); return false; }
+  if (sigObj.alg !== "ed25519") { errors.push("unsupported signature alg"); return false; }
+  if (!_isHexString(sigObj.public_key_hex, 64)) { errors.push("signature.public_key_hex must be 64 hex chars"); return false; }
+  if (!_isHexString(sigObj.signature_hex, 128)) { errors.push("signature.signature_hex must be 128 hex chars"); return false; }
+  if (!_isHexString(digestHex, 64)) { errors.push("cannot verify signature without valid 64-hex digest"); return false; }
+  const ok = ed25519Verify(sigObj.public_key_hex, hexToBytes(digestHex), sigObj.signature_hex);
+  if (!ok) errors.push("ed25519 signature verification failed");
+  return ok;
+}
+
+function _checkVerticalConsistency(receipt, errors) {
+  if (!_VALID_DOMAINS.has(receipt.domain)) errors.push("invalid domain");
+  if (!_isHexString(receipt.input_sha256, 64)) errors.push("input_sha256 must be 64 hex chars");
+  const { decision, audit, baseline_greedy: greedy, solver } = receipt;
+  if (!_isPlainObj(decision) || !_isPlainObj(audit) || !_isPlainObj(greedy) || !_isPlainObj(solver)) {
+    errors.push("missing required receipt section");
+    return;
+  }
+  const selectedIds = decision.selected_ids;
+  const selectedIndices = decision.selected_indices;
+  const selectedBits = decision.selected_bits;
+  if (!Array.isArray(selectedIds) || !selectedIds.every((s) => typeof s === "string" && s.length > 0)) {
+    errors.push("decision.selected_ids must be non-empty strings");
+    return;
+  }
+  if (new Set(selectedIds).size !== selectedIds.length) errors.push("duplicate selected_ids");
+  if (!Array.isArray(selectedIndices) || !selectedIndices.every((i) => _isJsonInt(i) && _numValue(i) >= 0)) {
+    errors.push("decision.selected_indices must be non-negative ints");
+    return;
+  }
+  if (!Array.isArray(selectedBits) || !selectedBits.every((b) => _isJsonInt(b) && (_numValue(b) === 0 || _numValue(b) === 1))) {
+    errors.push("decision.selected_bits must be 0/1 ints");
+    return;
+  }
+  const idxNums = selectedIndices.map(_numValue);
+  const expectedIdx = [];
+  for (let i = 0; i < selectedBits.length; i++) if (_numValue(selectedBits[i]) === 1) expectedIdx.push(i);
+  if (idxNums.length !== selectedIds.length || idxNums.length !== expectedIdx.length || expectedIdx.some((v, i) => v !== idxNums[i])) {
+    errors.push("decision.selected_indices does not match selected_bits/selected_ids");
+  }
+  if (!_isJsonInt(audit.selected_count) || _numValue(audit.selected_count) !== selectedIds.length) {
+    errors.push("audit.selected_count mismatch");
+  }
+  const targetK = audit.target_k;
+  const expCardOk = targetK === null || targetK === undefined
+    ? true
+    : (_isJsonInt(targetK) && _isJsonInt(audit.selected_count) && _numValue(audit.selected_count) === _numValue(targetK));
+  if (audit.cardinality_ok !== expCardOk) errors.push("audit.cardinality_ok mismatch");
+  if (!_isJsonInt(audit.conflicts_violated) || _numValue(audit.conflicts_violated) < 0) {
+    errors.push("audit.conflicts_violated invalid");
+  } else if (Object.prototype.hasOwnProperty.call(audit, "violated_pairs")) {
+    if (!Array.isArray(audit.violated_pairs) || audit.violated_pairs.length !== _numValue(audit.conflicts_violated)) {
+      errors.push("audit.violated_pairs length mismatch");
+    }
+  }
+  if (typeof audit.feasible !== "boolean" || audit.feasible !== (expCardOk && _numValue(audit.conflicts_violated) === 0)) {
+    errors.push("audit.feasible mismatch");
+  }
+  if (!_isFiniteReal(audit.gross_return) || !_isFiniteReal(audit.risk_cost) || !_isFiniteReal(audit.net_objective)) {
+    errors.push("audit objectives must be finite real numbers");
+  } else if (!_isClose(_numValue(audit.gross_return) - _numValue(audit.risk_cost), _numValue(audit.net_objective))) {
+    errors.push("audit.net_objective != gross_return - risk_cost");
+  }
+  if (typeof solver.certified !== "boolean" || typeof receipt.certified !== "boolean" || receipt.certified !== solver.certified) {
+    errors.push("certified mismatch");
+  }
+  if (!Array.isArray(greedy.greedy_selected_ids) || typeof greedy.greedy_feasible !== "boolean" || !_isFiniteReal(greedy.greedy_net_objective)) {
+    errors.push("baseline_greedy invalid");
+  }
+}
+
+function verifyReceipt(receiptOrRawText) {
+  const errors = [];
+  let receipt;
+  if (typeof receiptOrRawText === "string") {
+    try {
+      receipt = parseJsonPreservingNumbers(receiptOrRawText);
+    } catch (exc) {
+      return { ok: false, schema: null, digest_ok: false, signature_ok: null, errors: ["invalid JSON: " + exc.message] };
+    }
+  } else {
+    receipt = receiptOrRawText;
+  }
+  if (!_isPlainObj(receipt) || receipt.schema !== _VERTICAL_SCHEMA) {
+    return { ok: false, schema: receipt && receipt.schema || null, digest_ok: false, signature_ok: null, errors: ["unsupported schema"] };
+  }
+  const unsigned = Object.create(null);
+  for (const k of Object.keys(receipt)) {
+    if (k !== "decision_sha256" && k !== "signature") unsigned[k] = receipt[k];
+  }
+  let expectedDigest = "";
+  try {
+    expectedDigest = sha256Hex(utf8Encode(canonicalJson(unsigned)));
+  } catch (exc) {
+    errors.push("canonical JSON digest failed: " + exc.message);
+  }
+  const recDigest = receipt.decision_sha256;
+  const digestOk = _isHexString(recDigest, 64) && expectedDigest && recDigest.toLowerCase() === expectedDigest;
+  if (!digestOk) errors.push("decision_sha256 mismatch");
+  const sigOk = _verifySignature(receipt, expectedDigest, errors);
+  _checkVerticalConsistency(receipt, errors);
+  return {
+    ok: digestOk && sigOk !== false && errors.length === 0,
+    schema: receipt.schema,
+    digest_ok: digestOk,
+    signature_ok: sigOk,
+    errors,
+  };
+}
+// === XENO_QUBO_SOLVER_CORE_END ===
+
+// ---------------------------------------------------------------------------
+// Browser UI wiring
+// ---------------------------------------------------------------------------
+
+(() => {
+  let wasmExports = null;
+  let lastReceiptJson = "";
+  let lastDomain = "portfolio";
+
+  const elStatus = document.getElementById("badge-wasm-status");
+  const elBytes = document.getElementById("badge-wasm-bytes");
+  const elImports = document.getElementById("badge-wasm-imports");
+  const elSimd = document.getElementById("badge-wasm-simd");
+  const elSolveBtn = document.getElementById("btn-solve");
+  const elSolveStatus = document.getElementById("solve-status");
+  const elErr = document.getElementById("error-box");
+  const elDomain = document.getElementById("input-domain");
+  const elTargetK = document.getElementById("input-target-k");
+  const elMaxSector = document.getElementById("input-max-sector");
+  const elWeight = document.getElementById("input-weight");
+  const elWeightLabel = document.getElementById("label-weight");
+  const elCsv = document.getElementById("csv-input");
+  const elSeed = document.getElementById("input-seed");
+  const elDownload = document.getElementById("btn-download");
+  const elCopy = document.getElementById("btn-copy");
+  const elCopyStatus = document.getElementById("copy-status");
+  const elReceiptOut = document.getElementById("receipt-output");
+
+  function _prettyPreserveRaw(rawJson) {
+    const obj = parseJsonPreservingNumbers(rawJson);
+    function fmt(val, depth) {
+      const pad = "  ".repeat(depth);
+      const padIn = "  ".repeat(depth + 1);
+      if (val === null) return "null";
+      if (typeof val === "boolean") return val ? "true" : "false";
+      if (typeof val === "string") return JSON.stringify(val);
+      if (_isJsonNum(val)) return val.raw;
+      if (Array.isArray(val)) {
+        if (val.length === 0) return "[]";
+        if (val.every((x) => x === null || typeof x !== "object" || _isJsonNum(x))) {
+          return "[" + val.map((x) => fmt(x, 0)).join(", ") + "]";
+        }
+        return "[\n" + val.map((x) => padIn + fmt(x, depth + 1)).join(",\n") + "\n" + pad + "]";
+      }
+      const keys = Object.keys(val);
+      if (keys.length === 0) return "{}";
+      return "{\n" + keys.map((k) => padIn + JSON.stringify(k) + ": " + fmt(val[k], depth + 1)).join(",\n") + "\n" + pad + "}";
+    }
+    return fmt(obj, 0);
+  }
+
+  function _randomSeedHex() {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      const buf = new Uint8Array(32);
+      crypto.getRandomValues(buf);
+      return bytesToHex(buf);
+    }
+    return _DEMO_SEED_HEX;
+  }
+
+  function _showError(msg) {
+    if (!msg) {
+      elErr.style.display = "none";
+      elErr.textContent = "";
+    } else {
+      elErr.style.display = "block";
+      elErr.textContent = msg;
+    }
+  }
+
+  function _setCard(cardId, valId, text, cls) {
+    const card = document.getElementById(cardId);
+    card.classList.remove("pass", "fail", "warn");
+    if (cls) card.classList.add(cls);
+    document.getElementById(valId).textContent = text;
+  }
+
+  function _syncDomainFields() {
+    const d = elDomain.value;
+    if (d === "portfolio") {
+      elMaxSector.disabled = false;
+      elWeightLabel.textContent = "risk_weight";
+      elWeight.disabled = false;
+    } else if (d === "placement") {
+      elMaxSector.disabled = true;
+      elMaxSector.value = "";
+      elWeightLabel.textContent = "cost_weight (fixed 1.0)";
+      elWeight.value = "1";
+      elWeight.disabled = true;
+    } else {
+      elMaxSector.disabled = true;
+      elMaxSector.value = "";
+      elWeightLabel.textContent = "fatigue_weight";
+      elWeight.disabled = false;
+    }
+  }
+
+  function _applyPreset(name) {
+    const p = PRESETS[name];
+    elDomain.value = p.domain;
+    elTargetK.value = p.target_k === null ? "" : String(p.target_k);
+    elMaxSector.value = p.max_per_sector === null ? "" : String(p.max_per_sector);
+    elWeight.value = String(p.domain === "scheduling" ? p.fatigue_weight : p.risk_weight);
+    elCsv.value = p.csv;
+    document.getElementById("preset-meta").textContent = "preset: " + p.label;
+    for (const key of ["portfolio", "placement", "scheduling"]) {
+      document.getElementById("btn-preset-" + key).classList.toggle("active-preset", key === name);
+    }
+    _syncDomainFields();
+    _showError("");
+    if (wasmExports) _runSolve();
+  }
+
+  function _fmtNum(x) {
+    if (Math.abs(x - Math.round(x)) < 1e-9) return String(Math.round(x));
+    return Number(x).toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  }
+
+  function _runSolve() {
+    if (!wasmExports) return;
+    _showError("");
+    try {
+      const domain = elDomain.value;
+      const tkRaw = elTargetK.value.trim();
+      const targetK = tkRaw === "" ? null : Number(tkRaw);
+      const msRaw = elMaxSector.value.trim();
+      const maxPerSector = domain === "portfolio" && msRaw !== "" ? Number(msRaw) : null;
+      const wRaw = elWeight.value.trim();
+      const weight = wRaw === "" ? 1.0 : Number(wRaw);
+      const seedHex = elSeed.value.trim();
+      if (!_isHexString(seedHex, 64)) {
+        throw new Error("Ed25519 seed must be exactly 64 hex chars.");
+      }
+
+      const opts = {
+        target_k: targetK,
+        max_per_sector: maxPerSector,
+        risk_weight: domain === "portfolio" ? weight : 1.0,
+        fatigue_weight: domain === "scheduling" ? weight : 1.0,
+        sign_seed_hex: seedHex,
+      };
+      const res = optimizeCsvVerticalWasm(wasmExports, domain, elCsv.value, opts);
+      const { receipt, receiptJson, wasmResult, greedy, audit } = res;
+      const verify = verifyReceipt(receiptJson);
+      lastReceiptJson = _prettyPreserveRaw(receiptJson);
+      lastDomain = domain;
+
+      const totalStates = Math.pow(2, wasmResult.n);
+      const prunedPct = totalStates > 0 ? ((wasmResult.states_pruned / totalStates) * 100).toFixed(1) : "0.0";
+
+      _setCard("card-latency", "stat-latency", wasmResult.elapsed_ms.toFixed(3) + " ms", wasmResult.elapsed_ms < 1.0 ? "pass" : "");
+      _setCard("card-nodes", "stat-nodes", String(wasmResult.nodes_visited), "pass");
+      _setCard("card-pruned", "stat-pruned", wasmResult.states_pruned + " (" + prunedPct + "%)", "");
+      _setCard("card-verify", "stat-verify", verify.ok && verify.signature_ok ? "PASS (Ed25519)" : "FAIL", verify.ok && verify.signature_ok ? "pass" : "fail");
+
+      const optFeasBadge = document.getElementById("badge-opt-feas");
+      optFeasBadge.className = "badge " + (audit.feasible ? "" : "err");
+      optFeasBadge.textContent = audit.feasible ? "FEASIBLE & CERTIFIED" : "INFEASIBLE";
+      document.getElementById("opt-feasible").textContent = String(audit.feasible);
+      document.getElementById("opt-count").textContent = audit.selected_count + (targetK === null ? "" : " / " + targetK);
+      document.getElementById("opt-gross").textContent = _fmtNum(audit.gross_return);
+      document.getElementById("opt-risk").textContent = _fmtNum(audit.risk_cost);
+      document.getElementById("opt-net").textContent = _fmtNum(audit.net_objective);
+      document.getElementById("opt-conflicts").textContent = String(audit.conflicts_violated);
+      document.getElementById("opt-cert").textContent = String(receipt.certified);
+      const optChips = document.getElementById("opt-chips");
+      optChips.innerHTML = "";
+      for (const id of audit.selected_ids) {
+        const span = document.createElement("span");
+        span.className = "chip";
+        span.textContent = id;
+        optChips.appendChild(span);
+      }
+
+      const gCard = document.getElementById("card-greedy");
+      gCard.classList.remove("greedy-fail", "greedy-ok");
+      gCard.classList.add(greedy.greedy_feasible ? "greedy-ok" : "greedy-fail");
+      const gBadge = document.getElementById("badge-greedy-feas");
+      gBadge.className = "badge " + (greedy.greedy_feasible ? "warn" : "err");
+      gBadge.textContent = greedy.greedy_feasible ? "FEASIBLE" : "FAILED CONSTRAINTS";
+      document.getElementById("greedy-feasible").textContent = String(greedy.greedy_feasible);
+      document.getElementById("greedy-count").textContent = greedy.greedy_selected_count + (targetK === null ? "" : " / " + targetK);
+      document.getElementById("greedy-conflicts").textContent = String(greedy.greedy_conflicts_violated);
+      document.getElementById("greedy-card").textContent = String(greedy.greedy_cardinality_ok);
+      document.getElementById("greedy-net").textContent = _fmtNum(greedy.greedy_net_objective);
+      const gap = audit.net_objective - greedy.greedy_net_objective;
+      document.getElementById("greedy-gap").textContent = (gap >= 0 ? "+" : "") + _fmtNum(gap) + " in favor of WASM";
+      const gChips = document.getElementById("greedy-chips");
+      gChips.innerHTML = "";
+      for (const id of greedy.greedy_selected_ids) {
+        const span = document.createElement("span");
+        span.className = "chip greedy";
+        span.textContent = id;
+        gChips.appendChild(span);
+      }
+
+      elReceiptOut.value = lastReceiptJson;
+      const selfBadge = document.getElementById("badge-receipt-self");
+      selfBadge.className = "badge " + (verify.ok && verify.signature_ok ? "" : "err");
+      selfBadge.textContent =
+        "Self-Verify: " + (verify.ok ? "PASS" : "FAIL") +
+        " | digest=" + verify.digest_ok +
+        " | ed25519=" + verify.signature_ok;
+      elDownload.disabled = false;
+      elCopy.disabled = false;
+      elSolveStatus.textContent =
+        "solved " + domain + " (n=" + wasmResult.n + ") in " + wasmResult.elapsed_ms.toFixed(3) +
+        " ms | certified=" + receipt.certified;
+    } catch (err) {
+      _showError(err.message || String(err));
+      elSolveStatus.textContent = "error";
+    }
+  }
+
+  async function _instantiateFromBytes(rawBytes, sourceLabel) {
+    const info = inspectWasmBytes(rawBytes);
+    const { instance } = await WebAssembly.instantiate(rawBytes, {});
+    wasmExports = instance.exports;
+    elStatus.textContent = "WASM: ready (" + sourceLabel + ")";
+    elStatus.className = "badge";
+    elBytes.textContent = "size: " + info.bytes + " B";
+    elBytes.className = "badge " + (info.bytes < 20480 ? "" : "warn");
+    elImports.textContent = "imports: " + info.imports;
+    elImports.className = "badge " + (info.imports === 0 ? "" : "err");
+    elSimd.textContent = "SIMD128: " + (info.has_simd128 ? "yes" : "no");
+    elSolveBtn.disabled = false;
+    elSolveStatus.textContent = "ready";
+    _runSolve();
+  }
+
+  async function _loadWasm() {
+    const url = "./assets/xeno_qubo_bnb.wasm";
+    try {
+      if (typeof WebAssembly.instantiateStreaming === "function") {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const clone = resp.clone();
+        const bytes = new Uint8Array(await clone.arrayBuffer());
+        const info = inspectWasmBytes(bytes);
+        const streamed = await WebAssembly.instantiateStreaming(resp, {});
+        wasmExports = streamed.instance.exports;
+        elStatus.textContent = "WASM: ready (streaming)";
+        elStatus.className = "badge";
+        elBytes.textContent = "size: " + info.bytes + " B";
+        elBytes.className = "badge " + (info.bytes < 20480 ? "" : "warn");
+        elImports.textContent = "imports: " + info.imports;
+        elImports.className = "badge " + (info.imports === 0 ? "" : "err");
+        elSimd.textContent = "SIMD128: " + (info.has_simd128 ? "yes" : "no");
+        elSolveBtn.disabled = false;
+        elSolveStatus.textContent = "ready";
+        _runSolve();
+        return;
+      }
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      await _instantiateFromBytes(bytes, "arrayBuffer");
+    } catch (_streamErr) {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        await _instantiateFromBytes(bytes, "arrayBuffer fallback");
+      } catch (err) {
+        elStatus.textContent = "WASM: load manually";
+        elStatus.className = "badge warn";
+        elSolveStatus.textContent = "use 'Load .wasm' button (file:// blocks fetch)";
+        _showError(
+          "Could not auto-fetch " + url + " (" + (err.message || err) +
+          "). Serve docs/ over HTTP or select docs/assets/xeno_qubo_bnb.wasm with 'Load .wasm'."
+        );
+      }
+    }
+  }
+
+  document.getElementById("btn-preset-portfolio").addEventListener("click", () => _applyPreset("portfolio"));
+  document.getElementById("btn-preset-placement").addEventListener("click", () => _applyPreset("placement"));
+  document.getElementById("btn-preset-scheduling").addEventListener("click", () => _applyPreset("scheduling"));
+  elDomain.addEventListener("change", _syncDomainFields);
+  elSolveBtn.addEventListener("click", _runSolve);
+  document.getElementById("btn-seed-random").addEventListener("click", () => {
+    elSeed.value = _randomSeedHex();
+  });
+  document.getElementById("btn-seed-demo").addEventListener("click", () => {
+    elSeed.value = _DEMO_SEED_HEX;
+  });
+
+  document.getElementById("csv-file-input").addEventListener("change", (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      elCsv.value = String(reader.result || "");
+      document.getElementById("preset-meta").textContent = "loaded file: " + file.name;
+      for (const key of ["portfolio", "placement", "scheduling"]) {
+        document.getElementById("btn-preset-" + key).classList.remove("active-preset");
+      }
+      if (wasmExports) _runSolve();
+    };
+    reader.readAsText(file, "utf-8");
+  });
+
+  document.getElementById("wasm-file-input").addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      _showError("");
+      await _instantiateFromBytes(buf, file.name);
+    } catch (err) {
+      _showError("Failed to load WASM file: " + (err.message || err));
+    }
+  });
+
+  elDownload.addEventListener("click", () => {
+    if (!lastReceiptJson) return;
+    const blob = new Blob([lastReceiptJson], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "xeno_qubo_" + lastDomain + "_receipt.json";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  });
+
+  elCopy.addEventListener("click", async () => {
+    if (!lastReceiptJson) return;
+    try {
+      await navigator.clipboard.writeText(lastReceiptJson);
+      elCopyStatus.textContent = "copied!";
+      setTimeout(() => { elCopyStatus.textContent = ""; }, 1800);
+    } catch (_err) {
+      elReceiptOut.select();
+      document.execCommand("copy");
+      elCopyStatus.textContent = "copied (fallback)";
+      setTimeout(() => { elCopyStatus.textContent = ""; }, 1800);
+    }
+  });
+
+  elSeed.value = _randomSeedHex();
+  _applyPreset("portfolio");
+  _loadWasm();
+})();
+  </script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+name: Lean proofs
+
+# Type-checks the formal proofs on a clean runner via elan (pure Lean 4 core,
+# zero Mathlib, zero sorry, zero axiom).
+
+on:
+  push:
+    paths:
+      - "proofs/**"
+      - ".github/workflows/lean.yml"
+  pull_request:
+    paths:
+      - "proofs/**"
+      - ".github/workflows/lean.yml"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Check proofs and enforce zero sorry/axiom
+        working-directory: proofs
+        run: |
+          lean --version
+          ! grep -En '\b(sorry|axiom|admit|unsafe|implemented_by|extern)\b' XenoMind.lean
+          lean XenoMind.lean
