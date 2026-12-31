@@ -1,73 +1,433 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>XENO Stack - choose the right package</title>
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
-<style>
-  :root { color-scheme: dark; }
-  body { margin: 0; background: #0b0d10; color: #e6e8eb;
-         font: 16px/1.6 system-ui, -apple-system, Segoe UI, sans-serif; }
-  main { max-width: 880px; margin: 0 auto; padding: 48px 24px; }
-  h1 { font-size: 2rem; margin: 0 0 .25em; letter-spacing: -.02em; }
-  h2 { margin: 2.2em 0 .6em; font-size: 1.25rem; }
-  p.lead { color: #a7adb5; margin: 0 0 1em; }
-  a { color: #58a6ff; }
-  code { background: #11151a; border: 1px solid #232830; border-radius: 5px; padding: 1px 5px;
-         font: 13px Consolas, monospace; }
-  pre { background: #11151a; border: 1px solid #232830; border-radius: 10px; padding: 14px 16px; overflow-x: auto; }
-  pre code { border: 0; padding: 0; }
-  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: .94em; }
-  th, td { border: 1px solid #232830; padding: 8px 12px; text-align: left; vertical-align: top; }
-  th { background: #11151a; }
-  .layers { display: grid; gap: 10px; margin: 18px 0 8px; }
-  .layer { border: 1px solid #232830; border-radius: 12px; padding: 14px 18px; background: #11151a; }
-  .layer strong { color: #58a6ff; }
-  .layer span { color: #a7adb5; }
-  footer { margin-top: 3em; color: #6b7280; font-size: .85em; }
-</style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="XENO Stack — four layers from lossless compression to exact retrieval, compiled C99/WASM32 kernels, Lean 4 proofs, and symbolic generation.">
+  <title>XENO Stack — Choose the Right Package</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0d0f;
+      --surface: #131519;
+      --surface-2: #191c22;
+      --hairline: #232730;
+      --hairline-strong: #323846;
+      --ink: #f1f3f5;
+      --ink-2: #9aa3b2;
+      --ink-3: #6e7787;
+      --signal: #e59a3c;
+      --signal-ink: #120d06;
+      --signal-soft: rgba(229, 154, 60, 0.12);
+      --ok: #3fb97a;
+      --ok-soft: rgba(63, 185, 122, 0.12);
+      --bad: #e06c64;
+      --bad-soft: rgba(224, 108, 100, 0.12);
+      --paper-bg: #111317;
+      --header-bg: rgba(12, 13, 15, 0.88);
+      --inset-top: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+      --font-sans: "Inter", "SF Pro Display", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #f6f5f1;
+      --surface: #ffffff;
+      --surface-2: #eeece6;
+      --hairline: #dedbd2;
+      --hairline-strong: #c4bfb3;
+      --ink: #141518;
+      --ink-2: #4b505a;
+      --ink-3: #686e79;
+      --signal: #b86214;
+      --signal-ink: #ffffff;
+      --signal-soft: rgba(184, 98, 20, 0.10);
+      --ok: #1b7f4b;
+      --ok-soft: rgba(27, 127, 75, 0.10);
+      --bad: #c0392b;
+      --bad-soft: rgba(192, 57, 43, 0.10);
+      --paper-bg: #fbfaf7;
+      --header-bg: rgba(246, 245, 241, 0.90);
+      --inset-top: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.58;
+      color: var(--ink);
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--ink); text-decoration: none; transition: color 0.14s ease, border-color 0.14s ease; }
+    a:hover { color: var(--signal); }
+    a:focus-visible, button:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+    code, pre { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    code {
+      font-size: 0.85em;
+      padding: 0.1em 0.34em;
+      background: var(--surface-2);
+      border: 1px solid var(--hairline);
+      border-radius: 3px;
+      color: var(--ink);
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      height: 58px;
+      background: var(--header-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--hairline);
+    }
+
+    .topbar-inner {
+      max-width: 1120px;
+      height: 100%;
+      margin: 0 auto;
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 0.92rem;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .brand:hover { color: var(--ink); }
+    .brand-mark { width: 24px; height: 24px; display: block; flex-shrink: 0; }
+    .brand-ver { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 500; color: var(--ink-3); }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .nav-links::-webkit-scrollbar { display: none; }
+    .nav-links a { color: var(--ink-2); white-space: nowrap; }
+    .nav-links a:hover { color: var(--ink); }
+    .nav-links a.active { color: var(--signal); font-weight: 600; }
+
+    .theme-btn {
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      font-weight: 500;
+      color: var(--ink-2);
+      background: var(--surface);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 4px;
+      padding: 5px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .theme-btn:hover { color: var(--ink); border-color: var(--signal); }
+
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 56px 24px 72px;
+    }
+
+    .kicker {
+      font-family: var(--font-mono);
+      font-size: 0.71rem;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.11em;
+      color: var(--ink-2);
+      border-left: 2px solid var(--signal);
+      padding-left: 10px;
+      margin: 0 0 18px;
+    }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(2rem, 3.6vw, 2.8rem);
+      font-weight: 700;
+      letter-spacing: -0.032em;
+      line-height: 1.08;
+    }
+
+    .lead {
+      margin: 0;
+      max-width: 66ch;
+      color: var(--ink-2);
+      font-size: 1rem;
+      line-height: 1.62;
+    }
+
+    section { margin-top: 52px; }
+    h2 {
+      margin: 0 0 18px;
+      font-size: 1.32rem;
+      font-weight: 700;
+      letter-spacing: -0.022em;
+    }
+
+    .layers {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--hairline);
+      border: 1px solid var(--hairline);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+
+    .layer {
+      background: var(--surface);
+      padding: 22px 24px;
+      box-shadow: var(--inset-top);
+    }
+
+    .layer-head {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+
+    .layer-idx { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; color: var(--signal); }
+    .layer strong { font-size: 1rem; font-weight: 650; color: var(--ink); }
+    .layer p { margin: 0; font-size: 0.9rem; color: var(--ink-2); line-height: 1.54; }
+
+    .tbl-wrap {
+      overflow-x: auto;
+      border-top: 1px solid var(--hairline);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.89rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 12px 10px;
+      border-bottom: 1px solid var(--hairline);
+      vertical-align: top;
+    }
+
+    th {
+      font-family: var(--font-mono);
+      font-size: 0.70rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-3);
+      background: var(--surface);
+    }
+
+    td a {
+      font-weight: 600;
+      color: var(--ink);
+      border-bottom: 1px solid var(--hairline-strong);
+      padding-bottom: 1px;
+    }
+
+    td a:hover { color: var(--signal); border-bottom-color: var(--signal); }
+
+    pre {
+      margin: 0;
+      padding: 18px 20px;
+      background: var(--paper-bg);
+      border: 1px solid var(--hairline);
+      border-radius: 6px;
+      box-shadow: var(--inset-top);
+      overflow-x: auto;
+      font-size: 0.8rem;
+      line-height: 1.62;
+      color: var(--ink);
+    }
+
+    pre code {
+      padding: 0;
+      border: 0;
+      background: transparent;
+      font-size: inherit;
+    }
+
+    .proof-note {
+      margin: 16px 0 0;
+      font-size: 0.88rem;
+      color: var(--ink-2);
+    }
+
+    .proof-note a { color: var(--ink); border-bottom: 1px solid var(--hairline-strong); }
+    .proof-note a:hover { color: var(--signal); border-bottom-color: var(--signal); }
+
+    footer {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 24px 24px 44px;
+      border-top: 1px solid var(--hairline);
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--ink-3);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px 20px;
+    }
+
+    footer a { color: var(--ink-2); }
+    footer a:hover { color: var(--signal); }
+
+    @media (max-width: 780px) {
+      .layers { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+      .topbar-inner { padding: 0 18px; }
+      main { padding: 40px 18px 56px; }
+      footer { padding: 20px 18px 36px; }
+    }
+  </style>
 </head>
 <body>
-<main>
-  <p><a href="index.html">&larr; XL home</a></p>
-  <h1>XENO Stack</h1>
-  <p class="lead">Four layers, one idea: AI weights and activations should move compressed,
-  be searched in compressed space, and be executed by kernels compiled from one small language.
-  This page says which package does what - start at the table, not at the repo list.</p>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html" aria-label="XL xeno-lang home">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="22" height="22" rx="4" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.2"></rect>
+          <path d="M6.2 7.2L10.9 16.8M10.9 7.2L6.2 16.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="square"></path>
+          <path d="M13.6 7.2V16.8H18.2" stroke="var(--signal)" stroke-width="1.9" stroke-linecap="square"></path>
+        </svg>
+        <span>XENO Stack</span>
+        <span class="brand-ver">v2.5.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="index.html">Overview</a>
+        <a href="playground.html">Studio</a>
+        <a href="xeno_qubo_solver.html">QUBO Solver</a>
+        <a href="xeno_se3_planner.html">SE(3) Planner</a>
+        <a class="active" href="xeno-stack.html">Stack</a>
+        <a href="monetization_showcase.html">Services</a>
+      </nav>
+      <button class="theme-btn" id="themeToggle" type="button" aria-label="Toggle color theme">Light</button>
+    </div>
+  </header>
 
-  <h2>The four layers</h2>
-  <div class="layers">
-    <div class="layer"><strong>Compress</strong> - <span>XENO: bit-exact lossless BF16 compression, the codec, the Python bindings, the transparent filesystem and the CUDA decoder.</span></div>
-    <div class="layer"><strong>Retrieve</strong> - <span>XPv4: exact top-k in compressed space, page/chunk pruning with a brute-force oracle at every step.</span></div>
-    <div class="layer"><strong>Execute</strong> - <span>XL and SpearVM: a compiler to C99 with SIMD codegen, a 79-kernel parity suite, and a CPU SIMD runtime with autodiff + Adam.</span></div>
-    <div class="layer"><strong>Generate</strong> - <span>SPEAR: symbolic regression that discovers closed-form kernels and exports them to C99 / WebAssembly / PyTorch.</span></div>
-  </div>
+  <main>
+    <p class="kicker">Architecture Map · Four Layers · MIT Licensed</p>
+    <h1>XENO Stack</h1>
+    <p class="lead">
+      Four layers, one idea: AI weights and activations should move compressed, be searched in compressed space, and be executed by kernels compiled from one small language. Start at the table, not at the repo list.
+    </p>
 
-  <h2>Choose the right package</h2>
-  <table>
-    <tr><th>I want to...</th><th>Use</th><th>Entry point</th></tr>
-    <tr><td>compile a small AI-native language to C99</td><td><a href="https://github.com/bahira/xeno-lang">xeno-lang</a></td><td><code>pip install xl-lang</code> then <code>xlc --version</code></td></tr>
-    <tr><td>compress BF16 weights losslessly from Python</td><td><a href="https://github.com/bahira/xenocodec">xenocodec</a></td><td><code>pip install xenocodec</code>, <code>import xeno_py</code></td></tr>
-    <tr><td>read <code>.xeno</code> files unchanged from any app</td><td><a href="https://github.com/bahira/xeno-osfs">xeno-osfs</a></td><td>repo (Linux LD_PRELOAD / Windows IAT)</td></tr>
-    <tr><td>decode <code>.xnt</code> on the GPU</td><td><a href="https://github.com/bahira/xnt-gpu">xnt-gpu</a></td><td>repo (CUDA, sm_75)</td></tr>
-    <tr><td>route 2^20 tokens to top-M experts at D=128</td><td><a href="https://github.com/bahira/xpv4-moe-d128">xpv4-moe-d128</a></td><td>repo + <code>lib/xpv4.xl</code></td></tr>
-    <tr><td>train a small MLP with Adam on CPU</td><td><a href="https://github.com/bahira/SpearVM">SpearVM</a></td><td><code>pip install spur-math</code></td></tr>
-    <tr><td>discover a closed-form kernel</td><td><a href="https://github.com/bahira/superspear">superspear</a></td><td><code>npm install spear-kernels</code></td></tr>
-    <tr><td>run inference with exact-int margin tables</td><td><a href="https://github.com/bahira/omega-inference">omega-inference</a></td><td><code>pip install omega-inference</code></td></tr>
-  </table>
+    <section>
+      <h2>The four layers</h2>
+      <div class="layers">
+        <div class="layer">
+          <div class="layer-head"><span class="layer-idx">01</span><strong>Compress</strong></div>
+          <p>XENO: bit-exact lossless BF16 compression, the codec, Python bindings, transparent filesystem, and CUDA decoder.</p>
+        </div>
+        <div class="layer">
+          <div class="layer-head"><span class="layer-idx">02</span><strong>Retrieve</strong></div>
+          <p>XPv4: exact top-k in compressed space, page/chunk pruning with a brute-force oracle at every step (<code>ABI 0x00040101u</code>).</p>
+        </div>
+        <div class="layer">
+          <div class="layer-head"><span class="layer-idx">03</span><strong>Execute &amp; Certify</strong></div>
+          <p>XL and SpearVM: C99/AVX-512/WASM32 compiler, 79-kernel parity suite, CPU SIMD runtime with autodiff + Adam, QUBO/SE(3) planners, and Lean 4.16.0 proofs.</p>
+        </div>
+        <div class="layer">
+          <div class="layer-head"><span class="layer-idx">04</span><strong>Generate</strong></div>
+          <p>SPEAR: symbolic regression that discovers closed-form kernels and exports them to C99, WebAssembly, and PyTorch.</p>
+        </div>
+      </div>
+    </section>
 
-  <h2>Start here</h2>
-  <pre><code>pip install xl-lang
-xlc --version                          # xlc 1.4.2
-python examples/build.py train_mlp     # a real training loop: loss 4.61 -> 1.55
+    <section>
+      <h2>Choose the right package</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr><th>I want to...</th><th>Use</th><th>Entry point</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Compile a small AI-native language to C99 / WASM32</td><td><a href="https://github.com/bahira/xeno-lang">xeno-lang</a></td><td><code>pip install xl-lang</code> then <code>xlc --version</code></td></tr>
+            <tr><td>Call exact QUBO, PoT v2 &amp; Ed25519 tools from an AI agent</td><td><a href="https://github.com/bahira/xeno-lang/blob/main/docs/MCP.md">xl-mind-mcp</a></td><td><code>xl-mind-mcp --self-test</code> (stdio MCP <code>2025-06-18</code>)</td></tr>
+            <tr><td>Inspect machine-checked core proofs (0 sorry, 0 Mathlib)</td><td><a href="https://github.com/bahira/xeno-lang/blob/main/proofs/XenoMind.lean">XenoMind.lean</a></td><td><code>lean proofs/XenoMind.lean</code> (65 theorems)</td></tr>
+            <tr><td>Compress BF16 weights losslessly from Python</td><td><a href="https://github.com/bahira/xenocodec">xenocodec</a></td><td><code>pip install xenocodec</code>, <code>import xeno_py</code></td></tr>
+            <tr><td>Read <code>.xeno</code> files unchanged from any app</td><td><a href="https://github.com/bahira/xeno-osfs">xeno-osfs</a></td><td>repo (Linux <code>LD_PRELOAD</code> / Windows IAT)</td></tr>
+            <tr><td>Decode <code>.xnt</code> on the GPU</td><td><a href="https://github.com/bahira/xnt-gpu">xnt-gpu</a></td><td>repo (CUDA, <code>sm_75</code>)</td></tr>
+            <tr><td>Route 2^20 tokens to top-M experts at D=128</td><td><a href="https://github.com/bahira/xpv4-moe-d128">xpv4-moe-d128</a></td><td>repo + <code>lib/xpv4.xl</code></td></tr>
+            <tr><td>Train a small MLP with Adam on CPU</td><td><a href="https://github.com/bahira/SpearVM">SpearVM</a></td><td><code>pip install spur-math</code></td></tr>
+            <tr><td>Discover a closed-form kernel</td><td><a href="https://github.com/bahira/superspear">superspear</a></td><td><code>npm install spear-kernels</code></td></tr>
+            <tr><td>Run inference with exact-int margin tables</td><td><a href="https://github.com/bahira/omega-inference">omega-inference</a></td><td><code>pip install omega-inference</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Start here</h2>
+      <pre><code>pip install xl-lang
+xlc --version                          # xlc 2.5.0
+xl-mind-mcp --self-test                # stdio MCP 2025-06-18 (10 tools)
+python examples/build.py train_mlp     # a real training loop: loss 4.61 -&gt; 1.55
 python examples/build.py xeno_demo     # the codec, 9 bits/weight
 python examples/build.py xpv4_demo     # top-k with 15 of 16 pages pruned</code></pre>
-  <p>Every number above comes from a run: the <a href="https://github.com/bahira/xeno-lang/blob/main/docs/ci/ci_results_run50812888165_e842e85.md">79-kernel report</a>,
-  the <a href="https://github.com/bahira/xeno-lang/blob/main/docs/CI.md">CI proof</a>, and the per-repo parity tests.</p>
+      <p class="proof-note">
+        Every number comes from a recorded run: the <a href="https://github.com/bahira/xeno-lang/blob/main/docs/ci/ci_results_run50812888165_e842e85.md">79-kernel report</a>, the <a href="https://github.com/bahira/xeno-lang/blob/main/docs/CI.md">CI proof</a>, and the per-repo parity tests.
+      </p>
+    </section>
+  </main>
 
-  <footer>MIT licensed research project - <a href="https://github.com/bahira">github.com/bahira</a>.
-  Not every repository is listed: this page covers the ones with a package or a documented use case.</footer>
-</main>
+  <footer>
+    <span>MIT licensed research project · Updated <code>2026-12-31</code> · <a href="https://github.com/bahira">github.com/bahira</a></span>
+    <span><a href="index.html">XL Overview</a> · <a href="monetization_showcase.html">Services &amp; B2B</a> · <a href="https://bahira.github.io/">Ecosystem Hub</a></span>
+  </footer>
+
+  <script>
+    (function () {
+      const key = "xeno_dso_theme";
+      const urlTheme = new URLSearchParams(window.location.search).get("theme");
+      if (urlTheme === "light" || urlTheme === "dark") {
+        document.documentElement.setAttribute("data-theme", urlTheme);
+      } else {
+        const saved = localStorage.getItem(key);
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      }
+      const btn = document.getElementById("themeToggle");
+      if (!btn) return;
+      const sync = () => {
+        const cur = document.documentElement.getAttribute("data-theme") || "dark";
+        btn.textContent = cur === "light" ? "Dark" : "Light";
+      };
+      sync();
+      btn.addEventListener("click", () => {
+        const cur = document.documentElement.getAttribute("data-theme") || "dark";
+        const nxt = cur === "light" ? "dark" : "light";
+        document.documentElement.setAttribute("data-theme", nxt);
+        localStorage.setItem(key, nxt);
+        sync();
+      });
+    })();
+  </script>
 </body>
 </html>
