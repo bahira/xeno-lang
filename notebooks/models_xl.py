@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import math
 import os
 import shutil
 import subprocess
@@ -332,6 +333,90 @@ fn think_latent(hn_out: f32[D], h_init: f32[D], start_pos: usize, n_steps: usize
     pb[0] = start_pos + step
     forward_hidden_vec(hn_out, cur, pb, w, kc, vc, cc)
     for d in 0..D {{ cur[d] = hn_out[d] }}
+  }}
+}}
+
+@export
+fn think_latent_cert(logits: f32[V], hn_out: f32[D], k_out: usize[1],
+                     h_init: f32[D], start_pos: usize, k_max: usize, alpha: f32,
+                     w: {wty}[WT], kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
+  let cur: f32[D]
+  for d in 0..D {{ cur[d] = h_init[d] }}
+  k_out[0] = usize(0)
+  lm_head_proj(logits, cur, w)
+  let y1_prev: usize = 0
+  let best_prev: f32 = logits[0]
+  for vi in 1..V {{
+    if logits[vi] > best_prev {{
+      best_prev = logits[vi]
+      y1_prev = vi
+    }}
+  }}
+  if k_max == 0 {{
+    for d in 0..D {{ hn_out[d] = cur[d] }}
+    return
+  }}
+  let pb: usize[1]
+  let alpha64: f64 = f64(alpha)
+  for step in 0..k_max {{
+    pb[0] = start_pos + step
+    forward_hidden_vec(hn_out, cur, pb, w, kc, vc, cc)
+    lm_head_proj(logits, hn_out, w)
+    let d2: f64 = 0.0
+    for d in 0..D {{
+      let dh: f64 = f64(hn_out[d]) - f64(cur[d])
+      d2 += dh * dh
+    }}
+    let delta: f64 = sqrt(d2)
+    let y1: usize = 0
+    let best_lg: f32 = logits[0]
+    for vi in 1..V {{
+      if logits[vi] > best_lg {{
+        best_lg = logits[vi]
+        y1 = vi
+      }}
+    }}
+    let best_lg64: f64 = f64(best_lg)
+    let r_cert: f64 = 0.0
+    let has_r: usize = 0
+    let y1_base: usize = LM + y1 * D
+    for j in 0..V {{
+      if j == y1 {{
+        continue
+      }}
+      let j_base: usize = LM + j * D
+      let dist2: f64 = 0.0
+      for d in 0..D {{
+        let dw: f64 = f64({w_y1}) - f64({w_j})
+        dist2 += dw * dw
+      }}
+      let mj: f64 = best_lg64 - f64(logits[j])
+      if dist2 <= 1e-30 {{
+        if mj <= 0.0 {{
+          r_cert = 0.0
+          has_r = 1
+          break
+        }}
+        continue
+      }}
+      let rj: f64 = mj / sqrt(dist2)
+      if rj < 0.0 {{
+        rj = 0.0
+      }}
+      if has_r == 0 || rj < r_cert {{
+        r_cert = rj
+        has_r = 1
+      }}
+    }}
+    if has_r == 0 {{
+      r_cert = 0.0
+    }}
+    k_out[0] = step + usize(1)
+    for d in 0..D {{ cur[d] = hn_out[d] }}
+    if y1 == y1_prev && delta < alpha64 * r_cert {{
+      break
+    }}
+    y1_prev = y1
   }}
 }}
 
@@ -833,6 +918,8 @@ def xl_source(c: Config, *, parallel_shards: int = 0, dtype: str = "f32") -> str
         w_off_d=wr("w[off + d]"),
         w_off_i=wr("w[off + i]"),
         w_emb=wr("w[tok[0] * D + d]"),
+        w_y1=wr("w[y1_base + d]"),
+        w_j=wr("w[j_base + d]"),
     )
 
 
@@ -918,10 +1005,13 @@ class XLModel:
         self.lib.xl_lm_head_proj.restype = None
         self.lib.xl_think_latent.argtypes = [F, F, ctypes.c_size_t, ctypes.c_size_t, W, F, F, F]
         self.lib.xl_think_latent.restype = None
+        self.lib.xl_think_latent_cert.argtypes = [F, F, U, F, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float, W, F, F, F]
+        self.lib.xl_think_latent_cert.restype = None
         self.logits = np.zeros(c.V, np.float32)
         self.hn = np.zeros(c.D, np.float32)
         self._tok = np.zeros(1, np.uintp)
         self._pos = np.zeros(1, np.uintp)
+        self._k_out = np.zeros(1, np.uintp)
         self._toks_buf = np.zeros(c.SMAX, np.uintp)
         self._out_toks = np.zeros(c.SMAX, np.uintp)
         if self.openmp and threads is not None:
@@ -1077,6 +1167,36 @@ class XLModel:
             )
             return self.logits.copy()
         return self.hn.copy()
+
+    def think_latent_cert(
+        self, h_init: np.ndarray, start_pos: int, k_max: int, *, alpha: float = 0.5
+    ) -> tuple[np.ndarray, int]:
+        sp = int(start_pos)
+        km = int(k_max)
+        a = float(alpha)
+        if km < 0:
+            raise ValueError(f"k_max must be >= 0, got {km}")
+        if sp < 0 or sp + km > self.c.SMAX:
+            raise ValueError(f"range [{sp}, {sp + km}) exceeds SMAX={self.c.SMAX}")
+        if not math.isfinite(a) or a < 0.0:
+            raise ValueError(f"alpha must be finite and >= 0.0, got {a}")
+        v = self._as_d_vec(h_init, avoid=(self.hn, self.logits))
+        F = ctypes.POINTER(ctypes.c_float)
+        U = ctypes.POINTER(ctypes.c_size_t)
+        self.lib.xl_think_latent_cert(
+            self.logits.ctypes.data_as(F),
+            self.hn.ctypes.data_as(F),
+            self._k_out.ctypes.data_as(U),
+            v.ctypes.data_as(F),
+            sp,
+            km,
+            ctypes.c_float(a),
+            self.weights.ctypes.data_as(self._w_ctype),
+            self.kc.ctypes.data_as(F),
+            self.vc.ctypes.data_as(F),
+            self.cc.ctypes.data_as(F),
+        )
+        return self.logits.copy(), int(self._k_out[0])
 
     def prefill(self, tokens: list[int], start_pos: int = 0, *, batched: bool = True) -> np.ndarray:
         ntok = len(tokens)

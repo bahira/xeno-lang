@@ -33,6 +33,7 @@ HARNESS_EXAMPLES = (
     "llama_tiny1m.xl",
     "llama_tiny1m_kv.xl",
     "certified_risk_scorer.xl",
+    "proof_of_thought_wasm.xl",
 )
 
 
@@ -109,6 +110,7 @@ def test_tiny_gpt_infer_smoke() -> None:
         ("llama_tiny1m.xl", []),
         ("llama_tiny1m_kv.xl", []),
         ("certified_risk_scorer.xl", ["--cert-json", str(EXAMPLES_DIR / "certified_risk_cert.json")]),
+        ("proof_of_thought_wasm.xl", []),
     ],
 )
 def test_harness_example_compiles_cleanly(filename: str, extra_args: list[str], tmp_path: Path) -> None:

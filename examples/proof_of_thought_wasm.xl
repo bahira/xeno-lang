@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT
+// examples/proof_of_thought_wasm.xl — Freestanding 0-import WASM32 SIMD128
+// Proof-of-Thought (PoT) kernel for XENO-MIND v2.
+//
+// Exports:
+//   pot_step_cert   : One latent residual-proj + RMSNorm + LM-head step with
+//                     exact global Cauchy-Schwarz stability radius and
+//                     chained F_{2^61 - 1} inner-product/Freivalds transcript.
+//   pot_verify_m61  : Exact F_{2^61 - 1} transcript & dot-product verifier.
+
+const D: usize = 64
+const V: usize = 32
+const EPS: f32 = 1e-5
+const QSCALE: f32 = 1024.0
+const M61: u64 = 2305843009213693951
+
+fn to_m61_i64(v: i64) -> u64 {
+  let m: u64 = M61
+  if v >= 0 {
+    return u64(v) % m
+  }
+  let mag: u64 = u64(-(v + 1)) + 1
+  let r: u64 = mag % m
+  if r == 0 {
+    return 0
+  }
+  return m - r
+}
+
+fn round_to_i64(x: f32) -> i64 {
+  if x >= 0.0 {
+    return i64(x + 0.5)
+  }
+  return -i64((-x) + 0.5)
+}
+
+@export
+fn pot_step_cert(
+  logits: f32[V],
+  hn_out: f32[D],
+  cert_out: f32[4],
+  proof_out: u64[4],
+  h_in: f32[D],
+  w_proj: f32[D][D],
+  w_emb: f32[V][D],
+  prev_hash: u64,
+  challenge: u64
+) -> void {
+  // 1. Residual linear projection: raw = h_in + W_proj * h_in
+  let raw: f32[D]
+  for i in 0..D {
+    let acc: f32 = 0.0
+    for j in 0..D {
+      acc += w_proj[i, j] * h_in[j]
+    }
+    raw[i] = h_in[i] + acc
+  }
+
+  // 2. RMSNorm: hn_out = raw / sqrt(mean(raw^2) + EPS)
+  let ss: f32 = 0.0
+  for i in 0..D {
+    ss += raw[i] * raw[i]
+  }
+  let rs: f32 = sqrt(ss / f32(D) + EPS)
+  let inv_rs: f32 = 1.0 / rs
+  for i in 0..D {
+    hn_out[i] = raw[i] * inv_rs
+  }
+
+  // 3. LM-head projection: logits = W_emb * hn_out
+  for k in 0..V {
+    let acc: f32 = 0.0
+    for j in 0..D {
+      acc += w_emb[k, j] * hn_out[j]
+    }
+    logits[k] = acc
+  }
+
+  // 4. Latent step delta = ||hn_out - h_in||_2
+  let d2: f32 = 0.0
+  for i in 0..D {
+    let diff: f32 = hn_out[i] - h_in[i]
+    d2 += diff * diff
+  }
+  let delta: f32 = sqrt(d2)
+
+  // 5. Argmax y1 and top-2 margin
+  let y1: usize = 0
+  let best: f32 = logits[0]
+  for k in 1..V {
+    if logits[k] > best {
+      best = logits[k]
+      y1 = k
+    }
+  }
+  let second_best: f32 = logits[0]
+  let has_second: bool = false
+  for k in 0..V {
+    if k != y1 {
+      if !has_second || logits[k] > second_best {
+        second_best = logits[k]
+        has_second = true
+      }
+    }
+  }
+  let margin: f32 = best - second_best
+
+  // 6. Exact global Cauchy-Schwarz radius across all j != y1
+  let r_cert_global: f32 = 0.0
+  let has_r: bool = false
+  for j in 0..V {
+    if j != y1 {
+      let gap: f32 = best - logits[j]
+      let dist2: f32 = 0.0
+      for d in 0..D {
+        let wdiff: f32 = w_emb[y1, d] - w_emb[j, d]
+        dist2 += wdiff * wdiff
+      }
+      let rj: f32 = 0.0
+      if gap > 0.0 && dist2 > 1e-24 {
+        rj = gap / sqrt(dist2)
+      }
+      if !has_r || rj < r_cert_global {
+        r_cert_global = rj
+        has_r = true
+      }
+    }
+  }
+
+  cert_out[0] = f32(y1)
+  cert_out[1] = margin
+  cert_out[2] = delta
+  cert_out[3] = r_cert_global
+
+  // 7. Quantized F_{2^61 - 1} Proof-of-Thought transcript
+  let m: u64 = M61
+  let prev_h: u64 = prev_hash % m
+  let ch: u64 = challenge % m
+  let dot_m61: u64 = 0
+  let fp_hn: u64 = 0
+  let ch_pow: u64 = 1
+
+  for d in 0..D {
+    let hq: i64 = round_to_i64(hn_out[d] * QSCALE)
+    let eq: i64 = round_to_i64(w_emb[y1, d] * QSCALE)
+    let hm: u64 = to_m61_i64(hq)
+    let em: u64 = to_m61_i64(eq)
+    dot_m61 = add_m61(dot_m61, mul_m61(hm, em))
+    fp_hn = add_m61(fp_hn, mul_m61(hm, ch_pow))
+    ch_pow = mul_m61(ch_pow, ch)
+  }
+
+  let h_t: u64 = add_m61(mul_m61(prev_h, ch), add_m61(dot_m61, fp_hn))
+  proof_out[0] = u64(y1)
+  proof_out[1] = dot_m61
+  proof_out[2] = fp_hn
+  proof_out[3] = h_t
+}
+
+@export
+fn pot_verify_m61(
+  hn_q: i64[D],
+  emb_row_q: i64[D],
+  claimed_dot: u64,
+  claimed_fp: u64,
+  expected_hash: u64,
+  prev_hash: u64,
+  challenge: u64
+) -> i64 {
+  let m: u64 = M61
+  let prev_h: u64 = prev_hash % m
+  let ch: u64 = challenge % m
+  let dot_m61: u64 = 0
+  let fp_hn: u64 = 0
+  let ch_pow: u64 = 1
+
+  for d in 0..D {
+    let hm: u64 = to_m61_i64(hn_q[d])
+    let em: u64 = to_m61_i64(emb_row_q[d])
+    dot_m61 = add_m61(dot_m61, mul_m61(hm, em))
+    fp_hn = add_m61(fp_hn, mul_m61(hm, ch_pow))
+    ch_pow = mul_m61(ch_pow, ch)
+  }
+
+  let h_t: u64 = add_m61(mul_m61(prev_h, ch), add_m61(dot_m61, fp_hn))
+  if dot_m61 == claimed_dot && fp_hn == claimed_fp && h_t == expected_hash {
+    return 1
+  }
+  return 0
+}
