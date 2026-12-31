@@ -49,6 +49,9 @@ xl-mind qubo --input problem.json --json                  # exact B&B (n<=32) or
 xl-mind tans --check-trace trace.json --json              # GPR-only tANS-11 sterile-cycle detector
 xl-mind lie --dim 64 --steps 100 --scale 0.08 --json      # isometric Block-SO(3) RevNet rollout
 xl-mind pot --wasm docs/assets/xeno_pot_v2.wasm --json    # 0-import Fiat-Shamir SHA-256 PoT v2 verify
+xl-mind-mcp --self-test                                   # zero-dep stdio MCP 2025-06-18 (10 tools / 3 res / 2 prompts)
+xl-mind mcp-config                                        # print Claude/Cursor/Codex JSON config
+xl-mind vertical portfolio --input portfolio.json --json  # auditable Ed25519 receipt (portfolio|placement|scheduling)
 ```
 
 Full reference, verified benchmarks, and honest limits: [`docs/XENO_MIND.md`](https://github.com/bahira/xeno-lang/blob/main/docs/XENO_MIND.md) · Interactive browser demo: [XENO-MIND PoT v2 Demo](https://bahira.github.io/xeno-lang/xeno_mind_demo.html).

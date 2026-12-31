@@ -53,10 +53,11 @@ xlc = "xlc:main"
 xlc-gpu = "xlc_gpu:cli"
 xl-lsp = "xl_lsp:main"
 xl-mind = "xl_mind:main"
+xl-mind-mcp = "xl_mind_mcp:main"
 
 [tool.setuptools]
 packages = ["xlc_core"]
-py-modules = ["xlc", "xlc_gpu", "xl_lsp", "xl_mind"]
+py-modules = ["xlc", "xlc_gpu", "xl_lsp", "xl_mind", "xl_mind_mcp"]
 
 [tool.setuptools.package-data]
 xlc_core = ["py.typed"]

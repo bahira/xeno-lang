@@ -1721,6 +1721,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_pot.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    sub.add_parser("mcp", help="Run zero-dependency stdio MCP 2025-06-18 server")
+    sub.add_parser("mcp-config", help="Print copy-pasteable MCP client configuration JSON")
+
+    p_vert = sub.add_parser("vertical", help="Run or verify auditable Ed25519 decision verticals")
+    p_vert.add_argument(
+        "domain",
+        choices=("portfolio", "placement", "scheduling"),
+        help="Decision vertical domain",
+    )
+    p_vert.add_argument("--input", required=True, help="JSON payload (or receipt with --verify) path or '-'")
+    p_vert.add_argument("--verify", action="store_true", help="Verify an existing receipt JSON instead of solving")
+    p_vert.add_argument("--sign-seed-hex", default=None, help="Optional 64-hex-char Ed25519 seed to sign receipt")
+    p_vert.add_argument("--decomp", action="store_true", help="Force decomposition/LNS solver")
+    p_vert.add_argument("--block-size", type=int, default=20, help="Decomposition block size")
+    p_vert.add_argument("--max-sweeps", type=int, default=6, help="Decomposition max sweeps")
+    p_vert.add_argument("--max-nodes", type=int, default=50_000_000, help="Max BnB nodes")
+    p_vert.add_argument("--json", action="store_true", help="Emit JSON output")
+
     return parser
 
 
@@ -1879,6 +1897,52 @@ def main(argv: Sequence[str] | None = None) -> int:
             ]
             _emit(data, args.json, lines)
             return 0 if data["ok"] else 1
+
+        if args.command == "mcp":
+            from xlc_core.mcp_mind import main as mcp_main
+
+            return int(mcp_main([]))
+
+        if args.command == "mcp-config":
+            from xlc_core.mcp_mind import print_client_config
+
+            print(print_client_config())
+            return 0
+
+        if args.command == "vertical":
+            from xlc_core.verticals import optimize_vertical, verify_receipt
+
+            payload = _read_json_input(args.input)
+            if not isinstance(payload, dict):
+                raise ValueError("vertical input JSON must be an object")
+            if args.verify:
+                data = verify_receipt(payload)
+                lines = [
+                    f"schema={data['schema']} ok={data['ok']} digest_ok={data['digest_ok']} "
+                    f"signature_ok={data['signature_ok']}",
+                ]
+                if data.get("errors"):
+                    lines.append("errors: " + "; ".join(data["errors"]))
+                _emit(data, args.json, lines)
+                return 0 if data["ok"] else 1
+            data = optimize_vertical(
+                args.domain,
+                payload,
+                max_nodes=args.max_nodes,
+                decomp=args.decomp if args.decomp else None,
+                block_size=args.block_size,
+                max_sweeps=args.max_sweeps,
+                sign_seed_hex=args.sign_seed_hex,
+            )
+            audit = data["audit"]
+            lines = [
+                f"domain={data['domain']} certified={data['certified']} feasible={audit['feasible']} "
+                f"net_objective={audit['net_objective']:.6g}",
+                f"selected_ids={data['decision']['selected_ids']}",
+                f"decision_sha256={data['decision_sha256']}",
+            ]
+            _emit(data, args.json, lines)
+            return 0
 
         parser.error(f"Unknown command: {args.command}")
         return 2

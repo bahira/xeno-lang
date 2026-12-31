@@ -51,5 +51,40 @@ xl-mind pot --wasm docs/assets/xeno_pot_v2.wasm --tamper none --json
 - `tANS-11` GPR-only: `0` FP/SIMD ops, `177.18 MB/s` @ `64 KiB`, lag-XOR sterile-cycle AUROC **`1.000`** (vs `L2-delta 0.426`).
 - `PoT v1` WASM: `8,525 B`, `0` imports, `2.657 us`/thought, `0.840 us`/verify.
 
+## MCP Server (`xl-mind-mcp`, zero-dep stdio `2025-06-18`)
+
+Pure Python 3.10+ stdlib server (`xlc_core/mcp_mind.py`, `xl_mind_mcp.py`, also `xl-mind mcp`) supporting NDJSON and `Content-Length` framing, batch arrays, and notification suppression.
+
+```bash
+xl-mind-mcp --self-test     # handshake + 10 tools + doctor + NQ=4 exact check
+xl-mind mcp-config          # print client JSON config
+```
+
+```json
+{
+  "mcpServers": {
+    "xl-mind": {
+      "command": "xl-mind-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+- **10 tools**: `xl_mind_info`, `xl_mind_doctor`, `xl_mind_solve_qubo`, `xl_mind_optimize_vertical`, `xl_mind_verify_receipt`, `xl_mind_tans_compress`, `xl_mind_tans_decompress`, `xl_mind_tans_cycle_check`, `xl_mind_lie_rollout`, `xl_mind_pot_verify`.
+- **3 resources**: `xl-mind://info`, `xl-mind://doctor`, `xl-mind://headers`.
+- **2 prompts**: `neuro_symbolic_qubo_audit`, `verifiable_edge_scorer`.
+
+## Auditable Verticals (`xlc_core/verticals.py`, `xl-mind vertical`)
+
+Bare Python 3.10+ stdlib wrappers producing canonical sorted-JSON SHA-256 receipts (`xl.mind.vertical.receipt.v1` and `xl.mind.score.receipt.v1`) with honest `certified` propagation and optional RFC 8032 Ed25519 signatures:
+
+```bash
+xl-mind vertical portfolio --input portfolio.json --json
+xl-mind vertical portfolio --input receipt.json --verify --json
+```
+
+Domains: `portfolio` (return vs covariance risk, cardinality, `max_per_sector=1`, conflict pairs), `placement` (priority, pairwise cost, anti-affinity), `scheduling` (coverage, fatigue, conflicts), and `score_verifiable_edge` (0-import WASM PoT v2 receipt).
+
 ## License
 SPDX-License-Identifier: MIT (clean-room).
