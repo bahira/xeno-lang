@@ -721,15 +721,58 @@
         }).then(function (mod) {
           if (mod && mod.instance && mod.instance.exports) {
             var ex = mod.instance.exports;
-            if (typeof ex.xl_qubo_solve_ising === "function" && ex.memory) {
+            if (
+              typeof ex.xl_qubo_wasm_reset === "function" &&
+              typeof ex.xl_qubo_wasm_alloc === "function" &&
+              typeof ex.xl_qubo_wasm_solve_qubo === "function" &&
+              ex.memory
+            ) {
               wasmSolver = ex;
-              document.getElementById("engineBadge").textContent = "ENGINE: WASM xeno_qubo_bnb.wasm";
-              document.getElementById("engineBadge").className = "badge";
+              var badge = document.getElementById("engineBadge");
+              if (badge) {
+                badge.textContent = "ENGINE: WASM xeno_qubo_bnb.wasm (0-imp SIMD128)";
+                badge.className = "badge";
+              }
+              runPlan();
             }
           }
         }).catch(function () {
           /* Silent fallback to pure-JS exact B&B. */
         });
+      }
+
+      function solveQuboExactWasm(qMat, n) {
+        if (!wasmSolver || typeof BigInt !== "function" || n < 1 || n > 32) {
+          return null;
+        }
+        try {
+          wasmSolver.xl_qubo_wasm_reset();
+          var qPtr = wasmSolver.xl_qubo_wasm_alloc(n * n * 8);
+          var outPtr = wasmSolver.xl_qubo_wasm_alloc(48);
+          if (!qPtr || !outPtr) return null;
+          new Float64Array(wasmSolver.memory.buffer, qPtr, n * n).set(qMat);
+          var tStart = performance.now();
+          var rc = wasmSolver.xl_qubo_wasm_solve_qubo(qPtr, n, BigInt(50000000), outPtr);
+          var latencyMs = performance.now() - tStart;
+          if (rc !== 0) return null;
+          var dv = new DataView(wasmSolver.memory.buffer, outPtr, 48);
+          var maskBig = dv.getBigUint64(0, true);
+          var bestQubo = dv.getFloat64(16, true);
+          var nodesVisited = Number(dv.getBigUint64(24, true));
+          var statesPruned = Number(dv.getBigUint64(32, true));
+          var certified = dv.getInt32(40, true) !== 0;
+          return {
+            mask: Number(maskBig) >>> 0,
+            qubo: bestQubo,
+            nodesVisited: nodesVisited,
+            statesPruned: statesPruned,
+            certified: certified,
+            latencyMs: latencyMs,
+            engine: "WASM SIMD128"
+          };
+        } catch (_err) {
+          return null;
+        }
       }
 
       function evalQubo(qMat, n, mask) {
@@ -930,7 +973,8 @@
           nodesVisited: nodesVisited,
           statesPruned: statesPruned,
           certified: true,
-          latencyMs: performance.now() - tStart
+          latencyMs: performance.now() - tStart,
+          engine: "JS exact"
         };
       }
 
@@ -1398,7 +1442,7 @@
 
         var sc = buildScenario(name, horizon, sw);
         var compiled = compileQubo(sc);
-        var certRes = solveQuboExactJs(compiled.q, horizon);
+        var certRes = solveQuboExactWasm(compiled.q, horizon) || solveQuboExactJs(compiled.q, horizon);
         var grdRes = greedySequentialQubo(compiled.q, horizon);
 
         var certObj = certRes.qubo + compiled.constOffset;
@@ -1423,7 +1467,7 @@
         document.getElementById("kpiGeo").textContent = certRoll.goalGeodesic.toFixed(3);
         var prunePct = (100.0 * certRes.statesPruned / (1 << horizon)).toFixed(1);
         document.getElementById("kpiNodes").textContent = certRes.nodesVisited.toLocaleString() + " / " + prunePct + "%";
-        document.getElementById("kpiTime").textContent = certRes.latencyMs.toFixed(2) + " ms (JS exact)";
+        document.getElementById("kpiTime").textContent = certRes.latencyMs.toFixed(2) + " ms (" + (certRes.engine || "JS exact") + ")";
 
         renderTimeline(horizon, certRes.mask, grdRes.mask);
         renderScene();

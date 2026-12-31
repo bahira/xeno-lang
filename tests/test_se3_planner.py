@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -19,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 NOTEBOOKS_DIR = REPO_ROOT / "notebooks"
 RUNTIME_DIR = REPO_ROOT / "runtime"
 HTML_PATH = REPO_ROOT / "docs" / "xeno_se3_planner.html"
+WASM_PATH = REPO_ROOT / "docs" / "assets" / "xeno_qubo_bnb.wasm"
 HEADER_PATH = RUNTIME_DIR / "xl_se3_planner.h"
 
 if str(NOTEBOOKS_DIR) not in sys.path:
@@ -302,3 +305,92 @@ def test_html_visualizer_offline_and_valid_js() -> None:
             js_path.write_text(js, encoding="utf-8")
             proc = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, check=False)
             assert proc.returncode == 0, f"node --check failed on script {idx}:\n{proc.stderr}"
+
+
+def test_html_wasm_qubo_wiring_and_parity(planner: se3p.Se3PlannerLib) -> None:
+    text = HTML_PATH.read_text(encoding="utf-8")
+    for sym in ("xl_qubo_wasm_reset", "xl_qubo_wasm_alloc", "xl_qubo_wasm_solve_qubo"):
+        assert sym in text, f"Missing WASM export check/call {sym} in {HTML_PATH}"
+    assert "xl_qubo_solve_ising" not in text, "Stale WASM export name xl_qubo_solve_ising still present"
+    assert WASM_PATH.is_file(), f"Missing WASM artifact: {WASM_PATH}"
+
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("XL_REQUIRE_WASM", "") == "1":
+            pytest.fail("node not found on PATH with XL_REQUIRE_WASM=1")
+        pytest.skip("node not found on PATH")
+
+    cases = []
+    for scenario in ("quadruped_gait", "drone_6dof_dock", "arm_grasp"):
+        h = 12
+        sc = se3p.make_scenario(scenario, h, latent_dim=24, lib=planner)
+        res = planner.plan_contacts(sc, max_nodes=0)
+        assert res["certified"] == 1
+        cases.append({
+            "scenario": scenario,
+            "n": h,
+            "q_flat": np.asarray(res["q_mat"], dtype=np.float64).reshape(-1).tolist(),
+            "c99_best_qubo": float(res["best_qubo"]),
+            "c99_best_mask": int(res["best_mask"]),
+        })
+
+    js = f"""
+import fs from "node:fs";
+const wasmBytes = fs.readFileSync({json.dumps(str(WASM_PATH))});
+const {{ instance }} = await WebAssembly.instantiate(wasmBytes, {{}});
+const ex = instance.exports;
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+function evalQubo(qFlat, n, mask) {{
+  let val = 0.0;
+  for (let i = 0; i < n; i++) {{
+    if ((mask >>> i) & 1) {{
+      val += qFlat[i * n + i];
+      for (let j = i + 1; j < n; j++) {{
+        if ((mask >>> j) & 1) val += qFlat[i * n + j] + qFlat[j * n + i];
+      }}
+    }}
+  }}
+  return val;
+}}
+const out = input.map((c) => {{
+  ex.xl_qubo_wasm_reset();
+  const qPtr = ex.xl_qubo_wasm_alloc(c.n * c.n * 8);
+  const outPtr = ex.xl_qubo_wasm_alloc(48);
+  new Float64Array(ex.memory.buffer, qPtr, c.n * c.n).set(c.q_flat);
+  const rc = ex.xl_qubo_wasm_solve_qubo(qPtr, c.n, 50000000n, outPtr);
+  const dv = new DataView(ex.memory.buffer, outPtr, 48);
+  const maskBig = dv.getBigUint64(0, true);
+  const mask = Number(maskBig) >>> 0;
+  return {{
+    scenario: c.scenario,
+    rc,
+    mask,
+    best_qubo: dv.getFloat64(16, true),
+    eval_qubo: evalQubo(c.q_flat, c.n, mask),
+    certified: dv.getInt32(40, true) !== 0,
+  }};
+}});
+console.log(JSON.stringify(out));
+"""
+    with tempfile.TemporaryDirectory(prefix="xl_se3_wasm_") as tmp:
+        mjs = Path(tmp) / "check.mjs"
+        mjs.write_text(js, encoding="utf-8")
+        proc = subprocess.run(
+            [node, str(mjs)],
+            input=json.dumps(cases),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Node WASM parity check failed:\n{proc.stderr}\n{proc.stdout}"
+        results = json.loads(proc.stdout)
+
+    for case, res in zip(cases, results):
+        assert res["rc"] == 0, f"{case['scenario']}: rc={res['rc']}"
+        assert res["certified"] is True, f"{case['scenario']}: not certified"
+        assert abs(res["best_qubo"] - case["c99_best_qubo"]) <= 1e-12, (
+            f"{case['scenario']}: wasm={res['best_qubo']} vs c99={case['c99_best_qubo']}"
+        )
+        assert abs(res["eval_qubo"] - case["c99_best_qubo"]) <= 1e-12, (
+            f"{case['scenario']}: eval={res['eval_qubo']} vs c99={case['c99_best_qubo']}"
+        )
