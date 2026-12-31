@@ -1651,11 +1651,17 @@ fn embed_q8h(h: f32[D], wq: i8[WT_Q], ws: f32[WT_S], tk: usize) -> void {{
   fwht_vec(h)
 }}
 
-fn forward_hidden(hn_out: f32[D], tok: usize[1], pos: usize[1],
-                  wq: i8[WT_Q], ws: f32[WT_S], wf: f32[WT_F],
-                  kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
+@export
+fn embed_token(out: f32[D], tok: usize, wq: i8[WT_Q], ws: f32[WT_S]) -> void {{
+  embed_q8h(out, wq, ws, tok)
+}}
+
+@export
+fn forward_hidden_vec(hn_out: f32[D], h_in: f32[D], pos: usize[1],
+                      wq: i8[WT_Q], ws: f32[WT_S], wf: f32[WT_F],
+                      kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
   let h: f32[D]
-  embed_q8h(h, wq, ws, tok[0])
+  for d in 0..D {{ h[d] = h_in[d] }}
   let rcos: f32[HALF]
   let rsin: f32[HALF]
   rope_sincos(rcos, rsin, pos[0])
@@ -1665,15 +1671,54 @@ fn forward_hidden(hn_out: f32[D], tok: usize[1], pos: usize[1],
   for d in 0..D {{ hn_out[d] = hn[d] }}
 }}
 
+fn forward_hidden(hn_out: f32[D], tok: usize[1], pos: usize[1],
+                  wq: i8[WT_Q], ws: f32[WT_S], wf: f32[WT_F],
+                  kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
+  let h_in: f32[D]
+  embed_token(h_in, tok[0], wq, ws)
+  forward_hidden_vec(hn_out, h_in, pos, wq, ws, wf, kc, vc, cc)
+}}
+
+@export
+fn lm_head_proj(logits: f32[V], hn_in: f32[D], wq: i8[WT_Q], ws: f32[WT_S]) -> void {{
+  let hn_rot: f32[D]
+  for d in 0..D {{ hn_rot[d] = hn_in[d] }}
+  fwht_vec(hn_rot)
+  mv_q8h(logits, wq, ws, LM, LM_S, hn_rot)
+}}
+
 @export
 fn forward(logits: f32[V], hn_out: f32[D], tok: usize[1], pos: usize[1],
            wq: i8[WT_Q], ws: f32[WT_S], wf: f32[WT_F],
            kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
   forward_hidden(hn_out, tok, pos, wq, ws, wf, kc, vc, cc)
-  let hn_rot: f32[D]
-  for d in 0..D {{ hn_rot[d] = hn_out[d] }}
-  fwht_vec(hn_rot)
-  mv_q8h(logits, wq, ws, LM, LM_S, hn_rot)
+  lm_head_proj(logits, hn_out, wq, ws)
+}}
+
+@export
+fn forward_embed(logits: f32[V], hn_out: f32[D], h_in: f32[D], pos: usize[1],
+                 wq: i8[WT_Q], ws: f32[WT_S], wf: f32[WT_F],
+                 kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
+  forward_hidden_vec(hn_out, h_in, pos, wq, ws, wf, kc, vc, cc)
+  lm_head_proj(logits, hn_out, wq, ws)
+}}
+
+@export
+fn think_latent(hn_out: f32[D], h_init: f32[D], start_pos: usize, n_steps: usize,
+                wq: i8[WT_Q], ws: f32[WT_S], wf: f32[WT_F],
+                kc: f32[NL][SMAX][KV], vc: f32[NL][SMAX][KV], cc: f32[NL][CK][D]) -> void {{
+  let cur: f32[D]
+  for d in 0..D {{ cur[d] = h_init[d] }}
+  if n_steps == 0 {{
+    for d in 0..D {{ hn_out[d] = cur[d] }}
+    return
+  }}
+  let pb: usize[1]
+  for step in 0..n_steps {{
+    pb[0] = start_pos + step
+    forward_hidden_vec(hn_out, cur, pb, wq, ws, wf, kc, vc, cc)
+    for d in 0..D {{ cur[d] = hn_out[d] }}
+  }}
 }}
 
 @export
@@ -2862,6 +2907,16 @@ void xl_generate_greedy_omega(
         self.lib.xl_prefill_batched.restype = None
         self.lib.xl_generate_greedy.argtypes = [U, F, F, SZ, SZ, SZ, I8, F, F, F, F, F]
         self.lib.xl_generate_greedy.restype = None
+        self.lib.xl_embed_token.argtypes = [F, SZ, I8, F]
+        self.lib.xl_embed_token.restype = None
+        self.lib.xl_forward_hidden_vec.argtypes = [F, F, U, I8, F, F, F, F, F]
+        self.lib.xl_forward_hidden_vec.restype = None
+        self.lib.xl_lm_head_proj.argtypes = [F, F, I8, F]
+        self.lib.xl_lm_head_proj.restype = None
+        self.lib.xl_forward_embed.argtypes = [F, F, F, U, I8, F, F, F, F, F]
+        self.lib.xl_forward_embed.restype = None
+        self.lib.xl_think_latent.argtypes = [F, F, SZ, SZ, I8, F, F, F, F, F]
+        self.lib.xl_think_latent.restype = None
 
         kv = c.NKV * c.HD
         self.kc = np.zeros((c.NL, c.SMAX, kv), np.float32)
@@ -2971,6 +3026,106 @@ void xl_generate_greedy_omega(
             self.cc.ctypes.data_as(F),
         )
         return self.logits.copy()
+
+    def _as_d_vec(self, arr: np.ndarray, *, avoid: tuple[np.ndarray, ...] = ()) -> np.ndarray:
+        v = np.ascontiguousarray(arr, dtype=np.float32)
+        if v.shape != (self.c.D,):
+            raise ValueError(f"expected shape ({self.c.D},), got {v.shape}")
+        for buf in avoid:
+            if np.shares_memory(v, buf):
+                v = v.copy()
+                break
+        return v
+
+    def embed_row(self, token: int) -> np.ndarray:
+        t = int(token)
+        if not (0 <= t < self.c.V):
+            raise ValueError(f"token {t} out of range [0, {self.c.V})")
+        F = ctypes.POINTER(ctypes.c_float)
+        I8 = ctypes.POINTER(ctypes.c_int8)
+        out = np.empty(self.c.D, dtype=np.float32)
+        self.lib.xl_embed_token(
+            out.ctypes.data_as(F),
+            t,
+            self.weights.wq.ctypes.data_as(I8),
+            self.weights.ws.ctypes.data_as(F),
+        )
+        return out
+
+    def project_logits(self, hn: np.ndarray) -> np.ndarray:
+        v = self._as_d_vec(hn, avoid=(self.logits,))
+        F = ctypes.POINTER(ctypes.c_float)
+        I8 = ctypes.POINTER(ctypes.c_int8)
+        self.lib.xl_lm_head_proj(
+            self.logits.ctypes.data_as(F),
+            v.ctypes.data_as(F),
+            self.weights.wq.ctypes.data_as(I8),
+            self.weights.ws.ctypes.data_as(F),
+        )
+        return self.logits.copy()
+
+    def step_embed(self, h_in: np.ndarray, pos: int, *, compute_logits: bool = False) -> np.ndarray:
+        p = int(pos)
+        if not (0 <= p < self.c.SMAX):
+            raise ValueError(f"pos {p} out of range [0, {self.c.SMAX})")
+        v = self._as_d_vec(h_in, avoid=(self.hn, self.logits))
+        self._pos[0] = p
+        F = ctypes.POINTER(ctypes.c_float)
+        U = ctypes.POINTER(ctypes.c_size_t)
+        if compute_logits:
+            self.lib.xl_forward_embed(
+                self.logits.ctypes.data_as(F),
+                self.hn.ctypes.data_as(F),
+                v.ctypes.data_as(F),
+                self._pos.ctypes.data_as(U),
+                *self._w_ptrs(),
+                self.kc.ctypes.data_as(F),
+                self.vc.ctypes.data_as(F),
+                self.cc.ctypes.data_as(F),
+            )
+            return self.logits.copy()
+        self.lib.xl_forward_hidden_vec(
+            self.hn.ctypes.data_as(F),
+            v.ctypes.data_as(F),
+            self._pos.ctypes.data_as(U),
+            *self._w_ptrs(),
+            self.kc.ctypes.data_as(F),
+            self.vc.ctypes.data_as(F),
+            self.cc.ctypes.data_as(F),
+        )
+        return self.hn.copy()
+
+    def think_latent(
+        self, h_init: np.ndarray, start_pos: int, n_steps: int, *, compute_logits: bool = False
+    ) -> np.ndarray:
+        sp = int(start_pos)
+        ns = int(n_steps)
+        if ns < 0:
+            raise ValueError(f"n_steps must be >= 0, got {ns}")
+        if sp < 0 or sp + ns > self.c.SMAX:
+            raise ValueError(f"range [{sp}, {sp + ns}) exceeds SMAX={self.c.SMAX}")
+        v = self._as_d_vec(h_init, avoid=(self.hn, self.logits))
+        F = ctypes.POINTER(ctypes.c_float)
+        self.lib.xl_think_latent(
+            self.hn.ctypes.data_as(F),
+            v.ctypes.data_as(F),
+            sp,
+            ns,
+            *self._w_ptrs(),
+            self.kc.ctypes.data_as(F),
+            self.vc.ctypes.data_as(F),
+            self.cc.ctypes.data_as(F),
+        )
+        if compute_logits:
+            I8 = ctypes.POINTER(ctypes.c_int8)
+            self.lib.xl_lm_head_proj(
+                self.logits.ctypes.data_as(F),
+                self.hn.ctypes.data_as(F),
+                self.weights.wq.ctypes.data_as(I8),
+                self.weights.ws.ctypes.data_as(F),
+            )
+            return self.logits.copy()
+        return self.hn.copy()
 
     def prefill(self, tokens: list[int], start_pos: int = 0, *, batched: bool = True) -> np.ndarray:
         ntok = len(tokens)

@@ -6,6 +6,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+### Added
+- **Continuous latent-thought C99/XL exports & Python bindings** in [`notebooks/models_xl.py`](notebooks/models_xl.py) and [`notebooks/models_xl_q8h.py`](notebooks/models_xl_q8h.py):
+  - Exported `forward_hidden_vec`, `forward_embed`, `lm_head_proj`, `think_latent` (plus `embed_token` for Q8H) with matching `embed_row()`, `project_logits()`, `step_embed()`, and `think_latent()` methods, bounds checks, and `restrict`-alias input copies when sharing memory with `self.hn`/`self.logits`. Preserved internal `forward_hidden` and `xl_generate_greedy_omega` contracts.
+- **Latent-thought vs discrete CoT falsification lab** ([`notebooks/latent_thought_lab.py`](notebooks/latent_thought_lab.py), MIT, clean-room) and unit tests ([`tests/test_latent_thought.py`](tests/test_latent_thought.py)):
+  - Experiment A (frozen `Qwen/Qwen3-0.6B`, `XL Q8H-VNNI 4T`): step latency (`step()` vs `think_latent(..., compute_logits=False)`) + 20-problem 2-shot benchmark (`A0_system1`, `A1_cot`, negative control `A2_raw_latent`, `A3_soft_top8`, `A4_cow_branch` via `KVCowFork`).
+  - Experiment B (online zero-memorization `MicroXLTransformer`, `D=64, NH=4, NKV=4, HD=16, FF=128, V=32, NL=2, SMAX=64`, `84,288` params): B1 multi-hop chains (`M0`, `M2_scratch`, `M1`, COCONUT `M2_chains`), compute-matched B2 branching DAGs with dead-end traps off `src` + unreachable decoy `TOK_GOAL` (`1400` branching steps for `M1_br` vs `M2_br`), linear ridge BFS frontier superposition probe (`frontier`/`true_only`/`trap_only`), and compiled `XLModel` (`f32`) export parity + latency benchmark.
+
+### Fixed
+- **Q8H `embed_token` / `forward_hidden_vec` Hadamard domain alignment** in `notebooks/models_xl_q8h.py`: `EMB` is stored in the Hadamard-rotated domain for tied LM-head projection, so `embed_token` now delegates to `embed_q8h` (applying `fwht_vec`) and `forward_hidden_vec` no longer applies `fwht_vec` on entry, keeping `embed_row()` and fed-back `hn` vectors in standard unrotated space (`cos > 0.999` vs dequantized FP32 row).
+
+### Verified
+- **Parity tests** (`test_latent_thought.py` + `test_models_xl_parity.py`): `32 passed` (incl. `f32`, `bf16`, `QD != D`, hybrid `("conv", "attn")`, Q8H scalar/VNNI/`omega_lm_head`, KV-cached `forward_latent` vs full recompute `< 1e-5`, and `MicroXLTransformer -> XLModel` `< 1e-4`).
+- **Experiment A — Frozen `Qwen/Qwen3-0.6B` (`XL Q8H-VNNI 4T`, `P=32`, `24` steps, `ROUNDS=3`)**:
+  - Step latency: `discrete=22.68 ms/step` vs **`latent=18.10 ms/step` (`1.25x` faster by skipping the 151,936-vocab LM head + FWHT)**.
+  - 20-problem 2-shot accuracy: `A0_system1=9/20` (arith `0/10`, lookup `9/10`, `333.9 ms`), **`A1_cot=20/20`** (`10/10`, `10/10`, `893.6 ms`), `A2_raw_latent=6/20` (`0/10`, `6/10`, `428.0 ms`, `cos_h0_h4=0.773`, `norm_ratio=1.565` — degrades A0), `A3_soft_top8=0/20` (`572.9 ms`, `mean_entropy=0.697` — collapses), `A4_cow_branch=19/20` (`9/10`, `10/10`, `1887.5 ms`, `arith_8` truncated `'Answer: 17'` at 28-tok cap; `1680` COW copies, `280` max pool pages).
+- **Experiment B — Trained `MicroXLTransformer` (`84,288` params, `torch_threads=1`, `bs=128`)**:
+  - B1 multi-hop chains: `M0_chains` `H1..OOD4 = 0.176..0.207`, `M2_scratch` (no curriculum) `0.176..0.215`, `M1_chains` (CoT) `1.000 / 1.000 / 0.992 / OOD4=0.773`, **`M2_chains`** (COCONUT) `K=3`: **`1.000 / 1.000 / 1.000 / OOD4=0.980`**, `K=4`: **`OOD4=1.000`** (diagonal test-time `K` scaling: `K=0` solves `H1=1.000/H2=0.000`, `K=1` `H2=1.000/H3=0.000`, `K=2` `H3=0.980/OOD4=0.000`).
+  - B2 branching DAGs (`1400` compute-matched branching steps): `M0_br` `0.512 / 0.484 / 0.480 / 0.488`, `M1_br` (CoT) `1.000 / 0.586 / 0.656 / OOD_BR4=0.598`, **`M2_br`** (COCONUT) `K=3`: **`1.000 / 0.988 / 0.992 / OOD_BR4=0.898`**, `K=4`: **`OOD_BR4=0.957`**.
+  - BFS frontier linear probe AUROC (`ev_br3`, `180/76`): `hop_1` `frontier` `m2_h0=1.000 / m2_h1=1.000` (`true_only 0.952/0.944`, `trap_only 0.950/0.945`) vs `m0_h0=0.608..0.656`, `rand=0.630..0.689`; `hop_2` `frontier` `m2_h1=0.999 / m2_h2=0.968` (`true_only 0.943/0.892`, `trap_only 0.922/0.913`) vs `m0_h0=0.579..0.589`, `rand=0.542..0.591`; `hop_3` `frontier` `m2_h2=0.997 / m2_h3=1.000` (`m0_h0=0.959` tracks the two `TOK_GOAL` endpoints without resolving reachability).
+  - Compiled `XLModel` (`f32`, `32` eval queries): `M0_br` `3.34e-6` (`32/32`, `198.4 us`), `M1_br` `1.34e-5` (`32/32`, `239.5 us`), `M2_br_k3` `1.24e-5` (`32/32`, `254.6 us`, `think_only=50.1 us`), `M2_chains_k4_ood4` `1.20e-5` (`32/32`, `218.0 us`, `think_only=54.0 us`).
+
 ## [2.3.0] - 2026-12-30
 
 ### Added
