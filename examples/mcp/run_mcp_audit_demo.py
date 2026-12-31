@@ -134,7 +134,7 @@ def run_demo() -> dict[str, Any]:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "xl-mind-audit-demo", "version": "2.6.0"},
+                "clientInfo": {"name": "xl-mind-audit-demo", "version": "2.6.1"},
             },
         )
         server_info = init_res.get("serverInfo", {})
@@ -243,6 +243,37 @@ def run_demo() -> dict[str, Any]:
             and (float(se3_data["max_ortho_err"]) < 1e-13)
         )
 
+        # Signed SE(3) receipt checks: honest PASS + tampered best_mask REJECT.
+        se3_rcpt_err, se3_rcpt = client.call_tool(
+            "xl_mind_plan_se3",
+            {"scenario": "quadruped_gait", "horizon": 12, "sign_seed_hex": DEMO_SEED_HEX},
+        )
+        se3_v_err, se3_v_data = client.call_tool(
+            "xl_mind_verify_receipt",
+            {"receipt": se3_rcpt},
+        )
+        checks["se3_receipt_signed"] = (
+            (not se3_rcpt_err)
+            and (not se3_v_err)
+            and (se3_rcpt.get("schema") == "xl.mind.se3.receipt.v1")
+            and (se3_v_data.get("ok") is True)
+            and (se3_v_data.get("digest_ok") is True)
+            and (se3_v_data.get("signature_ok") is True)
+        )
+
+        se3_tampered = copy.deepcopy(se3_rcpt)
+        se3_tampered["audit"]["best_mask"] = int(se3_tampered["audit"]["best_mask"]) ^ 1
+        se3_t_err, se3_t_data = client.call_tool(
+            "xl_mind_verify_receipt",
+            {"receipt": se3_tampered},
+        )
+        checks["se3_receipt_tampered_rejected"] = (
+            (not se3_t_err)
+            and (se3_t_data.get("ok") is False)
+            and (se3_t_data.get("digest_ok") is False)
+            and (se3_t_data.get("signature_ok") is False)
+        )
+
     all_ok = all(checks.values())
     return {
         "ok": all_ok,
@@ -268,6 +299,8 @@ def run_demo() -> dict[str, Any]:
             "ok": p_bad_data.get("ok"),
         },
         "se3_plan": se3_data,
+        "se3_receipt_verify": se3_v_data,
+        "se3_receipt_tampered": se3_t_data,
     }
 
 
@@ -308,6 +341,14 @@ def _print_human(summary: dict[str, Any]) -> None:
         f"se3_plan quadruped H=12:  {'PASS' if summary['checks']['se3_plan_certified'] else 'FAIL'} "
         f"(cert={se3.get('certified')}, mask={se3.get('best_mask')}, "
         f"ortho={float(se3.get('max_ortho_err', 1.0)):.2e}, obj={float(se3.get('best_obj', 0.0)):.3f})"
+    )
+    print(
+        f"se3_receipt signed:       {'PASS' if summary['checks']['se3_receipt_signed'] else 'FAIL'} "
+        f"(digest_ok={summary['se3_receipt_verify'].get('digest_ok')}, sig_ok={summary['se3_receipt_verify'].get('signature_ok')})"
+    )
+    print(
+        f"se3_receipt tamper mask:  {'REJECT (PASS)' if summary['checks']['se3_receipt_tampered_rejected'] else 'FAIL'} "
+        f"(digest_ok={summary['se3_receipt_tampered'].get('digest_ok')}, sig_ok={summary['se3_receipt_tampered'].get('signature_ok')})"
     )
     print("-" * 78)
     passed = sum(1 for v in summary["checks"].values() if v)

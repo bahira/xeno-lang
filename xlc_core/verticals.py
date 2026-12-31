@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from xlc_core import ed25519
-from xlc_core.mind import pot_verify_wasm, solve_qubo
+from xlc_core.mind import (
+    _compute_se3_switch_and_greedy,
+    plan_se3_contacts,
+    pot_verify_wasm,
+    solve_qubo,
+)
 
 __all__ = [
     "optimize_portfolio",
@@ -22,12 +27,15 @@ __all__ = [
     "optimize_scheduling",
     "optimize_vertical",
     "score_verifiable_edge",
+    "plan_se3_receipt",
     "verify_receipt",
 ]
 
 _VERTICAL_SCHEMA = "xl.mind.vertical.receipt.v1"
 _SCORE_SCHEMA = "xl.mind.score.receipt.v1"
+_SE3_SCHEMA = "xl.mind.se3.receipt.v1"
 _VALID_DOMAINS = frozenset({"portfolio", "placement", "scheduling"})
+_VALID_SE3_SCENARIOS = frozenset({"quadruped_gait", "drone_6dof_dock", "arm_grasp"})
 _MAX_N = 256
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
@@ -788,6 +796,74 @@ def score_verifiable_edge(
     return receipt
 
 
+def plan_se3_receipt(
+    scenario: str = "quadruped_gait",
+    horizon: int = 12,
+    switch_penalty: float | None = None,
+    max_nodes: int = 0,
+    latent_dim: int = 24,
+    sign_seed_hex: str | None = None,
+) -> dict[str, Any]:
+    """Wrap `plan_se3_contacts` into a canonical digest-anchored SE(3) receipt."""
+    if sign_seed_hex is not None:
+        _validate_seed_hex(sign_seed_hex)
+
+    se3_res = plan_se3_contacts(
+        scenario=scenario,
+        horizon=horizon,
+        switch_penalty=switch_penalty,
+        max_nodes=max_nodes,
+        latent_dim=latent_dim,
+    )
+    eff_switch_penalty, greedy_obj = _compute_se3_switch_and_greedy(
+        scenario=scenario,
+        horizon=horizon,
+        switch_penalty=switch_penalty,
+    )
+    best_mask = int(se3_res["best_mask"])
+    h = int(se3_res["horizon"])
+    best_bits = [(best_mask >> i) & 1 for i in range(h)]
+    certified = bool(se3_res["certified"])
+
+    payload: dict[str, Any] = {
+        "schema": _SE3_SCHEMA,
+        "domain": "se3_contact_plan",
+        "scenario": str(se3_res["scenario"]),
+        "horizon": h,
+        "switch_penalty": float(eff_switch_penalty),
+        "latent_dim": int(se3_res["latent_dim"]),
+        "certified": certified,
+        "plan": {
+            "solver": str(se3_res["solver"]),
+            "best_mask": best_mask,
+            "best_bits": best_bits,
+            "best_qubo": float(se3_res["best_qubo"]),
+            "const_offset": float(se3_res["const_offset"]),
+            "elapsed_ms": float(se3_res["elapsed_ms"]),
+        },
+        "audit": {
+            "certified": certified,
+            "best_mask": best_mask,
+            "best_bits": best_bits,
+            "best_obj": float(se3_res["best_obj"]),
+            "greedy_obj": float(greedy_obj),
+            "max_ortho_err": float(se3_res["max_ortho_err"]),
+            "latent_norm_drift": float(se3_res["latent_norm_drift"]),
+            "goal_geodesic_dist": float(se3_res["goal_geodesic"]),
+            "nodes_visited": int(se3_res["nodes_visited"]),
+            "pruned_subtrees": int(se3_res["states_pruned"]),
+            "wasm_parity_ready": True,
+        },
+    }
+
+    receipt_sha256 = _sha256_hex(payload)
+    receipt = dict(payload)
+    receipt["receipt_sha256"] = receipt_sha256
+    if sign_seed_hex is not None:
+        receipt["signature"] = _sign_digest_hex(receipt_sha256, sign_seed_hex)
+    return receipt
+
+
 # ---------------------------------------------------------------------------
 # Receipt verification
 # ---------------------------------------------------------------------------
@@ -1031,6 +1107,163 @@ def _check_score_consistency(receipt: dict[str, Any], errors: list[str]) -> None
         errors.append(f"invalid mode: {mode!r}")
 
 
+def _check_se3_consistency(receipt: dict[str, Any], errors: list[str]) -> None:
+    scenario = receipt.get("scenario")
+    if scenario not in _VALID_SE3_SCENARIOS:
+        errors.append(f"invalid scenario: {scenario!r}")
+
+    horizon = receipt.get("horizon")
+    horizon_valid = (
+        isinstance(horizon, int)
+        and not isinstance(horizon, bool)
+        and 1 <= horizon <= 24
+    )
+    if not horizon_valid:
+        errors.append("horizon must be an int in [1, 24]")
+
+    latent_dim = receipt.get("latent_dim")
+    if (
+        isinstance(latent_dim, bool)
+        or not isinstance(latent_dim, int)
+        or latent_dim < 0
+        or latent_dim > 64
+    ):
+        errors.append("latent_dim must be an int in [0, 64]")
+
+    sw = receipt.get("switch_penalty")
+    if isinstance(sw, bool) or not isinstance(sw, (int, float)) or not math.isfinite(float(sw)):
+        errors.append("switch_penalty must be a finite real number")
+
+    plan = receipt.get("plan")
+    audit = receipt.get("audit")
+    if not isinstance(plan, dict) or not isinstance(audit, dict):
+        errors.append("plan and audit must be dicts")
+        return
+
+    best_bits = audit.get("best_bits")
+    bits_valid = isinstance(best_bits, list) and all(
+        isinstance(b, int) and not isinstance(b, bool) and b in (0, 1)
+        for b in best_bits
+    )
+    if not bits_valid:
+        errors.append("audit.best_bits must be a list of 0/1 ints")
+    elif horizon_valid and len(best_bits) != horizon:
+        errors.append(f"len(audit.best_bits)={len(best_bits)} != horizon={horizon}")
+
+    best_mask = audit.get("best_mask")
+    mask_valid = (
+        isinstance(best_mask, int) and not isinstance(best_mask, bool) and best_mask >= 0
+    )
+    if not mask_valid:
+        errors.append("audit.best_mask must be a non-negative int")
+    elif bits_valid:
+        expected_mask = 0
+        for i, b in enumerate(best_bits):
+            if b:
+                expected_mask |= 1 << i
+        if best_mask != expected_mask:
+            errors.append(
+                f"audit.best_mask={best_mask} inconsistent with audit.best_bits (expected {expected_mask})"
+            )
+
+    if "best_mask" in plan:
+        pm = plan["best_mask"]
+        if isinstance(pm, bool) or not isinstance(pm, int) or pm < 0:
+            errors.append("plan.best_mask must be a non-negative int")
+        elif mask_valid and pm != best_mask:
+            errors.append(f"plan.best_mask={pm} != audit.best_mask={best_mask}")
+
+    if "best_bits" in plan:
+        pb = plan["best_bits"]
+        if not isinstance(pb, list) or not all(
+            isinstance(b, int) and not isinstance(b, bool) and b in (0, 1) for b in pb
+        ):
+            errors.append("plan.best_bits must be a list of 0/1 ints")
+        elif bits_valid and pb != best_bits:
+            errors.append("plan.best_bits != audit.best_bits")
+
+    for name in ("best_obj", "greedy_obj", "max_ortho_err", "latent_norm_drift", "goal_geodesic_dist"):
+        val = audit.get(name)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            errors.append(f"audit.{name} must be a finite real number")
+
+    max_ortho = audit.get("max_ortho_err")
+    if (
+        not isinstance(max_ortho, bool)
+        and isinstance(max_ortho, (int, float))
+        and math.isfinite(float(max_ortho))
+        and float(max_ortho) < 0.0
+    ):
+        errors.append("audit.max_ortho_err must be >= 0")
+
+    latent_drift = audit.get("latent_norm_drift")
+    if (
+        not isinstance(latent_drift, bool)
+        and isinstance(latent_drift, (int, float))
+        and math.isfinite(float(latent_drift))
+        and float(latent_drift) < 0.0
+    ):
+        errors.append("audit.latent_norm_drift must be >= 0")
+
+    goal_geo = audit.get("goal_geodesic_dist")
+    if (
+        not isinstance(goal_geo, bool)
+        and isinstance(goal_geo, (int, float))
+        and math.isfinite(float(goal_geo))
+        and float(goal_geo) < 0.0
+    ):
+        errors.append("audit.goal_geodesic_dist must be >= 0")
+
+    for name in ("nodes_visited", "pruned_subtrees"):
+        val = audit.get(name)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            errors.append(f"audit.{name} must be a non-negative int")
+
+    if not isinstance(audit.get("wasm_parity_ready"), bool):
+        errors.append("audit.wasm_parity_ready must be a bool")
+
+    audit_cert = audit.get("certified")
+    if not isinstance(audit_cert, bool):
+        errors.append("audit.certified must be a bool")
+    if "certified" in receipt:
+        top_cert = receipt["certified"]
+        if not isinstance(top_cert, bool):
+            errors.append("certified must be a bool")
+        elif isinstance(audit_cert, bool) and top_cert is not audit_cert:
+            errors.append(f"certified={top_cert} != audit.certified={audit_cert}")
+    if "certified" in plan:
+        plan_cert = plan["certified"]
+        if not isinstance(plan_cert, bool):
+            errors.append("plan.certified must be a bool")
+        elif isinstance(audit_cert, bool) and plan_cert is not audit_cert:
+            errors.append(f"plan.certified={plan_cert} != audit.certified={audit_cert}")
+
+    for name in ("best_qubo", "const_offset", "elapsed_ms"):
+        if name in plan:
+            val = plan[name]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                errors.append(f"plan.{name} must be a finite real number")
+
+    if (
+        "best_qubo" in plan
+        and "const_offset" in plan
+        and not isinstance(plan["best_qubo"], bool)
+        and isinstance(plan["best_qubo"], (int, float))
+        and math.isfinite(float(plan["best_qubo"]))
+        and not isinstance(plan["const_offset"], bool)
+        and isinstance(plan["const_offset"], (int, float))
+        and math.isfinite(float(plan["const_offset"]))
+        and not isinstance(audit.get("best_obj"), bool)
+        and isinstance(audit.get("best_obj"), (int, float))
+        and math.isfinite(float(audit["best_obj"]))
+    ):
+        expected_obj = float(plan["best_qubo"]) + float(plan["const_offset"])
+        if not math.isclose(expected_obj, float(audit["best_obj"]), rel_tol=1e-9, abs_tol=1e-9):
+            errors.append(
+                f"audit.best_obj={audit['best_obj']} != plan.best_qubo({plan['best_qubo']}) + plan.const_offset({plan['const_offset']})"
+            )
+
+
 def verify_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     """Verify canonical SHA-256 digest, optional Ed25519 signature, and invariants."""
     errors: list[str] = []
@@ -1046,7 +1279,7 @@ def verify_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     schema = receipt.get("schema")
     if schema == _VERTICAL_SCHEMA:
         digest_key = "decision_sha256"
-    elif schema == _SCORE_SCHEMA:
+    elif schema in (_SCORE_SCHEMA, _SE3_SCHEMA):
         digest_key = "receipt_sha256"
     else:
         return {
@@ -1079,8 +1312,10 @@ def verify_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
 
     if schema == _VERTICAL_SCHEMA:
         _check_vertical_consistency(receipt, errors)
-    else:
+    elif schema == _SCORE_SCHEMA:
         _check_score_consistency(receipt, errors)
+    else:
+        _check_se3_consistency(receipt, errors)
 
     overall_ok = digest_ok and (sig_ok is not False) and (len(errors) == 0)
     return {

@@ -25,7 +25,7 @@ from .facts import sign_facts_receipt
 from .paths import default_simd_flags, find_lib_dir, find_runtime_dir
 
 DEFAULT_BENCH_DIM = 1024
-_COMPILER_VERSION = "2.6.0"
+_COMPILER_VERSION = "2.6.1"
 
 _ELEM_BYTES: dict[str, int] = {
     "f32": 4,

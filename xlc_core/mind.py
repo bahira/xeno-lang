@@ -1412,6 +1412,58 @@ def plan_se3_contacts(
     }
 
 
+def _compute_se3_switch_and_greedy(
+    scenario: str,
+    horizon: int,
+    switch_penalty: float | None,
+) -> tuple[float, float]:
+    """Compute effective switch_penalty and sequential-greedy objective (zero NumPy)."""
+    lib = _load_se3_planner_lib()
+    sc = _build_se3_scenario(scenario, horizon, 0, switch_penalty, lib)
+    sw = float(sc["switch_penalty"])
+    duty = float(sc["duty_weight"])
+    m_target = float(sc["m_target"])
+    lin_cost = sc["step_lin_cost"]
+    j_flat = sc["j_mode_flat"]
+
+    q = [0.0] * (horizon * horizon)
+    for i in range(horizon):
+        q[i * horizon + i] = float(lin_cost[i])
+    for t in range(horizon - 1):
+        q[t * horizon + t] += sw
+        q[(t + 1) * horizon + (t + 1)] += sw
+        q[t * horizon + (t + 1)] -= sw
+        q[(t + 1) * horizon + t] -= sw
+    diag_duty = duty * (1.0 - 2.0 * m_target)
+    for r in range(horizon):
+        q[r * horizon + r] += diag_duty
+        for c in range(r + 1, horizon):
+            q[r * horizon + c] += duty
+            q[c * horizon + r] += duty
+    for k in range(horizon * horizon):
+        q[k] += float(j_flat[k])
+
+    mask = 0
+    for t in range(horizon):
+        delta = q[t * horizon + t]
+        for s in range(t):
+            if (mask >> s) & 1:
+                delta += q[s * horizon + t] + q[t * horizon + s]
+        if delta < 0.0:
+            mask |= 1 << t
+
+    q_val = 0.0
+    for i in range(horizon):
+        if (mask >> i) & 1:
+            q_val += q[i * horizon + i]
+            for j in range(i + 1, horizon):
+                if (mask >> j) & 1:
+                    q_val += q[i * horizon + j] + q[j * horizon + i]
+    const_offset = duty * m_target * m_target
+    return sw, float(q_val + const_offset)
+
+
+
 # ---------------------------------------------------------------------------
 # Freestanding 0-import WASM32 SIMD128 Proof-of-Thought verifier
 # ---------------------------------------------------------------------------
@@ -2164,6 +2216,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_se3.add_argument("--switch-penalty", type=float, default=None, help="Override mode-switch penalty")
     p_se3.add_argument("--max-nodes", type=int, default=0, help="Max B&B nodes (0 = unlimited exact)")
     p_se3.add_argument("--latent-dim", type=int, default=24, help="Block-SO(3) latent dimension (0..64)")
+    p_se3.add_argument("--receipt", action="store_true", help="Emit canonical xl.mind.se3.receipt.v1 JSON receipt")
+    p_se3.add_argument("--sign-seed-hex", default=None, help="Optional 64-hex-char Ed25519 seed to sign receipt (implies --receipt)")
     p_se3.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_pot = sub.add_parser("pot", help="Verify 0-import WASM32 SIMD128 Proof-of-Thought")
@@ -2348,6 +2402,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "se3":
+            if args.receipt or args.sign_seed_hex is not None:
+                from xlc_core.verticals import plan_se3_receipt
+
+                data = plan_se3_receipt(
+                    scenario=args.scenario,
+                    horizon=args.horizon,
+                    switch_penalty=args.switch_penalty,
+                    max_nodes=args.max_nodes,
+                    latent_dim=args.latent_dim,
+                    sign_seed_hex=args.sign_seed_hex,
+                )
+                audit = data["audit"]
+                lines = [
+                    f"schema={data['schema']} scenario={data['scenario']} horizon={data['horizon']} "
+                    f"latent_dim={data['latent_dim']} certified={audit['certified']}",
+                    f"best_mask={audit['best_mask']} best_obj={audit['best_obj']:.12g} "
+                    f"greedy_obj={audit['greedy_obj']:.12g}",
+                    f"max_ortho_err={audit['max_ortho_err']:.3e} latent_norm_drift={audit['latent_norm_drift']:.3e} "
+                    f"goal_geodesic_dist={audit['goal_geodesic_dist']:.6g}",
+                    f"receipt_sha256={data['receipt_sha256']}",
+                ]
+                if "signature" in data:
+                    lines.append(
+                        f"signature={data['signature']['alg']}:{data['signature']['public_key_hex'][:16]}..."
+                    )
+                _emit(data, args.json, lines)
+                return 0
             data = plan_se3_contacts(
                 scenario=args.scenario,
                 horizon=args.horizon,

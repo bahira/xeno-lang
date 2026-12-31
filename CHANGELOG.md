@@ -6,6 +6,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-31
+
+### Added
+- **Canonical Ed25519 SE(3) receipts (`xl.mind.se3.receipt.v1`) end-to-end** ([`xlc_core/verticals.py`](xlc_core/verticals.py), [`xlc_core/mind.py`](xlc_core/mind.py), [`xlc_core/mcp_mind.py`](xlc_core/mcp_mind.py), [`docs/xeno_se3_planner.html`](docs/xeno_se3_planner.html), [`docs/xeno_receipt_verifier.html`](docs/xeno_receipt_verifier.html), [`tests/test_se3_receipts.py`](tests/test_se3_receipts.py)): canonical sorted-JSON SHA-256 + RFC 8032 Ed25519 signing/verification across Python, `xl-mind se3 --receipt [--sign-seed-hex]`, MCP `xl_mind_plan_se3` (`emit_receipt`/`sign_seed_hex`), and offline browser UIs (cross-language Node ↔ Python parity, zero CDNs, `examples/mcp/run_mcp_audit_demo.py` **`14/14 PASS`**).
+- **Lean 4.16.0 Section 5 (`SE(3)` rigid-body group & isometric action)** ([`proofs/XenoMind.lean`](proofs/XenoMind.lean), [`tests/test_lean4_proofs.py`](tests/test_lean4_proofs.py)): added `Mat3`, `IsOrthogonal3`, `SE3`, `se3Compose`, `se3Inv`, `se3Act`, and 22 public + 10 private theorems (**97 total: 82 public, 15 private**; `0 import`, `0 sorry`, `0 axiom`, `0 Mathlib`, `0` warnings; `#print axioms ⊆ {propext, Quot.sound}`).
+- **Portable AVX2 Q8H prefill + decode wired into `XLQ8HModel`** ([`notebooks/models_xl_q8h.py`](notebooks/models_xl_q8h.py), [`tests/test_q8h_prefill_tiled.py`](tests/test_q8h_prefill_tiled.py)): added `xl_q8h_avx2_mv_g64`, unified `xl_q8h_simd_{mv,mm}_g64` dispatch, `host_has_avx2()` (`XL_AVX2=0` opt-out), and `use_avx2` auto-fallback (`use_vnni > use_avx2 > scalar`). End-to-end `Qwen/Qwen2.5-0.5B-Instruct` CPU prefill (`4T`, `g=64`): `XL-VNNI` `341.8 tok/s` (`1.50×` vs PT-BF16) at `T=64` and `373.9 tok/s` (`1.38×`) at `T=128`; `XL-AVX2` `275.0 tok/s` (`1.20×`) at `T=64` and `282.6 tok/s` (`1.05×`) at `T=128` (`cos >= 0.999605`, exact argmax match).
+
 ## [2.6.0] - 2026-12-31
 
 ### Added

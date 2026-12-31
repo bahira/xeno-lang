@@ -188,7 +188,7 @@ def test_stdio_ndjson_framing_batch_and_errors():
     assert r_init["id"] == 1
     assert r_init["result"]["protocolVersion"] == "2025-06-18"
     assert r_init["result"]["serverInfo"]["name"] == "xl-mind-mcp"
-    assert r_init["result"]["serverInfo"]["version"] == "2.6.0"
+    assert r_init["result"]["serverInfo"]["version"] == "2.6.1"
     assert set(r_init["result"]["capabilities"].keys()) == {"tools", "resources", "prompts"}
 
     assert r_ping == {"jsonrpc": "2.0", "id": 2, "result": {}}
@@ -629,4 +629,18 @@ def test_tool_plan_se3_and_errors():
     assert cli_out["best_mask"] == se3["best_mask"]
     assert abs(cli_out["best_obj"] - se3["best_obj"]) < 1e-12
     assert cli_out["max_ortho_err"] < 1e-13
+
+    # Optional receipt emission via emit_receipt / sign_seed_hex
+    is_err, se3_rec = _call_tool(
+        srv,
+        "xl_mind_plan_se3",
+        {"scenario": "quadruped_gait", "horizon": 12, "sign_seed_hex": "01" * 32},
+    )
+    assert not is_err, se3_rec
+    assert se3_rec["schema"] == "xl.mind.se3.receipt.v1"
+    assert se3_rec["signature"]["alg"] == "ed25519"
+    is_err, se3_ver = _call_tool(srv, "xl_mind_verify_receipt", {"receipt": se3_rec})
+    assert not is_err, se3_ver
+    assert se3_ver["ok"] is True and se3_ver["digest_ok"] is True and se3_ver["signature_ok"] is True
+
 

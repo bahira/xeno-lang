@@ -35,7 +35,7 @@ __all__ = [
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "xl-mind-mcp"
-SERVER_VERSION = "2.6.0"
+SERVER_VERSION = "2.6.1"
 
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
@@ -298,7 +298,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "xl_mind_verify_receipt",
-        "description": "Verify a cryptographic optimization receipt produced by xl_mind_optimize_vertical.",
+        "description": "Verify a cryptographic receipt (xl.mind.vertical.receipt.v1, xl.mind.score.receipt.v1, or xl.mind.se3.receipt.v1).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -402,6 +402,8 @@ TOOLS: list[dict[str, Any]] = [
                 "switch_penalty": {"type": ["number", "null"]},
                 "max_nodes": {"type": "integer", "minimum": 0},
                 "latent_dim": {"type": "integer", "minimum": 0, "maximum": 64},
+                "sign_seed_hex": {"type": "string"},
+                "emit_receipt": {"type": "boolean"},
             },
             "additionalProperties": False,
         },
@@ -658,6 +660,23 @@ def _tool_plan_se3(args: dict[str, Any]) -> dict[str, Any]:
         switch_penalty = _require_number(args["switch_penalty"], "switch_penalty")
     max_nodes = _require_int(args["max_nodes"], "max_nodes", minimum=0) if "max_nodes" in args else 0
     latent_dim = _require_int(args["latent_dim"], "latent_dim", minimum=0, maximum=64) if "latent_dim" in args else 24
+    emit_receipt = _require_bool(args["emit_receipt"], "emit_receipt") if "emit_receipt" in args else False
+    sign_seed_hex: str | None = None
+    if "sign_seed_hex" in args and args["sign_seed_hex"] is not None:
+        sign_seed_hex = _require_str(args["sign_seed_hex"], "sign_seed_hex")
+
+    if emit_receipt or sign_seed_hex is not None:
+        from xlc_core.verticals import plan_se3_receipt
+
+        return plan_se3_receipt(
+            scenario=scenario,
+            horizon=horizon,
+            switch_penalty=switch_penalty,
+            max_nodes=max_nodes,
+            latent_dim=latent_dim,
+            sign_seed_hex=sign_seed_hex,
+        )
+
     return mind.plan_se3_contacts(
         scenario=scenario,
         horizon=horizon,

@@ -22,7 +22,7 @@ def test_mcp_server_manifest() -> None:
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     assert data["name"] == SERVER_NAME == "xl-mind-mcp"
-    assert data["version"] == SERVER_VERSION == "2.6.0"
+    assert data["version"] == SERVER_VERSION == "2.6.1"
     assert data["protocolVersion"] == PROTOCOL_VERSION == "2025-06-18"
     assert data["package"] == "xl-lang"
     assert data["transport"] == "stdio"
@@ -134,11 +134,15 @@ def test_run_mcp_audit_demo_end_to_end() -> None:
     summary = json.loads(proc.stdout)
     assert summary["ok"] is True
     assert summary["checks"]
-    assert len(summary["checks"]) == 12
+    assert len(summary["checks"]) == 14
     assert all(val is True for val in summary["checks"].values())
     assert summary["checks"]["se3_plan_certified"] is True
+    assert summary["checks"]["se3_receipt_signed"] is True
+    assert summary["checks"]["se3_receipt_tampered_rejected"] is True
     assert summary["se3_plan"]["certified"] is True
     assert summary["se3_plan"]["max_ortho_err"] < 1e-13
+    assert summary["se3_receipt_verify"]["ok"] is True
+    assert summary["se3_receipt_tampered"]["ok"] is False
     assert summary["verify_tampered"]["ok"] is False
     assert summary["pot_tampered"]["tamper_detected"] is True
 
@@ -170,7 +174,7 @@ def test_docs_mcp_covers_tools_and_install() -> None:
     assert doc_path.is_file()
     text = doc_path.read_text(encoding="utf-8")
 
-    assert "xl-lang==2.6.0" in text
+    assert "xl-lang==2.6.1" in text
     assert "smithery.yaml" in text
     assert "xl-mind se3" in text
     assert "Claude Desktop" in text

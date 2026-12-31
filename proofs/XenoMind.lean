@@ -12,6 +12,7 @@ Sections:
   3. `Block-SO(3)` Rodrigues Isometry & Invertible RevNet Coupling
      (mirroring `runtime/xl_lie_so3.h`)
   4. `Proof-of-Thought v2` `F_{2^61-1}` Freivalds Bilinear Completeness
+  5. `SE(3)` Rigid-Body Group & Isometric Action
 -/
 
 namespace XenoMind
@@ -920,6 +921,257 @@ theorem freivalds_matvec_complete_m61 (K J : Nat)
     (sumRange K (fun k => v k * sumRange J (fun j => W k j * h j))) % mersenne61 =
     (sumRange J (fun j => sumRange K (fun k => v k * W k j) * h j)) % mersenne61 :=
   freivalds_matvec_complete K J v W h mersenne61 mersenne61_pos
+
+/-! ## Section 5: SE(3) Rigid-Body Group & Isometric Action -/
+
+/-- 3×3 integer matrix stored as three row vectors. -/
+abbrev Mat3 := Vec3 × Vec3 × Vec3
+
+/-- 3×3 identity matrix. -/
+def id3 : Mat3 := ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+
+/-- 3×3 matrix transpose. -/
+def transpose3 (A : Mat3) : Mat3 :=
+  ((A.1.1, A.2.1.1, A.2.2.1),
+   (A.1.2.1, A.2.1.2.1, A.2.2.2.1),
+   (A.1.2.2, A.2.1.2.2, A.2.2.2.2))
+
+/-- Matrix-vector product `A v`. -/
+def apply3 (A : Mat3) (v : Vec3) : Vec3 :=
+  (dot3 A.1 v, dot3 A.2.1 v, dot3 A.2.2 v)
+
+/-- 3×3 matrix multiplication `A B`. -/
+def mul3 (A B : Mat3) : Mat3 :=
+  let Bt := transpose3 B
+  ((dot3 A.1 Bt.1, dot3 A.1 Bt.2.1, dot3 A.1 Bt.2.2),
+   (dot3 A.2.1 Bt.1, dot3 A.2.1 Bt.2.1, dot3 A.2.1 Bt.2.2),
+   (dot3 A.2.2 Bt.1, dot3 A.2.2 Bt.2.1, dot3 A.2.2 Bt.2.2))
+
+/-- Orthogonality predicate `Rᵀ R = I ∧ R Rᵀ = I`. -/
+def IsOrthogonal3 (R : Mat3) : Prop :=
+  mul3 (transpose3 R) R = id3 ∧ mul3 R (transpose3 R) = id3
+
+/-- Rigid-body transformation `(R, t)` in `SE(3)`. -/
+structure SE3 where
+  R : Mat3
+  t : Vec3
+
+/-- Identity rigid-body transformation `(I, 0)`. -/
+def se3Id : SE3 := ⟨id3, (0, 0, 0)⟩
+
+/-- Group composition `(R₁, t₁) ∘ (R₂, t₂) = (R₁ R₂, R₁ t₂ + t₁)`. -/
+def se3Compose (g h : SE3) : SE3 :=
+  ⟨mul3 g.R h.R, vec3Add (apply3 g.R h.t) g.t⟩
+
+/-- Group inverse `(R, t)⁻¹ = (Rᵀ, -Rᵀ t)`. -/
+def se3Inv (g : SE3) : SE3 :=
+  ⟨transpose3 g.R, scale3 (-1) (apply3 (transpose3 g.R) g.t)⟩
+
+/-- Rigid-body action on a 3D point: `g · p = R p + t`. -/
+def se3Act (g : SE3) (p : Vec3) : Vec3 :=
+  vec3Add (apply3 g.R p) g.t
+
+private theorem bilinear3_assoc
+    (a1 a2 a3 : Int)
+    (b11 b12 b13 b21 b22 b23 b31 b32 b33 : Int)
+    (c1 c2 c3 : Int) :
+    (a1 * b11 + a2 * b21 + a3 * b31) * c1 +
+    (a1 * b12 + a2 * b22 + a3 * b32) * c2 +
+    (a1 * b13 + a2 * b23 + a3 * b33) * c3 =
+    a1 * (b11 * c1 + b12 * c2 + b13 * c3) +
+    a2 * (b21 * c1 + b22 * c2 + b23 * c3) +
+    a3 * (b31 * c1 + b32 * c2 + b33 * c3) := by
+  simp only [Int.add_mul, Int.mul_add, Int.mul_assoc]
+  omega
+
+private theorem dot3_apply3_left (A : Mat3) (u v : Vec3) :
+    dot3 (apply3 A u) v = dot3 u (apply3 (transpose3 A) v) := by
+  rcases A with ⟨⟨a11, a12, a13⟩, ⟨a21, a22, a23⟩, ⟨a31, a32, a33⟩⟩
+  rcases u with ⟨ux, uy, uz⟩
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [dot3, apply3, transpose3, Int.add_mul, Int.mul_add]
+  have h : ∀ x y z : Int, x * y * z = y * (x * z) := fun x y z => by
+    rw [Int.mul_assoc, Int.mul_left_comm]
+  simp only [h]
+  omega
+
+private theorem apply3_add (A : Mat3) (u v : Vec3) :
+    apply3 A (vec3Add u v) = vec3Add (apply3 A u) (apply3 A v) := by
+  simp only [apply3]
+  rw [dot3_add_right, dot3_add_right, dot3_add_right]
+  rfl
+
+private theorem apply3_scale (A : Mat3) (k : Int) (v : Vec3) :
+    apply3 A (scale3 k v) = scale3 k (apply3 A v) := by
+  simp only [apply3]
+  rw [dot3_scale_right, dot3_scale_right, dot3_scale_right]
+  rfl
+
+private theorem vec3_add_assoc (u v w : Vec3) :
+    vec3Add (vec3Add u v) w = vec3Add u (vec3Add v w) := by
+  rcases u with ⟨ux, uy, uz⟩; rcases v with ⟨vx, vy, vz⟩; rcases w with ⟨wx, wy, wz⟩
+  simp only [vec3Add, Prod.mk.injEq]; exact ⟨by omega, by omega, by omega⟩
+
+private theorem vec3_add_zero (v : Vec3) : vec3Add v (0, 0, 0) = v := by
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [vec3Add, Int.add_zero]
+
+private theorem vec3_zero_add (v : Vec3) : vec3Add (0, 0, 0) v = v := by
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [vec3Add, Int.zero_add]
+
+private theorem vec3_add_neg_left (v : Vec3) : vec3Add (scale3 (-1) v) v = (0, 0, 0) := by
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [vec3Add, scale3, Prod.mk.injEq]; exact ⟨by omega, by omega, by omega⟩
+
+private theorem vec3_add_neg_right (v : Vec3) : vec3Add v (scale3 (-1) v) = (0, 0, 0) := by
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [vec3Add, scale3, Prod.mk.injEq]; exact ⟨by omega, by omega, by omega⟩
+
+private theorem vec3_sub_add_cancel_right (u v t : Vec3) :
+    vec3Sub (vec3Add u t) (vec3Add v t) = vec3Sub u v := by
+  rcases u with ⟨ux, uy, uz⟩; rcases v with ⟨vx, vy, vz⟩; rcases t with ⟨tx, ty, tz⟩
+  simp only [vec3Sub, vec3Add, Prod.mk.injEq]; exact ⟨by omega, by omega, by omega⟩
+
+/-- Associativity of 3×3 matrix multiplication. -/
+theorem mul3_assoc (A B C : Mat3) :
+    mul3 (mul3 A B) C = mul3 A (mul3 B C) := by
+  rcases A with ⟨⟨a11, a12, a13⟩, ⟨a21, a22, a23⟩, ⟨a31, a32, a33⟩⟩
+  rcases B with ⟨⟨b11, b12, b13⟩, ⟨b21, b22, b23⟩, ⟨b31, b32, b33⟩⟩
+  rcases C with ⟨⟨c11, c12, c13⟩, ⟨c21, c22, c23⟩, ⟨c31, c32, c33⟩⟩
+  simp only [mul3, transpose3, dot3, Prod.mk.injEq]
+  refine ⟨⟨bilinear3_assoc .., bilinear3_assoc .., bilinear3_assoc ..⟩,
+          ⟨bilinear3_assoc .., bilinear3_assoc .., bilinear3_assoc ..⟩,
+          ⟨bilinear3_assoc .., bilinear3_assoc .., bilinear3_assoc ..⟩⟩
+
+/-- Left identity for 3×3 matrix multiplication. -/
+theorem mul3_id_left (A : Mat3) : mul3 id3 A = A := by
+  rcases A with ⟨⟨a11, a12, a13⟩, ⟨a21, a22, a23⟩, ⟨a31, a32, a33⟩⟩
+  simp only [mul3, id3, transpose3, dot3,
+    Int.one_mul, Int.zero_mul, Int.add_zero, Int.zero_add]
+
+/-- Right identity for 3×3 matrix multiplication. -/
+theorem mul3_id_right (A : Mat3) : mul3 A id3 = A := by
+  rcases A with ⟨⟨a11, a12, a13⟩, ⟨a21, a22, a23⟩, ⟨a31, a32, a33⟩⟩
+  simp only [mul3, id3, transpose3, dot3,
+    Int.mul_one, Int.mul_zero, Int.add_zero, Int.zero_add]
+
+/-- Matrix transpose is an involution: `(Aᵀ)ᵀ = A`. -/
+theorem transpose3_transpose3 (A : Mat3) : transpose3 (transpose3 A) = A := by
+  rcases A with ⟨⟨_, _, _⟩, ⟨_, _, _⟩, ⟨_, _, _⟩⟩
+  rfl
+
+/-- Transpose anti-homomorphism: `(A B)ᵀ = Bᵀ Aᵀ`. -/
+theorem transpose3_mul3 (A B : Mat3) :
+    transpose3 (mul3 A B) = mul3 (transpose3 B) (transpose3 A) := by
+  rcases A with ⟨⟨a11, a12, a13⟩, ⟨a21, a22, a23⟩, ⟨a31, a32, a33⟩⟩
+  rcases B with ⟨⟨b11, b12, b13⟩, ⟨b21, b22, b23⟩, ⟨b31, b32, b33⟩⟩
+  simp only [transpose3, mul3, dot3, Int.mul_comm]
+
+/-- The 3×3 identity matrix is orthogonal. -/
+theorem ortho3_id : IsOrthogonal3 id3 :=
+  ⟨by decide, by decide⟩
+
+/-- The transpose of an orthogonal matrix is orthogonal. -/
+theorem ortho3_transpose {R : Mat3} (hR : IsOrthogonal3 R) :
+    IsOrthogonal3 (transpose3 R) := by
+  refine ⟨?_, ?_⟩
+  · rw [transpose3_transpose3]; exact hR.2
+  · rw [transpose3_transpose3]; exact hR.1
+
+/-- Product of two orthogonal 3×3 matrices is orthogonal. -/
+theorem ortho3_mul {R S : Mat3} (hR : IsOrthogonal3 R) (hS : IsOrthogonal3 S) :
+    IsOrthogonal3 (mul3 R S) := by
+  refine ⟨?_, ?_⟩
+  · rw [transpose3_mul3, mul3_assoc, ← mul3_assoc (transpose3 R) R S,
+        hR.1, mul3_id_left, hS.1]
+  · rw [transpose3_mul3, mul3_assoc, ← mul3_assoc S (transpose3 S) (transpose3 R),
+        hS.2, mul3_id_left, hR.2]
+
+/-- Identity matrix acts trivially on vectors. -/
+theorem apply3_id (v : Vec3) : apply3 id3 v = v := by
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [apply3, id3, dot3, Int.one_mul, Int.zero_mul, Int.add_zero, Int.zero_add]
+
+/-- Action compatibility with matrix multiplication: `(A B) v = A (B v)`. -/
+theorem apply3_mul (A B : Mat3) (v : Vec3) :
+    apply3 (mul3 A B) v = apply3 A (apply3 B v) := by
+  rcases A with ⟨⟨a11, a12, a13⟩, ⟨a21, a22, a23⟩, ⟨a31, a32, a33⟩⟩
+  rcases B with ⟨⟨b11, b12, b13⟩, ⟨b21, b22, b23⟩, ⟨b31, b32, b33⟩⟩
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [apply3, mul3, transpose3, dot3, Prod.mk.injEq]
+  exact ⟨bilinear3_assoc .., bilinear3_assoc .., bilinear3_assoc ..⟩
+
+/-- Linearity of `apply3` with respect to vector subtraction. -/
+theorem apply3_sub (A : Mat3) (u v : Vec3) :
+    apply3 A (vec3Sub u v) = vec3Sub (apply3 A u) (apply3 A v) := by
+  rcases A with ⟨⟨a11, a12, a13⟩, ⟨a21, a22, a23⟩, ⟨a31, a32, a33⟩⟩
+  rcases u with ⟨ux, uy, uz⟩
+  rcases v with ⟨vx, vy, vz⟩
+  simp only [apply3, vec3Sub, dot3, Int.mul_sub, Prod.mk.injEq]
+  exact ⟨by omega, by omega, by omega⟩
+
+/-- Orthogonal 3×3 matrices preserve the 3D dot product. -/
+theorem ortho3_preserves_dot3 (R : Mat3) (hR : IsOrthogonal3 R) (u v : Vec3) :
+    dot3 (apply3 R u) (apply3 R v) = dot3 u v := by
+  rw [dot3_apply3_left, ← apply3_mul, hR.1, apply3_id]
+
+/-- Orthogonal 3×3 matrices preserve the squared Euclidean norm. -/
+theorem ortho3_preserves_normSq3 (R : Mat3) (hR : IsOrthogonal3 R) (v : Vec3) :
+    normSq3 (apply3 R v) = normSq3 v :=
+  ortho3_preserves_dot3 R hR v v
+
+/-- Associativity of `SE(3)` group composition. -/
+theorem se3_compose_assoc (g h k : SE3) :
+    se3Compose (se3Compose g h) k = se3Compose g (se3Compose h k) := by
+  simp only [se3Compose, mul3_assoc, apply3_add, apply3_mul, vec3_add_assoc]
+
+/-- Left identity law for `SE(3)`. -/
+theorem se3_id_left (g : SE3) : se3Compose se3Id g = g := by
+  cases g with
+  | mk R t =>
+    simp only [se3Compose, se3Id, mul3_id_left, apply3_id, vec3_add_zero]
+
+/-- Right identity law for `SE(3)`. -/
+theorem se3_id_right (g : SE3) : se3Compose g se3Id = g := by
+  cases g with
+  | mk R t =>
+    have h0 : apply3 R (0, 0, 0) = (0, 0, 0) := by
+      simp only [apply3, dot3, Int.mul_zero, Int.add_zero]
+    simp only [se3Compose, se3Id, mul3_id_right, h0, vec3_zero_add]
+
+/-- Left inverse law for `SE(3)` with orthogonal rotation component. -/
+theorem se3_inv_left (g : SE3) (hR : IsOrthogonal3 g.R) :
+    se3Compose (se3Inv g) g = se3Id := by
+  simp only [se3Compose, se3Inv, se3Id, hR.1, vec3_add_neg_right]
+
+/-- Right inverse law for `SE(3)` with orthogonal rotation component. -/
+theorem se3_inv_right (g : SE3) (hR : IsOrthogonal3 g.R) :
+    se3Compose g (se3Inv g) = se3Id := by
+  simp only [se3Compose, se3Inv, se3Id, hR.2, apply3_scale, ← apply3_mul,
+    apply3_id, vec3_add_neg_left]
+
+/-- Self-relative pose `g⁻¹ ∘ g` equals the `SE(3)` identity. -/
+theorem se3_rel_pose_self (g : SE3) (hR : IsOrthogonal3 g.R) :
+    se3Compose (se3Inv g) g = se3Id :=
+  se3_inv_left g hR
+
+/-- `SE(3)` composition preserves orthogonality of the rotation component. -/
+theorem se3_compose_preserves_ortho {g h : SE3}
+    (hg : IsOrthogonal3 g.R) (hh : IsOrthogonal3 h.R) :
+    IsOrthogonal3 (se3Compose g h).R :=
+  ortho3_mul hg hh
+
+/-- `SE(3)` group action respects composition: `(g ∘ h) · p = g · (h · p)`. -/
+theorem se3_act_compose (g h : SE3) (p : Vec3) :
+    se3Act (se3Compose g h) p = se3Act g (se3Act h p) := by
+  simp only [se3Act, se3Compose, apply3_mul, apply3_add, vec3_add_assoc]
+
+/-- Rigid-body `SE(3)` action preserves squared Euclidean distance between any two points. -/
+theorem se3_act_preserves_dist_sq (g : SE3) (hR : IsOrthogonal3 g.R) (p q : Vec3) :
+    normSq3 (vec3Sub (se3Act g p) (se3Act g q)) = normSq3 (vec3Sub p q) := by
+  simp only [se3Act]
+  rw [vec3_sub_add_cancel_right, ← apply3_sub, ortho3_preserves_normSq3 g.R hR]
 
 end XenoMind
 

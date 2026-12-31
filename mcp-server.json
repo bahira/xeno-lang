@@ -1,6 +1,6 @@
 {
   "name": "xl-mind-mcp",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",

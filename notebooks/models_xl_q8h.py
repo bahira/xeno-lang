@@ -900,6 +900,9 @@ static inline size_t xl_q8h_vnni_split4_argmax_g64(
     return best_i;
 }
 
+#define xl_q8h_simd_mv_g64 xl_q8h_vnni_mv_g64
+#define xl_q8h_simd_mm_g64 xl_q8h_vnni_mm_g64
+
 #elif defined(__AVX2__)
 
 /* Clean-room MIT portable AVX2 tiled Q8H GEMM (group=64).
@@ -1167,6 +1170,103 @@ static inline void xl_q8h_avx2_mm_g64(
     }
 }
 
+static inline void xl_q8h_avx2_mv_g64(
+    float *restrict out, const int8_t *restrict wq, const float *restrict ws,
+    const float *restrict x, size_t M, size_t N) {
+    if (M == 0 || N == 0) return;
+    const size_t ng = N / 64;
+    static _Thread_local int8_t *tl_xs8_mv = NULL;
+    static _Thread_local size_t tl_xs8_mv_cap = 0;
+    static _Thread_local float *tl_xs_mv = NULL;
+    static _Thread_local size_t tl_xs_mv_cap = 0;
+    if (N > tl_xs8_mv_cap) {
+        int8_t *p = (int8_t *)realloc(tl_xs8_mv, N);
+        if (!p) abort();
+        tl_xs8_mv = p; tl_xs8_mv_cap = N;
+    }
+    if (ng > tl_xs_mv_cap) {
+        float *p = (float *)realloc(tl_xs_mv, ng * sizeof(float));
+        if (!p) abort();
+        tl_xs_mv = p; tl_xs_mv_cap = ng;
+    }
+    int8_t *const xs8 = tl_xs8_mv;
+    float *const xs = tl_xs_mv;
+    xl_q8h_avx2_quant_s8_g64(xs8, xs, x, N);
+
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const size_t mg = M / 4;
+    const size_t rem = mg * 4;
+    #ifdef _OPENMP
+    #pragma omp parallel if (M >= 16)
+    #endif
+    {
+        #ifdef _OPENMP
+        #pragma omp for schedule(static)
+        #endif
+        for (size_t ig = 0; ig < mg; ++ig) {
+            const size_t i0 = ig * 4;
+            const int8_t *w0 = wq + i0 * N;
+            const int8_t *w1 = w0 + N;
+            const int8_t *w2 = w1 + N;
+            const int8_t *w3 = w2 + N;
+            const float *s0 = ws + i0 * ng;
+            const float *s1 = s0 + ng;
+            const float *s2 = s1 + ng;
+            const float *s3 = s2 + ng;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            for (size_t g = 0; g < ng; ++g) {
+                const size_t kb = g * 64;
+                const __m256i xl = _mm256_loadu_si256((const __m256i *)(xs8 + kb));
+                const __m256i xh = _mm256_loadu_si256((const __m256i *)(xs8 + kb + 32));
+                const float xsv = xs[g];
+                #define XL_AVX2_MV_ROW(wk, sk, ak) do { \
+                    const __m256i wl_ = _mm256_loadu_si256((const __m256i *)((wk) + kb)); \
+                    const __m256i wh_ = _mm256_loadu_si256((const __m256i *)((wk) + kb + 32)); \
+                    const __m256i d_ = _mm256_add_epi32( \
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(wl_), _mm256_sign_epi8(xl, wl_)), ones16), \
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(wh_), _mm256_sign_epi8(xh, wh_)), ones16)); \
+                    (ak) = XL_Q8H_AVX2_FMADD_PS(_mm256_cvtepi32_ps(d_), _mm256_set1_ps((sk)[g] * xsv), (ak)); \
+                } while (0)
+                XL_AVX2_MV_ROW(w0, s0, a0);
+                XL_AVX2_MV_ROW(w1, s1, a1);
+                XL_AVX2_MV_ROW(w2, s2, a2);
+                XL_AVX2_MV_ROW(w3, s3, a3);
+                #undef XL_AVX2_MV_ROW
+            }
+            out[i0 + 0] = xl_q8h_avx2_hsum_ps(a0);
+            out[i0 + 1] = xl_q8h_avx2_hsum_ps(a1);
+            out[i0 + 2] = xl_q8h_avx2_hsum_ps(a2);
+            out[i0 + 3] = xl_q8h_avx2_hsum_ps(a3);
+        }
+        if (rem < M) {
+            #ifdef _OPENMP
+            #pragma omp for schedule(static)
+            #endif
+            for (size_t i = rem; i < M; ++i) {
+                const int8_t *wi = wq + i * N;
+                const float *si = ws + i * ng;
+                __m256 a = _mm256_setzero_ps();
+                for (size_t g = 0; g < ng; ++g) {
+                    const size_t kb = g * 64;
+                    const __m256i xl = _mm256_loadu_si256((const __m256i *)(xs8 + kb));
+                    const __m256i xh = _mm256_loadu_si256((const __m256i *)(xs8 + kb + 32));
+                    const __m256i wl = _mm256_loadu_si256((const __m256i *)(wi + kb));
+                    const __m256i wh = _mm256_loadu_si256((const __m256i *)(wi + kb + 32));
+                    const __m256i d = _mm256_add_epi32(
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(wl), _mm256_sign_epi8(xl, wl)), ones16),
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(wh), _mm256_sign_epi8(xh, wh)), ones16));
+                    a = XL_Q8H_AVX2_FMADD_PS(_mm256_cvtepi32_ps(d), _mm256_set1_ps(si[g] * xs[g]), a);
+                }
+                out[i] = xl_q8h_avx2_hsum_ps(a);
+            }
+        }
+    }
+}
+
+#define xl_q8h_simd_mv_g64 xl_q8h_avx2_mv_g64
+#define xl_q8h_simd_mm_g64 xl_q8h_avx2_mm_g64
+
 #undef XL_Q8H_AVX2_FMADD_PS
 #endif /* __AVX512VNNI__ / __AVX2__ */
 #endif /* XL_Q8H_VNNI_H */
@@ -1200,6 +1300,39 @@ def host_has_avx512_vnni() -> bool:
         return rc.returncode == 0
     except OSError:
         return False
+
+
+@lru_cache(maxsize=1)
+def _probe_host_avx2() -> bool:
+    if os.name == "nt" or sys.platform == "darwin":
+        return False
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    m = re.search(r"^flags\s*:\s*(.*)$", cpuinfo, flags=re.MULTILINE)
+    if not m:
+        return False
+    flags = set(m.group(1).split())
+    if not {"avx2", "fma"}.issubset(flags):
+        return False
+    try:
+        rc = subprocess.run(
+            ["gcc", "-mavx2", "-mfma", "-E", "-x", "c", "/dev/null"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return rc.returncode == 0
+    except OSError:
+        return False
+
+
+def host_has_avx2() -> bool:
+    """Return True iff host CPU flags and gcc both support AVX2+FMA (opt-out: XL_AVX2=0)."""
+    if os.environ.get("XL_AVX2", "1") == "0":
+        return False
+    return _probe_host_avx2()
 
 
 def _structural_cfg(c: Config) -> dict:
@@ -3286,6 +3419,7 @@ class XLQ8HModel:
         threads: int | None = None,
         fast_math: bool = False,
         use_vnni: bool | None = None,
+        use_avx2: bool | None = None,
         omega_lm_head: bool = False,
     ) -> None:
         self.c = c
@@ -3306,6 +3440,21 @@ class XLQ8HModel:
             if use_vnni and not host_has_avx512_vnni():
                 raise RuntimeError("use_vnni=True requested, but host/gcc lacks AVX-512 VNNI (or XL_VNNI=0)")
             self.use_vnni = bool(use_vnni)
+        if use_avx2 is None:
+            # Keep pure-XL scalar path when use_vnni=False is passed explicitly with use_avx2 omitted
+            # (preserves existing contract checked by test_pure_xl_path_untouched).
+            self.use_avx2 = (
+                (use_vnni is None)
+                and (not self.use_vnni)
+                and (self.group == 64)
+                and host_has_avx2()
+            )
+        else:
+            if use_avx2 and self.group != 64:
+                raise ValueError(f"use_avx2=True requires q8_group=64, got {self.group}")
+            if use_avx2 and not self.use_vnni and not host_has_avx2():
+                raise RuntimeError("use_avx2=True requested, but host/gcc lacks AVX2+FMA (or XL_AVX2=0)")
+            self.use_avx2 = bool(use_avx2) and (not self.use_vnni)
         self.omega_lm_head = bool(omega_lm_head)
         if self.omega_lm_head and not self.use_vnni:
             raise ValueError("omega_lm_head=True requires use_vnni=True (q8_group=64 + AVX-512 VNNI)")
@@ -3320,7 +3469,10 @@ class XLQ8HModel:
         src = xl_source_q8h(c, group=self.group, parallel_shards=shards)
         c_src, _ = xlc.compile_source(src)
         self._tmp = tempfile.mkdtemp(prefix="models_xl_q8h_")
-        if self.use_vnni:
+        if self.use_vnni or self.use_avx2:
+            mv_sym = "xl_q8h_vnni_mv_g64" if self.use_vnni else "xl_q8h_simd_mv_g64"
+            mm_sym = "xl_q8h_vnni_mm_g64" if self.use_vnni else "xl_q8h_simd_mm_g64"
+            backend_name = "VNNI" if self.use_vnni else "AVX2"
             Path(os.path.join(self._tmp, "q8h_vnni.h")).write_text(_Q8H_VNNI_H, encoding="utf-8")
             c_src = '#include "q8h_vnni.h"\n' + c_src
             c_src, n_mv = re.subn(
@@ -3329,7 +3481,7 @@ class XLQ8HModel:
                     f"static inline void xl_mv_q8h__gen_M{m.group(1)}_N{m.group(2)}"
                     "(float *restrict out, int8_t *restrict wq, float *restrict ws, "
                     "size_t qoff, size_t soff, float *restrict x) {\n"
-                    f"    xl_q8h_vnni_mv_g64(out, wq + qoff, ws + soff, x, (size_t){m.group(1)}, (size_t){m.group(2)});\n"
+                    f"    {mv_sym}(out, wq + qoff, ws + soff, x, (size_t){m.group(1)}, (size_t){m.group(2)});\n"
                     "}"
                 ),
                 c_src,
@@ -3341,7 +3493,7 @@ class XLQ8HModel:
                     f"static inline void xl_mm_q8h__gen_M{m.group(1)}_N{m.group(2)}"
                     "(float *restrict out, int8_t *restrict wq, float *restrict ws, "
                     "size_t qoff, size_t soff, float *restrict x, size_t nblk) {\n"
-                    f"    xl_q8h_vnni_mm_g64(out, wq + qoff, ws + soff, x, (size_t){m.group(1)}, "
+                    f"    {mm_sym}(out, wq + qoff, ws + soff, x, (size_t){m.group(1)}, "
                     f"(size_t){m.group(2)}, nblk * (size_t){_PREFILL_TB}, (size_t){self._smax_p});\n"
                     "}"
                 ),
@@ -3351,8 +3503,8 @@ class XLQ8HModel:
             if n_mv == 0 or n_mm == 0:
                 shutil.rmtree(self._tmp, ignore_errors=True)
                 self._tmp = ""
-                raise RuntimeError(f"failed to wire VNNI kernels (n_mv={n_mv}, n_mm={n_mm})")
-            if self.omega_lm_head:
+                raise RuntimeError(f"failed to wire {backend_name} kernels (n_mv={n_mv}, n_mm={n_mm})")
+            if self.use_vnni and self.omega_lm_head:
                 lm_q = int(self.off["LM"])
                 lm_s = int(self.off["LM_S"])
                 c_src += f"""
@@ -3403,6 +3555,11 @@ void xl_generate_greedy_omega(
         flags = list(xlc.default_c_flags(fast_math=self.fast_math, openmp=self.openmp))
         if self.use_vnni:
             for fl in ("-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512vnni"):
+                if fl not in flags:
+                    flags.append(fl)
+        elif self.use_avx2:
+            flags = [fl for fl in flags if not fl.startswith("-mavx512")]
+            for fl in ("-mavx2", "-mfma"):
                 if fl not in flags:
                     flags.append(fl)
         cmd = [

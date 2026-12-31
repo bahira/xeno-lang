@@ -223,8 +223,8 @@
     <h1>Offline cryptographic verification for XENO-MIND receipts</h1>
     <p class="sub">
       Independently verifies canonical JSON SHA-256 digests, optional RFC 8032 Ed25519 signatures,
-      and structural consistency invariants for <code>xl.mind.vertical.receipt.v1</code> and
-      <code>xl.mind.score.receipt.v1</code>. No <code>crypto.subtle</code>, no network calls, and raw
+      and structural consistency invariants for <code>xl.mind.vertical.receipt.v1</code>,
+      <code>xl.mind.score.receipt.v1</code>, and <code>xl.mind.se3.receipt.v1</code>. No <code>crypto.subtle</code>, no network calls, and raw
       JSON numeric tokens (<code>0.0</code>, <code>1.0</code>, scientific notation) are preserved
       bit-for-bit to match Python <code>json.dumps(..., sort_keys=True, separators=(",", ":"))</code>.
     </p>
@@ -235,6 +235,7 @@
         <button class="secondary" id="btn-sample-portfolio" type="button">Sample: Portfolio</button>
         <button class="secondary" id="btn-sample-placement" type="button">Sample: Placement</button>
         <button class="secondary" id="btn-sample-scheduling" type="button">Sample: Scheduling</button>
+        <button class="secondary" id="btn-sample-se3" type="button">SE(3) Sample</button>
         <label class="file-btn">
           Upload .json
           <input id="file-input" type="file" accept=".json,application/json">
@@ -299,7 +300,9 @@
 
 const _VERTICAL_SCHEMA = "xl.mind.vertical.receipt.v1";
 const _SCORE_SCHEMA = "xl.mind.score.receipt.v1";
+const _SE3_SCHEMA = "xl.mind.se3.receipt.v1";
 const _VALID_DOMAINS = new Set(["portfolio", "placement", "scheduling"]);
+const _VALID_SE3_SCENARIOS = new Set(["quadruped_gait", "drone_6dof_dock", "arm_grasp"]);
 const _HEX_RE = /^[0-9a-fA-F]+$/;
 
 function utf8Encode(str) {
@@ -1274,6 +1277,168 @@ function _checkScoreConsistency(receipt, errors) {
   }
 }
 
+function _checkSe3Consistency(receipt, errors) {
+  const scenario = receipt.scenario;
+  if (!_VALID_SE3_SCENARIOS.has(scenario)) {
+    errors.push("invalid scenario: " + JSON.stringify(scenario));
+  }
+
+  const horizon = receipt.horizon;
+  const horizonVal = _numValue(horizon);
+  const horizonValid = _isJsonInt(horizon) && horizonVal >= 1 && horizonVal <= 24;
+  if (!horizonValid) {
+    errors.push("horizon must be an int in [1, 24]");
+  }
+
+  const latentDim = receipt.latent_dim;
+  const latentVal = _numValue(latentDim);
+  if (!_isJsonInt(latentDim) || latentVal < 0 || latentVal > 64) {
+    errors.push("latent_dim must be an int in [0, 64]");
+  }
+
+  if (!_isFiniteReal(receipt.switch_penalty)) {
+    errors.push("switch_penalty must be a finite real number");
+  }
+
+  const plan = receipt.plan;
+  const audit = receipt.audit;
+  if (!_isPlainObj(plan) || !_isPlainObj(audit)) {
+    errors.push("plan and audit must be dicts");
+    return;
+  }
+
+  const bestBits = audit.best_bits;
+  const bitsValid = Array.isArray(bestBits) && bestBits.every(
+    (b) => _isJsonInt(b) && (_numValue(b) === 0 || _numValue(b) === 1)
+  );
+  if (!bitsValid) {
+    errors.push("audit.best_bits must be a list of 0/1 ints");
+  } else if (horizonValid && bestBits.length !== horizonVal) {
+    errors.push("len(audit.best_bits)=" + bestBits.length + " != horizon=" + horizonVal);
+  }
+
+  const bestMask = audit.best_mask;
+  const maskVal = _numValue(bestMask);
+  const maskValid = _isJsonInt(bestMask) && maskVal >= 0;
+  if (!maskValid) {
+    errors.push("audit.best_mask must be a non-negative int");
+  } else if (bitsValid) {
+    let expectedMask = 0;
+    for (let i = 0; i < bestBits.length; i++) {
+      if (_numValue(bestBits[i]) === 1) {
+        expectedMask += Math.pow(2, i);
+      }
+    }
+    if (maskVal !== expectedMask) {
+      errors.push("audit.best_mask=" + maskVal + " inconsistent with audit.best_bits (expected " + expectedMask + ")");
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(plan, "best_mask")) {
+    const pm = plan.best_mask;
+    const pmVal = _numValue(pm);
+    if (!_isJsonInt(pm) || pmVal < 0) {
+      errors.push("plan.best_mask must be a non-negative int");
+    } else if (maskValid && pmVal !== maskVal) {
+      errors.push("plan.best_mask=" + pmVal + " != audit.best_mask=" + maskVal);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(plan, "best_bits")) {
+    const pb = plan.best_bits;
+    const pbValid = Array.isArray(pb) && pb.every(
+      (b) => _isJsonInt(b) && (_numValue(b) === 0 || _numValue(b) === 1)
+    );
+    if (!pbValid) {
+      errors.push("plan.best_bits must be a list of 0/1 ints");
+    } else if (bitsValid) {
+      let match = pb.length === bestBits.length;
+      if (match) {
+        for (let i = 0; i < pb.length; i++) {
+          if (_numValue(pb[i]) !== _numValue(bestBits[i])) {
+            match = false;
+            break;
+          }
+        }
+      }
+      if (!match) {
+        errors.push("plan.best_bits != audit.best_bits");
+      }
+    }
+  }
+
+  for (const name of ["best_obj", "greedy_obj", "max_ortho_err", "latent_norm_drift", "goal_geodesic_dist"]) {
+    if (!_isFiniteReal(audit[name])) {
+      errors.push("audit." + name + " must be a finite real number");
+    }
+  }
+
+  if (_isFiniteReal(audit.max_ortho_err) && _numValue(audit.max_ortho_err) < 0) {
+    errors.push("audit.max_ortho_err must be >= 0");
+  }
+  if (_isFiniteReal(audit.latent_norm_drift) && _numValue(audit.latent_norm_drift) < 0) {
+    errors.push("audit.latent_norm_drift must be >= 0");
+  }
+  if (_isFiniteReal(audit.goal_geodesic_dist) && _numValue(audit.goal_geodesic_dist) < 0) {
+    errors.push("audit.goal_geodesic_dist must be >= 0");
+  }
+
+  for (const name of ["nodes_visited", "pruned_subtrees"]) {
+    const v = audit[name];
+    if (!_isJsonInt(v) || _numValue(v) < 0) {
+      errors.push("audit." + name + " must be a non-negative int");
+    }
+  }
+
+  if (typeof audit.wasm_parity_ready !== "boolean") {
+    errors.push("audit.wasm_parity_ready must be a bool");
+  }
+
+  const auditCert = audit.certified;
+  if (typeof auditCert !== "boolean") {
+    errors.push("audit.certified must be a bool");
+  }
+  if (Object.prototype.hasOwnProperty.call(receipt, "certified")) {
+    const topCert = receipt.certified;
+    if (typeof topCert !== "boolean") {
+      errors.push("certified must be a bool");
+    } else if (typeof auditCert === "boolean" && topCert !== auditCert) {
+      errors.push("certified=" + topCert + " != audit.certified=" + auditCert);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(plan, "certified")) {
+    const planCert = plan.certified;
+    if (typeof planCert !== "boolean") {
+      errors.push("plan.certified must be a bool");
+    } else if (typeof auditCert === "boolean" && planCert !== auditCert) {
+      errors.push("plan.certified=" + planCert + " != audit.certified=" + auditCert);
+    }
+  }
+
+  for (const name of ["best_qubo", "const_offset", "elapsed_ms"]) {
+    if (Object.prototype.hasOwnProperty.call(plan, name) && !_isFiniteReal(plan[name])) {
+      errors.push("plan." + name + " must be a finite real number");
+    }
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(plan, "best_qubo") &&
+    Object.prototype.hasOwnProperty.call(plan, "const_offset") &&
+    _isFiniteReal(plan.best_qubo) &&
+    _isFiniteReal(plan.const_offset) &&
+    _isFiniteReal(audit.best_obj)
+  ) {
+    const expectedObj = _numValue(plan.best_qubo) + _numValue(plan.const_offset);
+    if (!_isClose(expectedObj, _numValue(audit.best_obj), 1e-9, 1e-9)) {
+      errors.push(
+        "audit.best_obj=" + _numValue(audit.best_obj) +
+        " != plan.best_qubo(" + _numValue(plan.best_qubo) +
+        ") + plan.const_offset(" + _numValue(plan.const_offset) + ")"
+      );
+    }
+  }
+}
+
 function verifyReceipt(receiptOrRawText) {
   const errors = [];
   let receipt;
@@ -1307,7 +1472,7 @@ function verifyReceipt(receiptOrRawText) {
   let digestKey;
   if (schema === _VERTICAL_SCHEMA) {
     digestKey = "decision_sha256";
-  } else if (schema === _SCORE_SCHEMA) {
+  } else if (schema === _SCORE_SCHEMA || schema === _SE3_SCHEMA) {
     digestKey = "receipt_sha256";
   } else {
     return {
@@ -1351,8 +1516,10 @@ function verifyReceipt(receiptOrRawText) {
 
   if (schema === _VERTICAL_SCHEMA) {
     _checkVerticalConsistency(receipt, errors);
-  } else {
+  } else if (schema === _SCORE_SCHEMA) {
     _checkScoreConsistency(receipt, errors);
+  } else {
+    _checkSe3Consistency(receipt, errors);
   }
 
   const overallOk = digestOk && sigOk !== false && errors.length === 0;
@@ -1374,6 +1541,7 @@ const SAMPLE_RECEIPTS = {
   portfolio: '{"schema": "xl.mind.vertical.receipt.v1", "domain": "portfolio", "input_sha256": "679ec8a966d9ef1aa82c8a911298eb0db328a82889943950f64816f90c935fcd", "decision": {"selected_ids": ["NVDA", "MSFT", "JPM"], "selected_indices": [0, 2, 3], "selected_bits": [1, 0, 1, 1, 0]}, "audit": {"cardinality_ok": true, "selected_count": 3, "target_k": 3, "conflicts_violated": 0, "violated_pairs": [], "feasible": true, "gross_return": 0.39, "risk_cost": 0.05, "net_objective": 0.34, "penalty_used": 1.7125000000000001, "weight_used": 0.5, "sector_conflicts_added": 1, "num_items": 5, "num_conflicts": 1}, "baseline_greedy": {"greedy_selected_ids": ["NVDA", "MSFT", "JPM"], "greedy_selected_count": 3, "greedy_conflicts_violated": 0, "greedy_cardinality_ok": true, "greedy_feasible": true, "greedy_net_objective": 0.34}, "solver": {"name": "xl_qubo_bnb", "n": 5, "certified": true, "decomp": false, "num_components": 1, "max_component_size": 5, "nodes_visited": 3, "states_pruned": 0, "lns_sweeps_done": 0, "best_energy": -3.089375, "elapsed_ms": 0.025938}, "certified": true, "decision_sha256": "cc27610dc0437b45481790f1a60f8e51c3ad3441a4db41ec9b975586232b5eb1", "signature": {"alg": "ed25519", "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8", "signature_hex": "7ee96b40a6de1baaa1d415d40d24afba5e646a55a8512713ba2426fc98494567cee113794a2810174af5e5fde3cad3cf573b2acfd18b0ba70b54f85e4d7e930f"}}',
   placement: '{"schema": "xl.mind.vertical.receipt.v1", "domain": "placement", "input_sha256": "c8befb435f53bc5bbf15a2628eae6cb20559bded8887c43f4fa010f15edf7524", "decision": {"selected_ids": ["job-db", "job-cache"], "selected_indices": [1, 2], "selected_bits": [0, 1, 1, 0]}, "audit": {"cardinality_ok": true, "selected_count": 2, "target_k": 2, "conflicts_violated": 0, "violated_pairs": [], "feasible": true, "gross_return": 20.0, "risk_cost": 0.0, "net_objective": 20.0, "penalty_used": 46.0, "weight_used": 1.0, "sector_conflicts_added": 0, "num_items": 4, "num_conflicts": 1}, "baseline_greedy": {"greedy_selected_ids": ["job-db", "job-cache"], "greedy_selected_count": 2, "greedy_conflicts_violated": 0, "greedy_cardinality_ok": true, "greedy_feasible": true, "greedy_net_objective": 20.0}, "solver": {"name": "xl_qubo_bnb", "n": 4, "certified": true, "decomp": false, "num_components": 1, "max_component_size": 4, "nodes_visited": 1, "states_pruned": 0, "lns_sweeps_done": 0, "best_energy": -59.5, "elapsed_ms": 0.012858}, "certified": true, "decision_sha256": "f87b39b0523f37db92ebc4236594108dbf5a43590565a8a369ab15958166a5f9", "signature": {"alg": "ed25519", "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8", "signature_hex": "2d1036804f575f634cc64a88b2ca2f14c53ebf8dd5d0772fd56fa4c09fcd401c0497259eb54fdc23efac5f2a7d9054ff4db08aa53bbecf5f4ec41f3923bf1607"}}',
   scheduling: '{"schema": "xl.mind.vertical.receipt.v1", "domain": "scheduling", "input_sha256": "21915424b571bd1213c55e3201758be8dc2b1aa23bc7fb554bd1840640c5c856", "decision": {"selected_ids": ["S1", "S3"], "selected_indices": [0, 2], "selected_bits": [1, 0, 1, 0]}, "audit": {"cardinality_ok": true, "selected_count": 2, "target_k": 2, "conflicts_violated": 0, "violated_pairs": [], "feasible": true, "gross_return": 21.0, "risk_cost": 0.0, "net_objective": 21.0, "penalty_used": 57.875, "weight_used": 1.0, "sector_conflicts_added": 0, "num_items": 4, "num_conflicts": 1}, "baseline_greedy": {"greedy_selected_ids": ["S1", "S4"], "greedy_selected_count": 2, "greedy_conflicts_violated": 0, "greedy_cardinality_ok": true, "greedy_feasible": true, "greedy_net_objective": 20.0}, "solver": {"name": "xl_qubo_bnb", "n": 4, "certified": true, "decomp": false, "num_components": 1, "max_component_size": 4, "nodes_visited": 1, "states_pruned": 0, "lns_sweeps_done": 0, "best_energy": -73.21875, "elapsed_ms": 0.012044}, "certified": true, "decision_sha256": "acbe725739499a4793a0cce2f9f7a5c79dbf1db1a99cc056ae4092f3001305e5", "signature": {"alg": "ed25519", "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8", "signature_hex": "8cab1338053a6ccf0d115fb1bd7b3ab05cb71d6fc367da48c95f79436eefbb944fe2cebe4fa40b78b7eb39904d2204c3cc15aa2d6700b4ef5d4cb17c0c477409"}}',
+  se3: '{"schema": "xl.mind.se3.receipt.v1", "domain": "se3_contact_plan", "scenario": "quadruped_gait", "horizon": 12, "switch_penalty": 0.65, "latent_dim": 24, "certified": true, "plan": {"solver": "xl_se3_planner", "best_mask": 3697, "best_bits": [1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1], "best_qubo": -27.55890673553922, "const_offset": 16.200000000000003, "elapsed_ms": 0.064537}, "audit": {"certified": true, "best_mask": 3697, "best_bits": [1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1], "best_obj": -11.358906735539218, "greedy_obj": -10.347886821785767, "max_ortho_err": 1.4323396501034603e-15, "latent_norm_drift": 0.0, "goal_geodesic_dist": 0.32055892919052653, "nodes_visited": 241, "pruned_subtrees": 3584, "wasm_parity_ready": true}, "receipt_sha256": "a2708804452b3c22daf1d76f18f1c9313e69be169d5424e4991fa4b214ff69c5", "signature": {"alg": "ed25519", "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8", "signature_hex": "85e52f5defaadc04a4d9d09e07016804ca3abff98e7cf97edd3ad831c80408400d5a919859efceea0002f41dfcc310345eb3d6687142f3cd8243f5e2422d0f00"}}',
 };
 
 function _prettyPreserveRaw(rawJson) {
@@ -1431,7 +1599,7 @@ function _runUiVerify() {
 
   if (_isPlainObj(parsed)) {
     document.getElementById("meta-domain").textContent = parsed.domain ? String(parsed.domain) : "\u2014";
-    const digestKey = schema === _SCORE_SCHEMA ? "receipt_sha256" : "decision_sha256";
+    const digestKey = schema === _VERTICAL_SCHEMA ? "decision_sha256" : "receipt_sha256";
     document.getElementById("meta-rec-digest").textContent = parsed[digestKey] ? String(parsed[digestKey]) : "\u2014";
     const unsigned = Object.create(null);
     for (const k of Object.keys(parsed)) {
@@ -1457,6 +1625,11 @@ function _runUiVerify() {
       const rOk = _isPlainObj(parsed.result) ? parsed.result.ok : undefined;
       _setCard("card-certified", "val-certified", ver === undefined ? "\u2014" : "verified:" + ver, ver === true ? "pass" : "warn");
       _setCard("card-feasible", "val-feasible", rOk === undefined ? "\u2014" : "ok:" + rOk, rOk === true ? "pass" : "fail");
+    } else if (schema === _SE3_SCHEMA) {
+      const cert = _isPlainObj(parsed.audit) ? parsed.audit.certified : parsed.certified;
+      const ortho = _isPlainObj(parsed.audit) && _isFiniteReal(parsed.audit.max_ortho_err) ? _numValue(parsed.audit.max_ortho_err) : undefined;
+      _setCard("card-certified", "val-certified", String(cert), cert === true ? "pass" : cert === false ? "warn" : "fail");
+      _setCard("card-feasible", "val-feasible", ortho === undefined ? "\u2014" : "ortho:" + ortho.toExponential(1), ortho !== undefined && ortho < 1e-12 ? "pass" : "fail");
     } else {
       _setCard("card-certified", "val-certified", "\u2014", "");
       _setCard("card-feasible", "val-feasible", "\u2014", "");
@@ -1540,6 +1713,7 @@ function _tamperSignatureHex() {
 document.getElementById("btn-sample-portfolio").addEventListener("click", () => _loadSample("portfolio"));
 document.getElementById("btn-sample-placement").addEventListener("click", () => _loadSample("placement"));
 document.getElementById("btn-sample-scheduling").addEventListener("click", () => _loadSample("scheduling"));
+document.getElementById("btn-sample-se3").addEventListener("click", () => _loadSample("se3"));
 document.getElementById("btn-verify").addEventListener("click", _runUiVerify);
 document.getElementById("btn-tamper-ids").addEventListener("click", _tamperSelectedIds);
 document.getElementById("btn-tamper-certified").addEventListener("click", _tamperCertified);

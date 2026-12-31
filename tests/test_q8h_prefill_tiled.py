@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "notebooks"))
 
+import models_xl  # noqa: E402
 import models_xl_q8h  # noqa: E402
 
 _VNNI_WRAPPER_C = r"""
@@ -110,9 +111,24 @@ void wrap_quant_s8(int8_t *xs8, float *xs, const float *x, size_t N) {
     xl_q8h_avx2_quant_s8_g64(xs8, xs, x, N);
 }
 
+void wrap_avx2_mv(float *out, const int8_t *wq, const float *ws,
+                  const float *x, size_t M, size_t N) {
+    xl_q8h_avx2_mv_g64(out, wq, ws, x, M, N);
+}
+
+void wrap_simd_mv(float *out, const int8_t *wq, const float *ws,
+                  const float *x, size_t M, size_t N) {
+    xl_q8h_simd_mv_g64(out, wq, ws, x, M, N);
+}
+
 void wrap_avx2_mm(float *out, const int8_t *wq, const float *ws,
                   const float *x, size_t M, size_t N, size_t ntok_p, size_t sp) {
     xl_q8h_avx2_mm_g64(out, wq, ws, x, M, N, ntok_p, sp);
+}
+
+void wrap_simd_mm(float *out, const int8_t *wq, const float *ws,
+                  const float *x, size_t M, size_t N, size_t ntok_p, size_t sp) {
+    xl_q8h_simd_mm_g64(out, wq, ws, x, M, N, ntok_p, sp);
 }
 
 /* Naive AVX2 unreused matvec baseline for speedup comparison. */
@@ -287,7 +303,10 @@ def avx2_lib():
     try:
         lib = _compile_lib(tmp, "avx2_tiled", _AVX2_WRAPPER_C, ["-mavx2", "-mfma"])
         lib.wrap_quant_s8.argtypes = [_I8_P, _F32_P, _F32_P, _SZ]
+        lib.wrap_avx2_mv.argtypes = [_F32_P, _I8_P, _F32_P, _F32_P, _SZ, _SZ]
+        lib.wrap_simd_mv.argtypes = [_F32_P, _I8_P, _F32_P, _F32_P, _SZ, _SZ]
         lib.wrap_avx2_mm.argtypes = [_F32_P, _I8_P, _F32_P, _F32_P, _SZ, _SZ, _SZ, _SZ]
+        lib.wrap_simd_mm.argtypes = [_F32_P, _I8_P, _F32_P, _F32_P, _SZ, _SZ, _SZ, _SZ]
         lib.wrap_avx2_mm_naive.argtypes = [_F32_P, _I8_P, _F32_P, _F32_P, _SZ, _SZ, _SZ, _SZ]
         # Verify portable AVX2-only compile without -mfma succeeds too.
         _compile_lib(tmp, "avx2_nofma", _AVX2_WRAPPER_C.split("/* Naive")[0], ["-mavx2"])
@@ -508,3 +527,171 @@ def test_benchmark_prefill_qwen_shapes(vnni_lib, avx2_lib):
             assert t_v < t_mv, f"tiled VNNI should beat mv loop ({t_v:.3f} vs {t_mv:.3f})"
             assert t_v < t_vn, f"tiled VNNI should beat naive ({t_v:.3f} vs {t_vn:.3f})"
             assert t_a < t_an, f"tiled AVX2 should beat naive ({t_a:.3f} vs {t_an:.3f})"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 64), (3, 128), (5, 192), (17, 256), (19, 384), (896, 896), (4864, 896), (896, 4864)],
+)
+def test_avx2_mv_parity_and_simd_aliases(avx2_lib, shape: tuple[int, int]):
+    M, N = shape
+    wq, ws, x = _rand_inputs(M, N, 1, seed=7000 + M * 3 + N)
+    # Force -128 weights into first row (and tail if present) to test sign/abs exactness.
+    wq[0, :32] = -128
+    if M > 1:
+        wq[M - 1, -32:] = -128
+    xs8, xs = _quant_s8_via_avx2(avx2_lib, x)
+    ref_fp32 = _ref_dequant_mm_from_s8(wq, ws, xs8, xs)[:, 0]
+
+    out_mv = np.full(M, np.nan, dtype=np.float32)
+    out_smv = np.full(M, np.nan, dtype=np.float32)
+    out_smm = np.full((M, 4), np.nan, dtype=np.float32)
+    out_amm = np.full((M, 4), np.nan, dtype=np.float32)
+    x4 = np.repeat(x, 4, axis=0)
+
+    avx2_lib.wrap_avx2_mv(
+        out_mv.ctypes.data_as(_F32_P), wq.ctypes.data_as(_I8_P),
+        ws.ctypes.data_as(_F32_P), x.ctypes.data_as(_F32_P), M, N,
+    )
+    avx2_lib.wrap_simd_mv(
+        out_smv.ctypes.data_as(_F32_P), wq.ctypes.data_as(_I8_P),
+        ws.ctypes.data_as(_F32_P), x.ctypes.data_as(_F32_P), M, N,
+    )
+    avx2_lib.wrap_avx2_mm(
+        out_amm.ctypes.data_as(_F32_P), wq.ctypes.data_as(_I8_P),
+        ws.ctypes.data_as(_F32_P), x4.ctypes.data_as(_F32_P), M, N, 4, 4,
+    )
+    avx2_lib.wrap_simd_mm(
+        out_smm.ctypes.data_as(_F32_P), wq.ctypes.data_as(_I8_P),
+        ws.ctypes.data_as(_F32_P), x4.ctypes.data_as(_F32_P), M, N, 4, 4,
+    )
+    assert np.all(np.isfinite(out_mv))
+    np.testing.assert_array_equal(out_smv, out_mv)
+    np.testing.assert_array_equal(out_smm, out_amm)
+    max_abs, max_ref = _check_tol(out_mv, ref_fp32, f"AVX2 mv vs FP32 ({M}x{N})")
+    rel = max_abs / max_ref if max_ref > 0 else 0.0
+    assert rel < 1e-5, f"AVX2 mv rel={rel:.3e} >= 1e-5 ({M}x{N})"
+
+
+def test_xlq8h_avx2_selection_and_env_optout(monkeypatch):
+    if not models_xl_q8h.host_has_avx2():
+        pytest.skip("host/gcc lacks AVX2+FMA")
+    cfg = models_xl.Config(name="avx2-sel", D=64, NH=4, NKV=2, HD=16, FF=128, V=19, NL=1, SMAX=16)
+    qw = models_xl_q8h.f32_to_q8h(cfg, models_xl.random_weights(cfg, seed=29), group=64)
+
+    m_avx = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False, use_vnni=False, use_avx2=True)
+    try:
+        assert not m_avx.use_vnni and m_avx.use_avx2
+        c_src = Path(os.path.join(m_avx._tmp, "model.c")).read_text(encoding="utf-8")
+        assert '#include "q8h_vnni.h"' in c_src
+        assert "xl_q8h_simd_mv_g64(" in c_src
+        assert "xl_q8h_simd_mm_g64(" in c_src
+    finally:
+        m_avx.close()
+
+    m_sc = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False, use_vnni=False, use_avx2=False)
+    try:
+        assert not m_sc.use_vnni and not m_sc.use_avx2
+        c_src = Path(os.path.join(m_sc._tmp, "model.c")).read_text(encoding="utf-8")
+        assert "q8h_vnni.h" not in c_src
+    finally:
+        m_sc.close()
+
+    # Invalid group!=64 for AVX2
+    qw32 = models_xl_q8h.f32_to_q8h(cfg, models_xl.random_weights(cfg, seed=29), group=32)
+    with pytest.raises(ValueError, match="use_avx2=True"):
+        models_xl_q8h.XLQ8HModel(cfg, qw32, use_vnni=False, use_avx2=True)
+
+    # Env var opt-out XL_AVX2=0
+    monkeypatch.setenv("XL_AVX2", "0")
+    assert not models_xl_q8h.host_has_avx2()
+    with pytest.raises(RuntimeError, match="XL_AVX2=0"):
+        models_xl_q8h.XLQ8HModel(cfg, qw, use_vnni=False, use_avx2=True)
+
+    # Auto-fallback when both are None and XL_VNNI=0
+    monkeypatch.setenv("XL_AVX2", "1")
+    monkeypatch.setenv("XL_VNNI", "0")
+    models_xl_q8h.host_has_avx512_vnni.cache_clear()
+    try:
+        m_auto = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=False)
+        try:
+            assert not m_auto.use_vnni and m_auto.use_avx2
+        finally:
+            m_auto.close()
+    finally:
+        monkeypatch.delenv("XL_VNNI", raising=False)
+        models_xl_q8h.host_has_avx512_vnni.cache_clear()
+
+
+def test_xlq8h_end_to_end_prefill_and_decode_parity():
+    if not models_xl_q8h.host_has_avx2():
+        pytest.skip("host/gcc lacks AVX2+FMA")
+    cfg = models_xl.Config(
+        name="avx2-e2e", D=128, NH=4, NKV=2, HD=32, FF=256, V=67, NL=2, SMAX=48, bias=True, tied=True
+    )
+    w_f32 = models_xl.random_weights(cfg, seed=101)
+    qw = models_xl_q8h.f32_to_q8h(cfg, w_f32, group=64)
+    rng = np.random.default_rng(2026)
+    toks = [int(t) for t in rng.integers(0, cfg.V, size=32)]
+    ngen = 8
+
+    m_avx = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=True, threads=4, use_vnni=False, use_avx2=True)
+    m_sc = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=True, threads=4, use_vnni=False, use_avx2=False)
+    models_to_close = [m_avx, m_sc]
+    m_vnni = None
+    if models_xl_q8h.host_has_avx512_vnni():
+        m_vnni = models_xl_q8h.XLQ8HModel(cfg, qw, openmp=True, threads=4, use_vnni=True)
+        models_to_close.append(m_vnni)
+
+    try:
+        lg_avx = m_avx.prefill(toks, batched=True)
+        lg_sc = m_sc.prefill(toks, batched=True)
+        assert lg_avx.shape == (cfg.V,) and np.all(np.isfinite(lg_avx))
+        assert lg_sc.shape == (cfg.V,) and np.all(np.isfinite(lg_sc))
+
+        # AVX2 (W8A8) vs pure-XL scalar (W8A32): dynamic int8 activation quantization matches
+        # test_models_xl_parity.py:test_q8h_vnni_parity (cos > 0.9995 + exact argmax).
+        a64, s64 = lg_avx.astype(np.float64), lg_sc.astype(np.float64)
+        cos_as = float(np.dot(a64, s64) / (np.linalg.norm(a64) * np.linalg.norm(s64)))
+        assert cos_as > 0.9995, f"AVX2 vs scalar prefill cos={cos_as:.6f} <= 0.9995"
+        assert int(lg_avx.argmax()) == int(lg_sc.argmax())
+
+        g_avx = m_avx.generate_greedy(int(lg_avx.argmax()), len(toks), ngen)
+        g_sc = m_sc.generate_greedy(int(lg_sc.argmax()), len(toks), ngen)
+        assert g_avx == g_sc, f"greedy mismatch AVX2 vs scalar: {g_avx} vs {g_sc}"
+
+        if m_vnni is not None:
+            lg_v = m_vnni.prefill(toks, batched=True)
+            err_av = float(np.max(np.abs(lg_avx - lg_v)))
+            assert err_av < 1e-3, f"AVX2 vs VNNI prefill max_abs={err_av:.3e}"
+            assert int(lg_avx.argmax()) == int(lg_v.argmax())
+            g_v = m_vnni.generate_greedy(int(lg_v.argmax()), len(toks), ngen)
+            assert g_avx == g_v, f"greedy mismatch AVX2 vs VNNI: {g_avx} vs {g_v}"
+
+        # Verify AVX2 batched vs sequential prefill match tightly.
+        for m in models_to_close:
+            m.kc.fill(0.0)
+            m.vc.fill(0.0)
+            m.cc.fill(0.0)
+        lg_avx_seq = m_avx.prefill(toks, batched=False)
+        assert float(np.max(np.abs(lg_avx - lg_avx_seq))) < 1e-4
+
+        # Also check decode step parity directly from fresh KV cache on a single token.
+        for m in models_to_close:
+            m.kc.fill(0.0)
+            m.vc.fill(0.0)
+            m.cc.fill(0.0)
+        s_avx = m_avx.step(toks[0], 0)
+        s_sc = m_sc.step(toks[0], 0)
+        sa64, ss64 = s_avx.astype(np.float64), s_sc.astype(np.float64)
+        cos_sas = float(np.dot(sa64, ss64) / (np.linalg.norm(sa64) * np.linalg.norm(ss64)))
+        assert cos_sas > 0.9995, f"AVX2 vs scalar decode cos={cos_sas:.6f} <= 0.9995"
+        assert int(s_avx.argmax()) == int(s_sc.argmax())
+        if m_vnni is not None:
+            s_v = m_vnni.step(toks[0], 0)
+            assert float(np.max(np.abs(s_avx - s_v))) < 1e-3
+            assert int(s_avx.argmax()) == int(s_v.argmax())
+    finally:
+        for m in models_to_close:
+            m.close()
+

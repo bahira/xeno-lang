@@ -3,15 +3,15 @@
 
 Zero-dependency stdio MCP `2025-06-18` JSON-RPC 2.0 server bundled with `xl-lang`. Auto-detects and echoes NDJSON (`\n`-delimited) or `Content-Length` framing; diagnostics go strictly to stderr.
 
-- **Package:** `xl-lang==2.6.0` (Python `>=3.10`, `dependencies = []`)
-- **Server:** `xl-mind-mcp` v`2.6.0` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
+- **Package:** `xl-lang==2.6.1` (Python `>=3.10`, `dependencies = []`)
+- **Server:** `xl-mind-mcp` v`2.6.1` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
 - **Source:** [`xlc_core/mcp_mind.py`](../xlc_core/mcp_mind.py), [`xl_mind_mcp.py`](../xl_mind_mcp.py), [`xlc_core/verticals.py`](../xlc_core/verticals.py)
 - **Manifest:** [`mcp-server.json`](../mcp-server.json), [`smithery.yaml`](../smithery.yaml)
 
 ## Install & Verify
 
 ```bash
-pip install xl-lang==2.6.0
+pip install xl-lang==2.6.1
 xl-mind-mcp --self-test
 xl-mind-mcp --print-config
 ```
@@ -91,7 +91,7 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 | `xl_mind_tans_cycle_check` | Detect sterile reasoning cycles via lag-XOR tANS-11 compression ratios | `trace_u8` or `trace_b64`, optional `threshold` |
 | `xl_mind_lie_rollout` | Deterministic FP64 Block-SO(3) Lie RevNet rollout with optional inverse backtrack | optional `dim`, `steps`, `scale`, `backtrack` |
 | `xl_mind_pot_verify` | Verify freestanding 0-import WASM32 SIMD128 Proof-of-Thought binary (with tamper check & optional signing) | optional `wasm_path`, `tamper` (`none`/`logit`/`weight`/`state`/`nonce`), `sign_seed_hex` |
-| `xl_mind_plan_se3` | Plan certified hybrid SE(3) Lie transport + QUBO contact schedule with Block-SO(3) latent state | optional `scenario` (`quadruped_gait`/`drone_6dof_dock`/`arm_grasp`), `horizon` (`1..24`), `switch_penalty`, `max_nodes`, `latent_dim` (`0..64`) |
+| `xl_mind_plan_se3` | Plan certified hybrid SE(3) Lie transport + QUBO contact schedule with Block-SO(3) latent state | optional `scenario` (`quadruped_gait`/`drone_6dof_dock`/`arm_grasp`), `horizon` (`1..24`), `switch_penalty`, `max_nodes`, `latent_dim` (`0..64`), `emit_receipt`, `sign_seed_hex` |
 
 ### Resources (3)
 
@@ -112,7 +112,7 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 
 ### 1. Run the End-to-End Stdio Audit Demo
 
-[`examples/mcp/run_mcp_audit_demo.py`](../examples/mcp/run_mcp_audit_demo.py) uses only the Python stdlib, spawns `xl_mind_mcp.py` over real stdio (NDJSON), optimizes all three `N=12` fixtures (`portfolio`, `placement`, `scheduling`), verifies honest Ed25519 receipts, rejects a tampered `selected_ids` control, runs Proof-of-Thought honest + `tamper="logit"` checks, and runs `xl_mind_plan_se3` (`quadruped_gait`, `horizon=12`):
+[`examples/mcp/run_mcp_audit_demo.py`](../examples/mcp/run_mcp_audit_demo.py) uses only the Python stdlib, spawns `xl_mind_mcp.py` over real stdio (NDJSON), optimizes all three `N=12` fixtures (`portfolio`, `placement`, `scheduling`), verifies honest Ed25519 receipts, rejects a tampered `selected_ids` control, runs Proof-of-Thought honest + `tamper="logit"` checks, runs `xl_mind_plan_se3` (`quadruped_gait`, `horizon=12`), and verifies/rejects signed `xl.mind.se3.receipt.v1` receipts (`14/14` checks):
 
 ```bash
 python3 examples/mcp/run_mcp_audit_demo.py
@@ -144,7 +144,7 @@ xl-mind se3 --scenario drone_6dof_dock --horizon 12 --switch-penalty 0.78 --late
 xl-mind se3 --scenario arm_grasp --horizon 12 --max-nodes 0 --json
 ```
 
-Supported scenarios: `quadruped_gait`, `drone_6dof_dock`, `arm_grasp`. Additional flags: `--horizon` (`1..24`), `--switch-penalty`, `--max-nodes` (`0` = unlimited exact B&B), `--latent-dim` (`0..64`), `--json`.
+Supported scenarios: `quadruped_gait`, `drone_6dof_dock`, `arm_grasp`. Additional flags: `--horizon` (`1..24`), `--switch-penalty`, `--max-nodes` (`0` = unlimited exact B&B), `--latent-dim` (`0..64`), `--receipt`, `--sign-seed-hex`, `--json`.
 
 ### 4. Verify Receipts in the Browser
 
@@ -164,7 +164,7 @@ For listing on **Smithery**, **PulseMCP**, or **`modelcontextprotocol/servers`**
 ```json
 {
   "name": "xl-mind-mcp",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",
