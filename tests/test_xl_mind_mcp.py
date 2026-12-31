@@ -32,6 +32,7 @@ EXPECTED_TOOLS = {
     "xl_mind_tans_cycle_check",
     "xl_mind_lie_rollout",
     "xl_mind_pot_verify",
+    "xl_mind_plan_se3",
 }
 
 EXPECTED_RESOURCES = {
@@ -187,7 +188,7 @@ def test_stdio_ndjson_framing_batch_and_errors():
     assert r_init["id"] == 1
     assert r_init["result"]["protocolVersion"] == "2025-06-18"
     assert r_init["result"]["serverInfo"]["name"] == "xl-mind-mcp"
-    assert r_init["result"]["serverInfo"]["version"] == "2.5.0"
+    assert r_init["result"]["serverInfo"]["version"] == "2.6.0"
     assert set(r_init["result"]["capabilities"].keys()) == {"tools", "resources", "prompts"}
 
     assert r_ping == {"jsonrpc": "2.0", "id": 2, "result": {}}
@@ -520,6 +521,112 @@ def test_cli_print_config_and_self_test():
     summary = json.loads(st_proc.stdout)
     assert summary["ok"] is True
     assert summary["protocol_version"] == "2025-06-18"
-    assert summary["tool_count"] == 10
+    assert summary["tool_count"] == 11
     assert summary["doctor_ok"] is True
     assert summary["qubo_ok"] is True
+
+
+def test_tool_plan_se3_and_errors():
+    srv = mcp_mind.McpMindServer()
+
+    # Verify schema in tools/list
+    t_list = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert isinstance(t_list, dict)
+    tools = t_list["result"]["tools"]
+    assert len(tools) == 11
+    by_name = {t["name"]: t for t in tools}
+    assert "xl_mind_plan_se3" in by_name
+    schema = by_name["xl_mind_plan_se3"]["inputSchema"]
+    assert schema["additionalProperties"] is False
+    props = schema["properties"]
+    assert set(props["scenario"]["enum"]) == {"quadruped_gait", "drone_6dof_dock", "arm_grasp"}
+    assert props["horizon"]["minimum"] == 1 and props["horizon"]["maximum"] == 24
+    assert props["latent_dim"]["minimum"] == 0 and props["latent_dim"]["maximum"] == 64
+    assert props["max_nodes"]["minimum"] == 0
+
+    # Live stdio call for quadruped_gait H=12
+    raw_in = ("\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "xl_mind_plan_se3", "arguments": {"scenario": "quadruped_gait", "horizon": 12}},
+        }),
+    ]) + "\n").encode("utf-8")
+    proc = _run_mcp_stdio(raw_in)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    lines = [ln for ln in proc.stdout.decode("utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2
+    res_msg = json.loads(lines[1])
+    assert res_msg["id"] == 2
+    assert res_msg["result"]["isError"] is False
+    se3 = json.loads(res_msg["result"]["content"][0]["text"])
+    expected_keys = {
+        "scenario",
+        "horizon",
+        "latent_dim",
+        "certified",
+        "best_mask",
+        "best_qubo",
+        "best_obj",
+        "const_offset",
+        "max_ortho_err",
+        "latent_norm_drift",
+        "goal_geodesic",
+        "nodes_visited",
+        "states_pruned",
+        "elapsed_ms",
+        "solver",
+    }
+    assert set(se3.keys()) == expected_keys
+    assert se3["scenario"] == "quadruped_gait"
+    assert se3["horizon"] == 12
+    assert se3["latent_dim"] == 24
+    assert se3["certified"] is True
+    assert se3["solver"] == "xl_se3_planner"
+    assert se3["max_ortho_err"] < 1e-13
+    assert se3["latent_norm_drift"] < 1e-13
+
+    # Other two scenarios + overrides
+    for sc in ("drone_6dof_dock", "arm_grasp"):
+        is_err, out = _call_tool(
+            srv,
+            "xl_mind_plan_se3",
+            {"scenario": sc, "horizon": 8, "switch_penalty": 0.9, "latent_dim": 0},
+        )
+        assert not is_err, out
+        assert out["certified"] is True
+        assert out["latent_dim"] == 0
+        assert out["latent_norm_drift"] == 0.0
+        assert out["max_ortho_err"] < 1e-13
+
+    # Invalid arguments return isError=True
+    for bad_args in (
+        {"scenario": "bad_robot"},
+        {"horizon": 0},
+        {"horizon": 25},
+        {"latent_dim": -1},
+        {"latent_dim": 65},
+        {"max_nodes": -1},
+        {"switch_penalty": "not_a_number"},
+    ):
+        is_err, err_out = _call_tool(srv, "xl_mind_plan_se3", bad_args)
+        assert is_err and "error" in err_out, f"Expected error for {bad_args}, got {err_out}"
+
+    # CLI subcommand check
+    cli_proc = subprocess.run(
+        [sys.executable, str(ROOT / "xl_mind.py"), "se3", "--scenario", "quadruped_gait", "--horizon", "12", "--json"],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr
+    cli_out = json.loads(cli_proc.stdout)
+    assert cli_out["certified"] is True
+    assert cli_out["best_mask"] == se3["best_mask"]
+    assert abs(cli_out["best_obj"] - se3["best_obj"]) < 1e-12
+    assert cli_out["max_ortho_err"] < 1e-13
+

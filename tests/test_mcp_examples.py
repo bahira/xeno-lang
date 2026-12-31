@@ -22,7 +22,7 @@ def test_mcp_server_manifest() -> None:
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     assert data["name"] == SERVER_NAME == "xl-mind-mcp"
-    assert data["version"] == SERVER_VERSION == "2.5.0"
+    assert data["version"] == SERVER_VERSION == "2.6.0"
     assert data["protocolVersion"] == PROTOCOL_VERSION == "2025-06-18"
     assert data["package"] == "xl-lang"
     assert data["transport"] == "stdio"
@@ -38,7 +38,7 @@ def test_mcp_server_manifest() -> None:
     expected_prompts = [p["name"] for p in PROMPTS]
 
     assert data["tools"] == expected_tools
-    assert len(data["tools"]) == 10
+    assert len(data["tools"]) == 11
     assert data["resources"] == expected_resources
     assert len(data["resources"]) == 3
     assert data["prompts"] == expected_prompts
@@ -134,9 +134,35 @@ def test_run_mcp_audit_demo_end_to_end() -> None:
     summary = json.loads(proc.stdout)
     assert summary["ok"] is True
     assert summary["checks"]
+    assert len(summary["checks"]) == 12
     assert all(val is True for val in summary["checks"].values())
+    assert summary["checks"]["se3_plan_certified"] is True
+    assert summary["se3_plan"]["certified"] is True
+    assert summary["se3_plan"]["max_ortho_err"] < 1e-13
     assert summary["verify_tampered"]["ok"] is False
     assert summary["pot_tampered"]["tamper_detected"] is True
+
+
+def test_smithery_yaml_manifest() -> None:
+    smithery_path = REPO_ROOT / "smithery.yaml"
+    assert smithery_path.is_file()
+    text = smithery_path.read_text(encoding="utf-8")
+    assert "SPDX-License-Identifier: MIT" in text
+    assert "startCommand:" in text
+    assert "type: stdio" in text
+    assert "xl-mind-mcp" in text
+    lower = text.lower()
+    for banned in ("api_key", "secret", "password", "token"):
+        assert banned not in lower, f"Unexpected secret marker {banned!r} in smithery.yaml"
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        pass
+    else:
+        parsed = yaml.safe_load(text)
+        assert isinstance(parsed, dict)
+        assert parsed["startCommand"]["type"] == "stdio"
+        assert "xl-mind-mcp" in parsed["startCommand"]["commandFunction"]
 
 
 def test_docs_mcp_covers_tools_and_install() -> None:
@@ -144,7 +170,9 @@ def test_docs_mcp_covers_tools_and_install() -> None:
     assert doc_path.is_file()
     text = doc_path.read_text(encoding="utf-8")
 
-    assert "xl-lang==2.5.0" in text
+    assert "xl-lang==2.6.0" in text
+    assert "smithery.yaml" in text
+    assert "xl-mind se3" in text
     assert "Claude Desktop" in text
     assert "Cursor" in text
     assert "Codex CLI" in text

@@ -6,7 +6,8 @@ Spawns `xl_mind_mcp.py` over real stdio (NDJSON framing) and runs:
   initialize -> notifications/initialized -> xl_mind_doctor ->
   xl_mind_optimize_vertical (portfolio, placement, scheduling) ->
   xl_mind_verify_receipt (honest PASS + tampered selected_ids REJECT) ->
-  xl_mind_pot_verify (tamper="none" PASS + tamper="logit" REJECT).
+  xl_mind_pot_verify (tamper="none" PASS + tamper="logit" REJECT) ->
+  xl_mind_plan_se3 (quadruped_gait, horizon=12, certified + ortho < 1e-13).
 
 WARNING: Uses a deterministic Ed25519 seed ("01" * 32) strictly for
 reproducible DEMO output. NEVER use a hard-coded seed in production.
@@ -133,7 +134,7 @@ def run_demo() -> dict[str, Any]:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "xl-mind-audit-demo", "version": "2.5.0"},
+                "clientInfo": {"name": "xl-mind-audit-demo", "version": "2.6.0"},
             },
         )
         server_info = init_res.get("serverInfo", {})
@@ -230,6 +231,18 @@ def run_demo() -> dict[str, Any]:
             and bool(p_bad_data.get("ok"))
         )
 
+        # Hybrid SE(3) + QUBO contact planner check.
+        se3_err, se3_data = client.call_tool(
+            "xl_mind_plan_se3",
+            {"scenario": "quadruped_gait", "horizon": 12},
+        )
+        checks["se3_plan_certified"] = (
+            (not se3_err)
+            and (se3_data.get("certified") is True)
+            and isinstance(se3_data.get("max_ortho_err"), (int, float))
+            and (float(se3_data["max_ortho_err"]) < 1e-13)
+        )
+
     all_ok = all(checks.values())
     return {
         "ok": all_ok,
@@ -254,6 +267,7 @@ def run_demo() -> dict[str, Any]:
             "tamper_detected": p_bad_data.get("tamper_detected"),
             "ok": p_bad_data.get("ok"),
         },
+        "se3_plan": se3_data,
     }
 
 
@@ -288,6 +302,12 @@ def _print_human(summary: dict[str, Any]) -> None:
     print(
         f"pot_verify logit tamper:  {'REJECT (PASS)' if summary['checks']['pot_tamper_logit_reject'] else 'FAIL'} "
         f"(mode={pt['mode']}, verified={pt['verified']}, tamper_detected={pt['tamper_detected']})"
+    )
+    se3 = summary["se3_plan"]
+    print(
+        f"se3_plan quadruped H=12:  {'PASS' if summary['checks']['se3_plan_certified'] else 'FAIL'} "
+        f"(cert={se3.get('certified')}, mask={se3.get('best_mask')}, "
+        f"ortho={float(se3.get('max_ortho_err', 1.0)):.2e}, obj={float(se3.get('best_obj', 0.0)):.3f})"
     )
     print("-" * 78)
     passed = sum(1 for v in summary["checks"].values() if v)

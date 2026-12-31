@@ -16,6 +16,7 @@ import json
 import math
 import os
 import platform
+import random
 import re
 import shutil
 import subprocess
@@ -34,6 +35,7 @@ __all__ = [
     "tans11_decompress",
     "tans11_cycle_score",
     "lie_so3_rollout",
+    "plan_se3_contacts",
     "pot_verify_wasm",
     "run_doctor",
     "get_info",
@@ -44,6 +46,9 @@ _VERSION = "3.0.0"
 _XPV4_ABI_EXPECTED = 0x00040101
 _XL_TANS11_MAX_INPUT = 1 << 28
 _XL_SO3_MAX_DIM = 256
+_XL_SE3_MAX_HORIZON = 24
+_XL_SE3_MAX_LATENT = 64
+_VALID_SE3_SCENARIOS = ("quadruped_gait", "drone_6dof_dock", "arm_grasp")
 _POT_M61 = (1 << 61) - 1
 _POT_D = 64
 _POT_V = 32
@@ -972,6 +977,442 @@ def lie_so3_rollout(
 
 
 # ---------------------------------------------------------------------------
+# Hybrid discrete-continuous SE(3) Lie transport & QUBO contact planner
+# ---------------------------------------------------------------------------
+
+
+_SE3_PLANNER_C = r"""
+/* SPDX-License-Identifier: MIT */
+#include "xl_se3_planner.h"
+
+int wrap_se3_exp(const double xi[6], double rot_out[9], double trans_out[3])
+{
+    xl_se3_twist_t tw;
+    xl_se3_pose_t pose;
+    int rc;
+    memcpy(tw.omega, xi, 3u * sizeof(double));
+    memcpy(tw.vel, xi + 3, 3u * sizeof(double));
+    rc = xl_se3_exp(&tw, &pose);
+    if (rc != XL_SE3_OK) {
+        return rc;
+    }
+    memcpy(rot_out, pose.rot, 9u * sizeof(double));
+    memcpy(trans_out, pose.trans, 3u * sizeof(double));
+    return XL_SE3_OK;
+}
+
+int wrap_se3_compose(
+    const double r_a[9],
+    const double t_a[3],
+    const double r_b[9],
+    const double t_b[3],
+    double r_out[9],
+    double t_out[3])
+{
+    xl_se3_pose_t pa, pb, pc;
+    int rc;
+    memcpy(pa.rot, r_a, 9u * sizeof(double));
+    memcpy(pa.trans, t_a, 3u * sizeof(double));
+    memcpy(pb.rot, r_b, 9u * sizeof(double));
+    memcpy(pb.trans, t_b, 3u * sizeof(double));
+    rc = xl_se3_compose(&pa, &pb, &pc);
+    if (rc != XL_SE3_OK) {
+        return rc;
+    }
+    memcpy(r_out, pc.rot, 9u * sizeof(double));
+    memcpy(t_out, pc.trans, 3u * sizeof(double));
+    return XL_SE3_OK;
+}
+
+int wrap_se3_plan_contacts(
+    int horizon,
+    int latent_dim,
+    const double start_rot[9],
+    const double start_trans[3],
+    const double goal_rot[9],
+    const double goal_trans[3],
+    const double *latent_init,
+    const double *xi_on_flat,
+    const double *xi_off_flat,
+    const double *step_lin_cost,
+    const double *j_mode_flat,
+    double switch_penalty,
+    double duty_weight,
+    double m_target,
+    uint64_t max_nodes,
+    uint64_t stats_u64[3],
+    double stats_f64[7],
+    int certified_out[1])
+{
+    xl_se3_plan_cfg_t cfg;
+    xl_se3_plan_result_t res;
+    int t, rc;
+
+    if (horizon < 1 || horizon > XL_SE3_MAX_HORIZON ||
+        latent_dim < 0 || latent_dim > XL_SE3_MAX_LATENT) {
+        return XL_SE3_EINVAL;
+    }
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.horizon = horizon;
+    cfg.latent_dim = latent_dim;
+    memcpy(cfg.start_pose.rot, start_rot, 9u * sizeof(double));
+    memcpy(cfg.start_pose.trans, start_trans, 3u * sizeof(double));
+    memcpy(cfg.goal_pose.rot, goal_rot, 9u * sizeof(double));
+    memcpy(cfg.goal_pose.trans, goal_trans, 3u * sizeof(double));
+    if (latent_dim > 0 && latent_init) {
+        memcpy(cfg.latent_init, latent_init, (size_t)latent_dim * sizeof(double));
+    }
+    for (t = 0; t < horizon; ++t) {
+        memcpy(cfg.xi_on[t].omega, xi_on_flat + (size_t)t * 6u, 3u * sizeof(double));
+        memcpy(cfg.xi_on[t].vel, xi_on_flat + (size_t)t * 6u + 3u, 3u * sizeof(double));
+        memcpy(cfg.xi_off[t].omega, xi_off_flat + (size_t)t * 6u, 3u * sizeof(double));
+        memcpy(cfg.xi_off[t].vel, xi_off_flat + (size_t)t * 6u + 3u, 3u * sizeof(double));
+        cfg.step_lin_cost[t] = step_lin_cost[t];
+    }
+    cfg.j_mode_flat = j_mode_flat;
+    cfg.switch_penalty = switch_penalty;
+    cfg.duty_weight = duty_weight;
+    cfg.m_target = m_target;
+    cfg.max_nodes = max_nodes;
+
+    rc = xl_se3_plan_contacts(&cfg, &res);
+    if (rc != XL_SE3_OK) {
+        return rc;
+    }
+
+    stats_u64[0] = res.best_mask;
+    stats_u64[1] = res.nodes_visited;
+    stats_u64[2] = res.states_pruned;
+    stats_f64[0] = res.best_qubo;
+    stats_f64[1] = res.best_obj;
+    stats_f64[2] = res.const_offset;
+    stats_f64[3] = res.best_ising_energy;
+    stats_f64[4] = res.max_ortho_err;
+    stats_f64[5] = res.latent_norm_drift;
+    stats_f64[6] = res.goal_geodesic;
+    certified_out[0] = res.certified;
+    return XL_SE3_OK;
+}
+"""
+
+
+def _load_se3_planner_lib() -> ctypes.CDLL:
+    runtime_dir = find_runtime_dir()
+    headers = [
+        runtime_dir / h
+        for h in ("xl_se3_planner.h", "xl_lie_so3.h", "xl_qubo_bnb.h")
+        if (runtime_dir / h).is_file()
+    ]
+    lib = _compile_header_lib("xl_mind_se3_planner", _SE3_PLANNER_C, headers=headers)
+    dp = ctypes.POINTER(ctypes.c_double)
+    up = ctypes.POINTER(ctypes.c_uint64)
+    ip = ctypes.POINTER(ctypes.c_int)
+
+    lib.wrap_se3_exp.argtypes = [dp, dp, dp]
+    lib.wrap_se3_exp.restype = ctypes.c_int
+    lib.wrap_se3_compose.argtypes = [dp, dp, dp, dp, dp, dp]
+    lib.wrap_se3_compose.restype = ctypes.c_int
+    lib.wrap_se3_plan_contacts.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        dp,
+        dp,
+        dp,
+        dp,
+        dp,
+        dp,
+        dp,
+        dp,
+        dp,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_uint64,
+        up,
+        dp,
+        ip,
+    ]
+    lib.wrap_se3_plan_contacts.restype = ctypes.c_int
+    return lib
+
+
+def _build_se3_scenario(
+    scenario: str,
+    horizon: int,
+    latent_dim: int,
+    switch_penalty: float | None,
+    lib: ctypes.CDLL,
+) -> dict[str, Any]:
+    """Build deterministic SE(3) contact scenarios matching notebooks/xeno_se3_planner.py.
+
+    Note: `latent_init` uses stdlib `random.Random(seed).gauss` (zero NumPy)
+    normalized to ||h_0||_2 = 2.0; all twists, costs, couplings, penalties,
+    and goal poses match `make_scenario()` exactly.
+    """
+    xi_on_flat: list[float] = []
+    xi_off_flat: list[float] = []
+    lin_cost: list[float] = []
+    j_mode = [[0.0] * horizon for _ in range(horizon)]
+
+    if scenario == "quadruped_gait":
+        denom = max(horizon / 2.0, 1.0)
+        for i in range(horizon):
+            phase = 2.0 * math.pi * i / denom
+            xi_on_flat.extend([
+                0.04 * math.sin(phase),
+                0.06 * math.cos(phase),
+                0.08,
+                0.22,
+                0.04 * math.sin(phase),
+                0.03 * abs(math.cos(phase)),
+            ])
+            xi_off_flat.extend([
+                -0.02 * math.sin(phase),
+                0.03 * math.sin(0.5 * phase),
+                0.01,
+                0.06,
+                -0.01 * math.cos(phase),
+                -0.015,
+            ])
+            lin_cost.append(-1.6 + 0.55 * math.sin(phase + 0.4) - 0.35 * math.cos(2.0 * phase))
+        for i in range(horizon):
+            for j in range(i + 1, horizon):
+                dist = j - i
+                if dist == 2:
+                    val = -0.42
+                elif dist == 3:
+                    val = 0.58
+                elif dist == 4:
+                    val = -0.25
+                else:
+                    val = 0.14 * math.cos(0.9 * (i - j)) * math.exp(-0.12 * dist)
+                j_mode[i][j] = val
+                j_mode[j][i] = val
+        default_sw = 0.65
+        duty_weight = 0.45
+        m_target = 0.5 * horizon
+        seed = 101 + horizon
+
+    elif scenario == "drone_6dof_dock":
+        denom = max(horizon - 1, 1)
+        for i in range(horizon):
+            frac = i / denom
+            xi_on_flat.extend([
+                0.09 * math.cos(math.pi * frac),
+                0.07 * math.sin(1.5 * math.pi * frac),
+                0.14 * (1.0 - 0.5 * frac),
+                0.18 + 0.08 * math.sin(math.pi * frac),
+                0.11 * math.cos(math.pi * frac),
+                0.09 * (1.0 - frac),
+            ])
+            xi_off_flat.extend([
+                0.02 * math.sin(2.0 * math.pi * frac),
+                -0.02 * math.cos(math.pi * frac),
+                0.03,
+                0.08,
+                0.02,
+                -0.01,
+            ])
+            lin_cost.append(
+                -1.4 + 0.8 * (frac - 0.55) ** 2 + 0.4 * math.cos(2.4 * math.pi * frac)
+            )
+        for i in range(horizon):
+            for j in range(i + 1, horizon):
+                dist = j - i
+                if dist in (2, 5):
+                    val = 0.36
+                elif dist == 3:
+                    val = -0.28
+                else:
+                    val = 0.18 * math.sin(0.7 * (i + j))
+                j_mode[i][j] = val
+                j_mode[j][i] = val
+        default_sw = 0.78
+        duty_weight = 0.52
+        m_target = float(round(0.55 * horizon))
+        seed = 202 + horizon
+
+    elif scenario == "arm_grasp":
+        denom = max(horizon - 1, 1)
+        for i in range(horizon):
+            frac = i / denom
+            xi_on_flat.extend([
+                0.11 * math.sin(math.pi * frac),
+                -0.09 * math.cos(1.2 * math.pi * frac),
+                0.12,
+                0.10 + 0.05 * math.cos(math.pi * frac),
+                0.13 * math.sin(math.pi * frac),
+                -0.06 * math.sin(2.0 * math.pi * frac),
+            ])
+            xi_off_flat.extend([
+                0.015,
+                -0.015,
+                0.025,
+                0.04,
+                0.015,
+                -0.01,
+            ])
+            lin_cost.append(
+                -1.25 - 0.9 * math.exp(-8.0 * (frac - 0.72) ** 2) + 0.65 * math.sin(3.0 * math.pi * frac)
+            )
+        for i in range(horizon):
+            for j in range(i + 1, horizon):
+                dist = j - i
+                val = 0.55 * math.cos(0.65 * dist) * (1.0 if (i + j) % 2 == 0 else -0.65)
+                if dist == 1:
+                    val -= 0.12
+                j_mode[i][j] = val
+                j_mode[j][i] = val
+        default_sw = 0.85
+        duty_weight = 0.60
+        m_target = float(round(0.45 * horizon))
+        seed = 303 + horizon
+
+    else:
+        raise ValueError(f"scenario must be one of {_VALID_SE3_SCENARIOS}, got {scenario!r}")
+
+    latent_init: list[float] = []
+    if latent_dim > 0:
+        rng = random.Random(seed)
+        raw = [rng.gauss(0.0, 1.0) for _ in range(latent_dim)]
+        norm = math.sqrt(sum(v * v for v in raw))
+        if norm > 0.0:
+            scale = 2.0 / norm
+            latent_init = [v * scale for v in raw]
+        else:
+            latent_init = [2.0] + [0.0] * (latent_dim - 1)
+
+    start_rot = (ctypes.c_double * 9)(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    start_trans = (ctypes.c_double * 3)(0.0, 0.0, 0.0)
+
+    # Reachable target goal pose rolled out from the same nominal mask as xeno_se3_planner.py.
+    nom_mask = 0
+    for t in range(horizon):
+        if (t % 2 == 0) or (t >= horizon - max(2, horizon // 4)):
+            nom_mask |= 1 << t
+
+    cur_r = (ctypes.c_double * 9)(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    cur_t = (ctypes.c_double * 3)(0.0, 0.0, 0.0)
+    dr = (ctypes.c_double * 9)()
+    dt = (ctypes.c_double * 3)()
+    nr = (ctypes.c_double * 9)()
+    nt = (ctypes.c_double * 3)()
+    for t in range(horizon):
+        tw_src = xi_on_flat[t * 6 : (t + 1) * 6] if ((nom_mask >> t) & 1) else xi_off_flat[t * 6 : (t + 1) * 6]
+        tw_arr = (ctypes.c_double * 6)(*tw_src)
+        rc = lib.wrap_se3_exp(tw_arr, dr, dt)
+        if rc != 0:
+            raise RuntimeError(f"xl_se3_exp failed with code {rc}")
+        rc = lib.wrap_se3_compose(cur_r, cur_t, dr, dt, nr, nt)
+        if rc != 0:
+            raise RuntimeError(f"xl_se3_compose failed with code {rc}")
+        cur_r[:] = nr[:]
+        cur_t[:] = nt[:]
+
+    j_mode_flat = [val for row in j_mode for val in row]
+    return {
+        "start_rot": start_rot,
+        "start_trans": start_trans,
+        "goal_rot": cur_r,
+        "goal_trans": cur_t,
+        "latent_init": latent_init,
+        "xi_on_flat": xi_on_flat,
+        "xi_off_flat": xi_off_flat,
+        "step_lin_cost": lin_cost,
+        "j_mode_flat": j_mode_flat,
+        "switch_penalty": default_sw if switch_penalty is None else float(switch_penalty),
+        "duty_weight": duty_weight,
+        "m_target": m_target,
+    }
+
+
+def plan_se3_contacts(
+    scenario: str = "quadruped_gait",
+    horizon: int = 12,
+    switch_penalty: float | None = None,
+    max_nodes: int = 0,
+    latent_dim: int = 24,
+) -> dict[str, Any]:
+    """Plan a certified hybrid SE(3) contact schedule via `runtime/xl_se3_planner.h`."""
+    if not isinstance(scenario, str) or scenario not in _VALID_SE3_SCENARIOS:
+        raise ValueError(f"scenario must be one of {_VALID_SE3_SCENARIOS}, got {scenario!r}")
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1 or horizon > _XL_SE3_MAX_HORIZON:
+        raise ValueError(f"horizon must be an integer in [1, {_XL_SE3_MAX_HORIZON}], got {horizon!r}")
+    if isinstance(latent_dim, bool) or not isinstance(latent_dim, int) or latent_dim < 0 or latent_dim > _XL_SE3_MAX_LATENT:
+        raise ValueError(f"latent_dim must be an integer in [0, {_XL_SE3_MAX_LATENT}], got {latent_dim!r}")
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 0:
+        raise ValueError(f"max_nodes must be an integer >= 0, got {max_nodes!r}")
+    if switch_penalty is not None:
+        if isinstance(switch_penalty, bool) or not isinstance(switch_penalty, (int, float)):
+            raise ValueError(f"switch_penalty must be a finite number, got {switch_penalty!r}")
+        if not math.isfinite(float(switch_penalty)):
+            raise ValueError(f"switch_penalty must be finite, got {switch_penalty!r}")
+
+    lib = _load_se3_planner_lib()
+    sc = _build_se3_scenario(scenario, horizon, latent_dim, switch_penalty, lib)
+
+    dp = ctypes.POINTER(ctypes.c_double)
+    if latent_dim > 0:
+        latent_arr = (ctypes.c_double * latent_dim)(*sc["latent_init"])
+        latent_ptr = ctypes.cast(latent_arr, dp)
+    else:
+        latent_arr = None
+        latent_ptr = dp()
+
+    xi_on_arr = (ctypes.c_double * (horizon * 6))(*sc["xi_on_flat"])
+    xi_off_arr = (ctypes.c_double * (horizon * 6))(*sc["xi_off_flat"])
+    lin_arr = (ctypes.c_double * horizon)(*sc["step_lin_cost"])
+    j_arr = (ctypes.c_double * (horizon * horizon))(*sc["j_mode_flat"])
+    stats_u64 = (ctypes.c_uint64 * 3)()
+    stats_f64 = (ctypes.c_double * 7)()
+    cert_out = (ctypes.c_int * 1)(0)
+
+    t0 = time.perf_counter_ns()
+    rc = lib.wrap_se3_plan_contacts(
+        horizon,
+        latent_dim,
+        sc["start_rot"],
+        sc["start_trans"],
+        sc["goal_rot"],
+        sc["goal_trans"],
+        latent_ptr,
+        xi_on_arr,
+        xi_off_arr,
+        lin_arr,
+        j_arr,
+        float(sc["switch_penalty"]),
+        float(sc["duty_weight"]),
+        float(sc["m_target"]),
+        int(max_nodes),
+        stats_u64,
+        stats_f64,
+        cert_out,
+    )
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+    if rc != 0:
+        raise ValueError(f"xl_se3_plan_contacts failed with code {rc}")
+
+    return {
+        "scenario": scenario,
+        "horizon": int(horizon),
+        "latent_dim": int(latent_dim),
+        "certified": bool(cert_out[0] == 1),
+        "best_mask": int(stats_u64[0]),
+        "best_qubo": float(stats_f64[0]),
+        "best_obj": float(stats_f64[1]),
+        "const_offset": float(stats_f64[2]),
+        "max_ortho_err": float(stats_f64[4]),
+        "latent_norm_drift": float(stats_f64[5]),
+        "goal_geodesic": float(stats_f64[6]),
+        "nodes_visited": int(stats_u64[1]),
+        "states_pruned": int(stats_u64[2]),
+        "elapsed_ms": float(elapsed_ms),
+        "solver": "xl_se3_planner",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Freestanding 0-import WASM32 SIMD128 Proof-of-Thought verifier
 # ---------------------------------------------------------------------------
 
@@ -1541,7 +1982,7 @@ def run_doctor() -> dict[str, Any]:
         )
 
     # 5. Optional dynamic headers (parallel v3 work)
-    for opt_hdr in ("xl_mind_loop.h", "xl_qubo_decomp.h"):
+    for opt_hdr in ("xl_mind_loop.h", "xl_qubo_decomp.h", "xl_se3_planner.h"):
         checks.append(_check_header_syntax(opt_hdr, runtime_dir))
 
     # 6. Optional prebuilt docs/assets/xeno_pot_v2.wasm
@@ -1606,6 +2047,7 @@ def get_info() -> dict[str, Any]:
         "xl_qubo_decomp.h",
         "xl_tans11.h",
         "xl_lie_so3.h",
+        "xl_se3_planner.h",
         "xl_v04_bucket_xpv4.h",
         "xl_mind_loop.h",
     ):
@@ -1710,6 +2152,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lie.add_argument("--scale", type=float, default=0.08, help="Rotation twist scale")
     p_lie.add_argument("--no-backtrack", action="store_true", help="Skip inverse backtrack check")
     p_lie.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_se3 = sub.add_parser("se3", help="Plan certified hybrid SE(3) Lie + QUBO contact schedule")
+    p_se3.add_argument(
+        "--scenario",
+        choices=_VALID_SE3_SCENARIOS,
+        default="quadruped_gait",
+        help="Deterministic contact-scheduling scenario",
+    )
+    p_se3.add_argument("--horizon", type=int, default=12, help="Planning horizon (1..24)")
+    p_se3.add_argument("--switch-penalty", type=float, default=None, help="Override mode-switch penalty")
+    p_se3.add_argument("--max-nodes", type=int, default=0, help="Max B&B nodes (0 = unlimited exact)")
+    p_se3.add_argument("--latent-dim", type=int, default=24, help="Block-SO(3) latent dimension (0..64)")
+    p_se3.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_pot = sub.add_parser("pot", help="Verify 0-import WASM32 SIMD128 Proof-of-Thought")
     p_pot.add_argument("--wasm", default=None, help="Path to WASM binary (optional)")
@@ -1888,6 +2343,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             lines = [
                 f"dim={data['dim']} steps={data['steps']} scale={data['scale']}",
                 f"norm_drift={data['norm_drift']:.3e} backtrack_l2={bt_str} ns_per_step={data['ns_per_step']:.1f}",
+            ]
+            _emit(data, args.json, lines)
+            return 0
+
+        if args.command == "se3":
+            data = plan_se3_contacts(
+                scenario=args.scenario,
+                horizon=args.horizon,
+                switch_penalty=args.switch_penalty,
+                max_nodes=args.max_nodes,
+                latent_dim=args.latent_dim,
+            )
+            lines = [
+                f"solver={data['solver']} scenario={data['scenario']} horizon={data['horizon']} "
+                f"latent_dim={data['latent_dim']} certified={data['certified']}",
+                f"best_mask={data['best_mask']} best_obj={data['best_obj']:.12g} "
+                f"best_qubo={data['best_qubo']:.12g} const_offset={data['const_offset']:.12g}",
+                f"max_ortho_err={data['max_ortho_err']:.3e} latent_norm_drift={data['latent_norm_drift']:.3e} "
+                f"goal_geodesic={data['goal_geodesic']:.6g}",
+                f"nodes={data['nodes_visited']} pruned={data['states_pruned']} elapsed_ms={data['elapsed_ms']:.3f}",
             ]
             _emit(data, args.json, lines)
             return 0

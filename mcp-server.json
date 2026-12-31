@@ -1,6 +1,6 @@
 {
   "name": "xl-mind-mcp",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",
@@ -8,7 +8,7 @@
   "args": [],
   "license": "MIT",
   "dependencies": [],
-  "description": "Zero-dependency stdio MCP 2025-06-18 server for exact QUBO/Ising optimization, Ed25519 decision receipts, tANS-11 cycle checks, Block-SO(3) Lie rollouts, and 0-import WASM Proof-of-Thought verification.",
+  "description": "Zero-dependency stdio MCP 2025-06-18 server for exact QUBO/Ising optimization, certified SE(3)+QUBO contact planning, Ed25519 decision receipts, tANS-11 cycle checks, Block-SO(3) Lie rollouts, and 0-import WASM Proof-of-Thought verification.",
   "repository": "https://github.com/bahira/xeno-lang",
   "homepage": "https://bahira.github.io/xeno-lang/",
   "tools": [
@@ -21,7 +21,8 @@
     "xl_mind_tans_decompress",
     "xl_mind_tans_cycle_check",
     "xl_mind_lie_rollout",
-    "xl_mind_pot_verify"
+    "xl_mind_pot_verify",
+    "xl_mind_plan_se3"
   ],
   "resources": [
     "xl-mind://info",

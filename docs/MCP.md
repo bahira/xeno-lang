@@ -3,20 +3,20 @@
 
 Zero-dependency stdio MCP `2025-06-18` JSON-RPC 2.0 server bundled with `xl-lang`. Auto-detects and echoes NDJSON (`\n`-delimited) or `Content-Length` framing; diagnostics go strictly to stderr.
 
-- **Package:** `xl-lang==2.5.0` (Python `>=3.10`, `dependencies = []`)
-- **Server:** `xl-mind-mcp` v`2.5.0` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
+- **Package:** `xl-lang==2.6.0` (Python `>=3.10`, `dependencies = []`)
+- **Server:** `xl-mind-mcp` v`2.6.0` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
 - **Source:** [`xlc_core/mcp_mind.py`](../xlc_core/mcp_mind.py), [`xl_mind_mcp.py`](../xl_mind_mcp.py), [`xlc_core/verticals.py`](../xlc_core/verticals.py)
-- **Manifest:** [`mcp-server.json`](../mcp-server.json)
+- **Manifest:** [`mcp-server.json`](../mcp-server.json), [`smithery.yaml`](../smithery.yaml)
 
 ## Install & Verify
 
 ```bash
-pip install xl-lang==2.5.0
+pip install xl-lang==2.6.0
 xl-mind-mcp --self-test
 xl-mind-mcp --print-config
 ```
 
-`--self-test` executes an in-process `initialize` handshake, checks `tools/list` (10 tools), runs `xl_mind_doctor`, and solves an `NQ=4` Ising instance verified against brute force.
+`--self-test` executes an in-process `initialize` handshake, checks `tools/list` (11 tools), runs `xl_mind_doctor`, and solves an `NQ=4` Ising instance verified against brute force.
 
 ## Client Configurations
 
@@ -77,12 +77,12 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 
 ## Capabilities
 
-### Tools (10)
+### Tools (11)
 
 | Tool | Purpose | Key Arguments |
 | --- | --- | --- |
 | `xl_mind_info` | Runtime dir, cache dir, compiler/Node availability, header status | *(none)* |
-| `xl_mind_doctor` | Fast self-tests across `xl_qubo_bnb.h`, `xl_lie_so3.h`, `xl_tans11.h`, `xl_v04_bucket_xpv4.h`, and optional WASM | *(none)* |
+| `xl_mind_doctor` | Fast self-tests across `xl_qubo_bnb.h`, `xl_lie_so3.h`, `xl_tans11.h`, `xl_v04_bucket_xpv4.h`, optional `xl_se3_planner.h`, and optional WASM | *(none)* |
 | `xl_mind_solve_qubo` | Solve Ising `{h, J}` or QUBO `{Q}` via exact branch-and-bound (or decomposition) | `{h, J}` or `{Q}`, optional `decomp`, `block_size`, `max_sweeps`, `max_nodes` |
 | `xl_mind_optimize_vertical` | Optimize `portfolio`, `placement`, or `scheduling` with optional Ed25519 receipt signing | `domain`, `payload`, optional `sign_seed_hex`, `decomp`, `block_size`, `max_sweeps`, `max_nodes` |
 | `xl_mind_verify_receipt` | Verify canonical SHA-256 digest, optional Ed25519 signature, and audit invariants | `receipt` |
@@ -91,6 +91,7 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 | `xl_mind_tans_cycle_check` | Detect sterile reasoning cycles via lag-XOR tANS-11 compression ratios | `trace_u8` or `trace_b64`, optional `threshold` |
 | `xl_mind_lie_rollout` | Deterministic FP64 Block-SO(3) Lie RevNet rollout with optional inverse backtrack | optional `dim`, `steps`, `scale`, `backtrack` |
 | `xl_mind_pot_verify` | Verify freestanding 0-import WASM32 SIMD128 Proof-of-Thought binary (with tamper check & optional signing) | optional `wasm_path`, `tamper` (`none`/`logit`/`weight`/`state`/`nonce`), `sign_seed_hex` |
+| `xl_mind_plan_se3` | Plan certified hybrid SE(3) Lie transport + QUBO contact schedule with Block-SO(3) latent state | optional `scenario` (`quadruped_gait`/`drone_6dof_dock`/`arm_grasp`), `horizon` (`1..24`), `switch_penalty`, `max_nodes`, `latent_dim` (`0..64`) |
 
 ### Resources (3)
 
@@ -111,7 +112,7 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 
 ### 1. Run the End-to-End Stdio Audit Demo
 
-[`examples/mcp/run_mcp_audit_demo.py`](../examples/mcp/run_mcp_audit_demo.py) uses only the Python stdlib, spawns `xl_mind_mcp.py` over real stdio (NDJSON), optimizes all three `N=12` fixtures (`portfolio`, `placement`, `scheduling`), verifies honest Ed25519 receipts, rejects a tampered `selected_ids` control, and runs Proof-of-Thought honest + `tamper="logit"` checks:
+[`examples/mcp/run_mcp_audit_demo.py`](../examples/mcp/run_mcp_audit_demo.py) uses only the Python stdlib, spawns `xl_mind_mcp.py` over real stdio (NDJSON), optimizes all three `N=12` fixtures (`portfolio`, `placement`, `scheduling`), verifies honest Ed25519 receipts, rejects a tampered `selected_ids` control, runs Proof-of-Thought honest + `tamper="logit"` checks, and runs `xl_mind_plan_se3` (`quadruped_gait`, `horizon=12`):
 
 ```bash
 python3 examples/mcp/run_mcp_audit_demo.py
@@ -135,7 +136,17 @@ xl-mind vertical portfolio --input portfolio_receipt.json --verify --json
 
 Supported domains: `portfolio`, `placement`, `scheduling`. Additional flags: `--decomp`, `--block-size`, `--max-sweeps`, `--max-nodes`.
 
-### 3. Verify Receipts in the Browser
+### 3. Plan Certified SE(3) Contact Schedules via CLI (`xl-mind se3`)
+
+```bash
+xl-mind se3 --scenario quadruped_gait --horizon 12 --json
+xl-mind se3 --scenario drone_6dof_dock --horizon 12 --switch-penalty 0.78 --latent-dim 24 --json
+xl-mind se3 --scenario arm_grasp --horizon 12 --max-nodes 0 --json
+```
+
+Supported scenarios: `quadruped_gait`, `drone_6dof_dock`, `arm_grasp`. Additional flags: `--horizon` (`1..24`), `--switch-penalty`, `--max-nodes` (`0` = unlimited exact B&B), `--latent-dim` (`0..64`), `--json`.
+
+### 4. Verify Receipts in the Browser
 
 Open [`docs/xeno_receipt_verifier.html`](xeno_receipt_verifier.html) locally (offline, no backend required) and paste or load `portfolio_receipt.json` to independently verify canonical JSON SHA-256 digests, Ed25519 signatures, and audit invariants.
 
@@ -148,12 +159,12 @@ Open [`docs/xeno_receipt_verifier.html`](xeno_receipt_verifier.html) locally (of
 
 ## Registry Metadata
 
-For listing on **Smithery**, **PulseMCP**, or **`modelcontextprotocol/servers`**, point at [`mcp-server.json`](../mcp-server.json):
+For listing on **Smithery**, **PulseMCP**, or **`modelcontextprotocol/servers`**, point at [`mcp-server.json`](../mcp-server.json) and [`smithery.yaml`](../smithery.yaml) (stdio `xl-mind-mcp`, zero secrets, zero external dependencies):
 
 ```json
 {
   "name": "xl-mind-mcp",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",

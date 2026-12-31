@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Smithery / MCP registry configuration for xl-mind-mcp
+# Zero-dependency stdio MCP 2025-06-18 server bundled with xl-lang.
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties: {}
+    additionalProperties: false
+  commandFunction: |-
+    () => ({
+      command: "xl-mind-mcp",
+      args: []
+    })
+  exampleConfig: {}

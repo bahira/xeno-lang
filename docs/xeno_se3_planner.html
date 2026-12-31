@@ -232,7 +232,7 @@
           <path d="M13.6 7.2V16.8H18.2" stroke="var(--accent)" stroke-width="1.9" stroke-linecap="square"></path>
         </svg>
         <span>XL-SE(3)</span>
-        <span class="brand-ver">v2.5.0</span>
+        <span class="brand-ver">v2.6.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
         <a href="./index.html">Overview</a>
@@ -591,12 +591,10 @@
       /* ------------------------------------------------------------------
        * Exact QUBO -> Ising Branch-and-Bound (mirrors xl_qubo_bnb.h)
        * ------------------------------------------------------------------ */
+      var wasmSe3 = null;
       var wasmSolver = null;
 
-      function tryLoadOptionalWasm() {
-        if (window.location.protocol === "file:" || typeof fetch !== "function" || typeof WebAssembly !== "object") {
-          return;
-        }
+      function tryLoadQuboFallbackWasm() {
         fetch("./assets/xeno_qubo_bnb.wasm").then(function (resp) {
           if (!resp.ok) return null;
           return resp.arrayBuffer();
@@ -624,6 +622,202 @@
         }).catch(function () {
           /* Silent fallback to pure-JS exact B&B. */
         });
+      }
+
+      function tryLoadOptionalWasm() {
+        if (window.location.protocol === "file:" || typeof fetch !== "function" || typeof WebAssembly !== "object") {
+          return;
+        }
+        fetch("./assets/xeno_se3_planner.wasm").then(function (resp) {
+          if (!resp.ok) return null;
+          return resp.arrayBuffer();
+        }).then(function (bytes) {
+          if (!bytes) return null;
+          return WebAssembly.instantiate(bytes, {});
+        }).then(function (mod) {
+          if (mod && mod.instance && mod.instance.exports) {
+            var ex = mod.instance.exports;
+            if (
+              ex.memory &&
+              typeof ex.xl_se3_wasm_reset === "function" &&
+              typeof ex.xl_se3_wasm_alloc === "function" &&
+              typeof ex.xl_se3_wasm_exp === "function" &&
+              typeof ex.xl_se3_wasm_log === "function" &&
+              typeof ex.xl_se3_wasm_compose === "function" &&
+              typeof ex.xl_se3_wasm_ortho_err === "function" &&
+              typeof ex.xl_se3_wasm_geodesic_dist === "function" &&
+              typeof ex.xl_se3_wasm_rollout === "function" &&
+              typeof ex.xl_se3_wasm_plan_contacts === "function"
+            ) {
+              wasmSe3 = ex;
+              var badge = document.getElementById("engineBadge");
+              if (badge) {
+                badge.textContent = "ENGINE: WASM xeno_se3_planner.wasm (0-imp SIMD128)";
+                badge.className = "badge";
+              }
+              renderStabilityChart();
+              runPlan();
+              return true;
+            }
+          }
+          return false;
+        }).then(function (loaded) {
+          if (!loaded) {
+            tryLoadQuboFallbackWasm();
+          }
+        }).catch(function () {
+          tryLoadQuboFallbackWasm();
+        });
+      }
+
+      function writeF64(ptr, arr) {
+        new Float64Array(wasmSe3.memory.buffer, ptr, arr.length).set(arr);
+      }
+
+      function flattenTwists(list) {
+        var out = new Float64Array(list.length * 6);
+        for (var i = 0; i < list.length; i++) {
+          var tw = list[i];
+          var off = i * 6;
+          out[off] = tw[0]; out[off + 1] = tw[1]; out[off + 2] = tw[2];
+          out[off + 3] = tw[3]; out[off + 4] = tw[4]; out[off + 5] = tw[5];
+        }
+        return out;
+      }
+
+      function readPoses(rotPtr, transPtr, count) {
+        var rBuf = new Float64Array(wasmSe3.memory.buffer, rotPtr, count * 9);
+        var tBuf = new Float64Array(wasmSe3.memory.buffer, transPtr, count * 3);
+        var poses = new Array(count);
+        for (var i = 0; i < count; i++) {
+          poses[i] = {
+            rot: Array.prototype.slice.call(rBuf, i * 9, i * 9 + 9),
+            trans: Array.prototype.slice.call(tBuf, i * 3, i * 3 + 3)
+          };
+        }
+        return poses;
+      }
+
+      function planContactsWasm(sc) {
+        if (!wasmSe3 || typeof BigInt !== "function") return null;
+        var h = sc.horizon;
+        var dim = sc.latentInit.length;
+        if (h < 1 || h > 24 || dim < 0 || dim > 64) return null;
+        try {
+          wasmSe3.xl_se3_wasm_reset();
+          var startRotPtr = wasmSe3.xl_se3_wasm_alloc(9 * 8);
+          var startTransPtr = wasmSe3.xl_se3_wasm_alloc(3 * 8);
+          var goalRotPtr = wasmSe3.xl_se3_wasm_alloc(9 * 8);
+          var goalTransPtr = wasmSe3.xl_se3_wasm_alloc(3 * 8);
+          var latInitPtr = dim > 0 ? wasmSe3.xl_se3_wasm_alloc(dim * 8) : 0;
+          var xiOnPtr = wasmSe3.xl_se3_wasm_alloc(h * 6 * 8);
+          var xiOffPtr = wasmSe3.xl_se3_wasm_alloc(h * 6 * 8);
+          var linPtr = wasmSe3.xl_se3_wasm_alloc(h * 8);
+          var jPtr = wasmSe3.xl_se3_wasm_alloc(h * h * 8);
+          var posesRotPtr = wasmSe3.xl_se3_wasm_alloc((h + 1) * 9 * 8);
+          var posesTransPtr = wasmSe3.xl_se3_wasm_alloc((h + 1) * 3 * 8);
+          var latOutPtr = dim > 0 ? wasmSe3.xl_se3_wasm_alloc(dim * 8) : 0;
+          var qOutPtr = wasmSe3.xl_se3_wasm_alloc(h * h * 8);
+          var statsPtr = wasmSe3.xl_se3_wasm_alloc(88);
+          if (!startRotPtr || !startTransPtr || !goalRotPtr || !goalTransPtr || !xiOnPtr || !xiOffPtr ||
+              !linPtr || !jPtr || !posesRotPtr || !posesTransPtr || !qOutPtr || !statsPtr ||
+              (dim > 0 && (!latInitPtr || !latOutPtr))) {
+            return null;
+          }
+          writeF64(startRotPtr, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+          writeF64(startTransPtr, [0, 0, 0]);
+          writeF64(goalRotPtr, sc.goalPose.rot);
+          writeF64(goalTransPtr, sc.goalPose.trans);
+          if (dim > 0) writeF64(latInitPtr, sc.latentInit);
+          writeF64(xiOnPtr, flattenTwists(sc.xiOn));
+          writeF64(xiOffPtr, flattenTwists(sc.xiOff));
+          writeF64(linPtr, sc.linCost);
+          writeF64(jPtr, sc.jMode);
+
+          var tStart = performance.now();
+          var rc = wasmSe3.xl_se3_wasm_plan_contacts(
+            h, dim,
+            startRotPtr, startTransPtr, goalRotPtr, goalTransPtr, latInitPtr,
+            xiOnPtr, xiOffPtr, linPtr, jPtr,
+            sc.switchPenalty, sc.dutyWeight, sc.mTarget, BigInt(50000000),
+            posesRotPtr, posesTransPtr, latOutPtr, qOutPtr, statsPtr
+          );
+          var latencyMs = performance.now() - tStart;
+          if (rc !== 0) return null;
+
+          var dv = new DataView(wasmSe3.memory.buffer, statsPtr, 88);
+          var qMat = new Float64Array(h * h);
+          qMat.set(new Float64Array(wasmSe3.memory.buffer, qOutPtr, h * h));
+          var poses = readPoses(posesRotPtr, posesTransPtr, h + 1);
+          return {
+            qMat: qMat,
+            constOffset: dv.getFloat64(40, true),
+            certRes: {
+              mask: Number(dv.getBigUint64(0, true)) >>> 0,
+              qubo: dv.getFloat64(24, true),
+              obj: dv.getFloat64(32, true),
+              nodesVisited: Number(dv.getBigUint64(8, true)),
+              statesPruned: Number(dv.getBigUint64(16, true)),
+              certified: dv.getInt32(80, true) !== 0,
+              latencyMs: latencyMs,
+              engine: "WASM SE(3)+QUBO SIMD128"
+            },
+            certRoll: {
+              poses: poses,
+              maxOrthoErr: dv.getFloat64(56, true),
+              latentDrift: dv.getFloat64(64, true),
+              goalGeodesic: dv.getFloat64(72, true)
+            }
+          };
+        } catch (_err) {
+          return null;
+        }
+      }
+
+      function rolloutWasm(sc, mask) {
+        if (!wasmSe3 || typeof BigInt !== "function") return null;
+        var h = sc.horizon;
+        var dim = sc.latentInit.length;
+        try {
+          wasmSe3.xl_se3_wasm_reset();
+          var startRotPtr = wasmSe3.xl_se3_wasm_alloc(9 * 8);
+          var startTransPtr = wasmSe3.xl_se3_wasm_alloc(3 * 8);
+          var goalRotPtr = wasmSe3.xl_se3_wasm_alloc(9 * 8);
+          var goalTransPtr = wasmSe3.xl_se3_wasm_alloc(3 * 8);
+          var latInitPtr = dim > 0 ? wasmSe3.xl_se3_wasm_alloc(dim * 8) : 0;
+          var xiOnPtr = wasmSe3.xl_se3_wasm_alloc(h * 6 * 8);
+          var xiOffPtr = wasmSe3.xl_se3_wasm_alloc(h * 6 * 8);
+          var posesRotPtr = wasmSe3.xl_se3_wasm_alloc((h + 1) * 9 * 8);
+          var posesTransPtr = wasmSe3.xl_se3_wasm_alloc((h + 1) * 3 * 8);
+          var latOutPtr = dim > 0 ? wasmSe3.xl_se3_wasm_alloc(dim * 8) : 0;
+          var statsPtr = wasmSe3.xl_se3_wasm_alloc(3 * 8);
+          if (!startRotPtr || !startTransPtr || !goalRotPtr || !goalTransPtr || !xiOnPtr || !xiOffPtr ||
+              !posesRotPtr || !posesTransPtr || !statsPtr || (dim > 0 && (!latInitPtr || !latOutPtr))) {
+            return null;
+          }
+          writeF64(startRotPtr, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+          writeF64(startTransPtr, [0, 0, 0]);
+          writeF64(goalRotPtr, sc.goalPose.rot);
+          writeF64(goalTransPtr, sc.goalPose.trans);
+          if (dim > 0) writeF64(latInitPtr, sc.latentInit);
+          writeF64(xiOnPtr, flattenTwists(sc.xiOn));
+          writeF64(xiOffPtr, flattenTwists(sc.xiOff));
+          var rc = wasmSe3.xl_se3_wasm_rollout(
+            h, dim, BigInt(mask >>> 0),
+            startRotPtr, startTransPtr, goalRotPtr, goalTransPtr, latInitPtr,
+            xiOnPtr, xiOffPtr, posesRotPtr, posesTransPtr, latOutPtr, statsPtr
+          );
+          if (rc !== 0) return null;
+          var stats = new Float64Array(wasmSe3.memory.buffer, statsPtr, 3);
+          return {
+            poses: readPoses(posesRotPtr, posesTransPtr, h + 1),
+            maxOrthoErr: stats[0],
+            latentDrift: stats[1],
+            goalGeodesic: stats[2]
+          };
+        } catch (_err) {
+          return null;
+        }
       }
 
       function solveQuboExactWasm(qMat, n) {
@@ -1187,9 +1381,35 @@
           return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
         }
 
+        var useWasmLie = Boolean(wasmSe3);
+        var wTw = 0, wStepR = 0, wStepT = 0, wPoseR = 0, wPoseT = 0;
+        if (useWasmLie) {
+          wasmSe3.xl_se3_wasm_reset();
+          wTw = wasmSe3.xl_se3_wasm_alloc(6 * 8);
+          wStepR = wasmSe3.xl_se3_wasm_alloc(9 * 8);
+          wStepT = wasmSe3.xl_se3_wasm_alloc(3 * 8);
+          wPoseR = wasmSe3.xl_se3_wasm_alloc(9 * 8);
+          wPoseT = wasmSe3.xl_se3_wasm_alloc(3 * 8);
+          if (wTw && wStepR && wStepT && wPoseR && wPoseT) {
+            writeF64(wPoseR, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+            writeF64(wPoseT, [0, 0, 0]);
+          } else {
+            useWasmLie = false;
+          }
+        }
+
         for (var t = 1; t <= steps; t++) {
           var tw = [randN() * 0.14, randN() * 0.14, randN() * 0.14, randN() * 0.08, randN() * 0.08, randN() * 0.08];
-          liePose = se3Compose(liePose, se3Exp(tw));
+          var lieOrthoErr;
+          if (useWasmLie) {
+            writeF64(wTw, tw);
+            wasmSe3.xl_se3_wasm_exp(wTw, wStepR, wStepT);
+            wasmSe3.xl_se3_wasm_compose(wPoseR, wPoseT, wStepR, wStepT, wPoseR, wPoseT);
+            lieOrthoErr = wasmSe3.xl_se3_wasm_ortho_err(wPoseR);
+          } else {
+            liePose = se3Compose(liePose, se3Exp(tw));
+            lieOrthoErr = se3OrthoErr(liePose);
+          }
           lieH = blockSo3Step(lieH, tw);
 
           var sk = [0, -tw[2], tw[1], tw[2], 0, -tw[0], -tw[1], tw[0], 0];
@@ -1211,7 +1431,7 @@
             eulH[off + 2] += cr[2];
           }
 
-          sLieO.push(Math.max(1e-17, se3OrthoErr(liePose)));
+          sLieO.push(Math.max(1e-17, lieOrthoErr));
           sLieH.push(Math.max(1e-17, Math.abs(vecNorm(lieH) - norm0)));
           sEulO.push(Math.max(1e-17, se3OrthoErr({ rot: eulRot, trans: [0, 0, 0] })));
           sEulH.push(Math.max(1e-17, Math.abs(vecNorm(eulH) - norm0)));
@@ -1326,16 +1546,25 @@
         document.getElementById("switchVal").textContent = sw.toFixed(2);
 
         var sc = buildScenario(name, horizon, sw);
-        var compiled = compileQubo(sc);
-        var certRes = solveQuboExactWasm(compiled.q, horizon) || solveQuboExactJs(compiled.q, horizon);
-        var grdRes = greedySequentialQubo(compiled.q, horizon);
+        var compiled, certRes, grdRes, certRoll, grdRoll;
+        var wasmPlan = planContactsWasm(sc);
+        if (wasmPlan) {
+          compiled = { q: wasmPlan.qMat, constOffset: wasmPlan.constOffset };
+          certRes = wasmPlan.certRes;
+          certRoll = wasmPlan.certRoll;
+          grdRes = greedySequentialQubo(compiled.q, horizon);
+          grdRoll = rolloutWasm(sc, grdRes.mask) || rollout(sc, grdRes.mask);
+        } else {
+          compiled = compileQubo(sc);
+          certRes = solveQuboExactWasm(compiled.q, horizon) || solveQuboExactJs(compiled.q, horizon);
+          grdRes = greedySequentialQubo(compiled.q, horizon);
+          certRoll = rollout(sc, certRes.mask);
+          grdRoll = rollout(sc, grdRes.mask);
+        }
 
         var certObj = certRes.qubo + compiled.constOffset;
         var grdObj = grdRes.qubo + compiled.constOffset;
         var gap = grdObj - certObj;
-
-        var certRoll = rollout(sc, certRes.mask);
-        var grdRoll = rollout(sc, grdRes.mask);
 
         state.sc = sc;
         state.certRes = certRes;

@@ -9,10 +9,11 @@ Interactive demos: [`docs/xeno_qubo_solver.html`](xeno_qubo_solver.html) · [`do
 
 | Layer | Files | Purpose |
 | :--- | :--- | :--- |
-| **Unified CLI & zero-dep API** | `xlc_core/mind.py`, `xl_mind.py` | Bare Python 3.10+ stdlib facade (`xl-mind info\|doctor\|qubo\|tans\|lie\|pot`), `.so` cache under `<tempdir>/xl_mind_cache` |
+| **Unified CLI & zero-dep API** | `xlc_core/mind.py`, `xl_mind.py` | Bare Python 3.10+ stdlib facade (`xl-mind info\|doctor\|qubo\|tans\|lie\|se3\|pot`), `.so` cache under `<tempdir>/xl_mind_cache` |
 | **Trained adaptive loop** | `runtime/xl_mind_loop.h`, `notebooks/xeno_mind_trained.py` | Fused `CertStop-K` Cauchy-Schwarz halting + GPR-only `tANS-11` lag-XOR sterile-cycle breaker (`XL_MIND_HALT_CERTSTOP=1`, `XL_MIND_HALT_CYCLE_TANS=2`, `XL_MIND_HALT_MAX_STEPS=3`) |
 | **Exact / LNS QUBO solver** | `runtime/xl_qubo_bnb.h`, `runtime/xl_qubo_decomp.h`, `notebooks/xeno_qubo_scale.py` | Exact B&B (`N<=32`), exact multi-component split (`N<=256`, `certified=1` iff all `|C|<=32` finish), honest monotone Exact-Block LNS (`certified=0` for coupled `|C|>32`) |
 | **Isometric Lie transport** | `runtime/xl_lie_so3.h`, `notebooks/xeno_lie_latent.py` | FP64/FP32 `Block-SO(3)` Rodrigues + 2-half invertible RevNet coupling (`norm_ratio=1.0`) |
+| **Certified SE(3) + QUBO planner** | `runtime/xl_se3_planner.h`, `notebooks/xeno_se3_planner.py` | Hybrid discrete-continuous SE(3) contact scheduler compiling to exact QUBO B&B + norm-preserving `Block-SO(3)` latent transport (`xl-mind se3`, MCP `xl_mind_plan_se3`) |
 | **GPR-only entropy halting** | `runtime/xl_tans11.h`, `notebooks/xeno_tans_halting.py` | Framed `XT11` 8-lane `tANS-11` codec (`-mno-sse -mno-mmx`, `0` FP/SIMD ops) |
 | **Verifiable WASM32 PoT v2** | `examples/proof_of_thought_v2_wasm.xl`, `docs/assets/xeno_pot_v2.wasm`, `docs/xeno_mind_demo.html` | Pure-XL FIPS 180-4 SHA-256 weight/transcript commitment, exact algebraic `y_m61` witness, dual Fiat-Shamir challenges `(r1, r2) ∈ F_{2^61-1}*`, dual Freivalds |
 | **Neuro-symbolic local agent** | `notebooks/xeno_neuro_agent.py` | `XLQ8HModel` (`Q8H-VNNI`) + `xlvks-v2` `Q4-SPEAR` COW KV-fork + `xl_qubo_bnb.h` exact tool-call |
@@ -25,6 +26,7 @@ xl-mind doctor --json
 xl-mind qubo --input problem.json --json                 # exact (n<=32) or --decomp (n<=256)
 xl-mind tans --check-trace trace.json --threshold 0.35 --json
 xl-mind lie --dim 64 --steps 100 --scale 0.08 --json
+xl-mind se3 --scenario quadruped_gait --horizon 12 --json
 xl-mind pot --wasm docs/assets/xeno_pot_v2.wasm --tamper none --json
 ```
 
@@ -56,7 +58,7 @@ xl-mind pot --wasm docs/assets/xeno_pot_v2.wasm --tamper none --json
 Pure Python 3.10+ stdlib server (`xlc_core/mcp_mind.py`, `xl_mind_mcp.py`, also `xl-mind mcp`) supporting NDJSON and `Content-Length` framing, batch arrays, and notification suppression.
 
 ```bash
-xl-mind-mcp --self-test     # handshake + 10 tools + doctor + NQ=4 exact check
+xl-mind-mcp --self-test     # handshake + 11 tools + doctor + NQ=4 exact check
 xl-mind mcp-config          # print client JSON config
 ```
 
@@ -71,9 +73,10 @@ xl-mind mcp-config          # print client JSON config
 }
 ```
 
-- **10 tools**: `xl_mind_info`, `xl_mind_doctor`, `xl_mind_solve_qubo`, `xl_mind_optimize_vertical`, `xl_mind_verify_receipt`, `xl_mind_tans_compress`, `xl_mind_tans_decompress`, `xl_mind_tans_cycle_check`, `xl_mind_lie_rollout`, `xl_mind_pot_verify`.
+- **11 tools**: `xl_mind_info`, `xl_mind_doctor`, `xl_mind_solve_qubo`, `xl_mind_optimize_vertical`, `xl_mind_verify_receipt`, `xl_mind_tans_compress`, `xl_mind_tans_decompress`, `xl_mind_tans_cycle_check`, `xl_mind_lie_rollout`, `xl_mind_pot_verify`, `xl_mind_plan_se3`.
 - **3 resources**: `xl-mind://info`, `xl-mind://doctor`, `xl-mind://headers`.
 - **2 prompts**: `neuro_symbolic_qubo_audit`, `verifiable_edge_scorer`.
+- **Registry manifests**: [`mcp-server.json`](../mcp-server.json), [`smithery.yaml`](../smithery.yaml) (stdio `xl-mind-mcp`).
 
 ## Auditable Verticals (`xlc_core/verticals.py`, `xl-mind vertical`)
 

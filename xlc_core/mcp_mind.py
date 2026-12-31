@@ -35,7 +35,7 @@ __all__ = [
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "xl-mind-mcp"
-SERVER_VERSION = "2.5.0"
+SERVER_VERSION = "2.6.0"
 
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
@@ -46,6 +46,7 @@ ERR_RESOURCE_NOT_FOUND = -32002
 
 _MAX_CONTENT_LENGTH = 64 * 1024 * 1024  # 64 MiB guard against malformed headers
 _VALID_DOMAINS = ("portfolio", "placement", "scheduling")
+_VALID_SE3_SCENARIOS = ("quadruped_gait", "drone_6dof_dock", "arm_grasp")
 _VALID_TAMPERS = ("none", "logit", "weight", "state", "nonce")
 
 
@@ -387,6 +388,24 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "xl_mind_plan_se3",
+        "description": "Plan a certified hybrid discrete-continuous SE(3) contact schedule with norm-preserving Block-SO(3) latent transport.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scenario": {
+                    "type": "string",
+                    "enum": list(_VALID_SE3_SCENARIOS),
+                },
+                "horizon": {"type": "integer", "minimum": 1, "maximum": 24},
+                "switch_penalty": {"type": ["number", "null"]},
+                "max_nodes": {"type": "integer", "minimum": 0},
+                "latent_dim": {"type": "integer", "minimum": 0, "maximum": 64},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_KEYS: dict[str, frozenset[str]] = {
@@ -629,6 +648,25 @@ def _tool_pot_verify(args: dict[str, Any]) -> dict[str, Any]:
     return mind.pot_verify_wasm(wasm_path=wasm_path, tamper=tamper)
 
 
+def _tool_plan_se3(args: dict[str, Any]) -> dict[str, Any]:
+    scenario = _require_str(args["scenario"], "scenario") if "scenario" in args else "quadruped_gait"
+    if scenario not in _VALID_SE3_SCENARIOS:
+        raise ValueError(f"scenario must be one of {_VALID_SE3_SCENARIOS}, got {scenario!r}")
+    horizon = _require_int(args["horizon"], "horizon", minimum=1, maximum=24) if "horizon" in args else 12
+    switch_penalty: float | None = None
+    if "switch_penalty" in args and args["switch_penalty"] is not None:
+        switch_penalty = _require_number(args["switch_penalty"], "switch_penalty")
+    max_nodes = _require_int(args["max_nodes"], "max_nodes", minimum=0) if "max_nodes" in args else 0
+    latent_dim = _require_int(args["latent_dim"], "latent_dim", minimum=0, maximum=64) if "latent_dim" in args else 24
+    return mind.plan_se3_contacts(
+        scenario=scenario,
+        horizon=horizon,
+        switch_penalty=switch_penalty,
+        max_nodes=max_nodes,
+        latent_dim=latent_dim,
+    )
+
+
 _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "xl_mind_info": _tool_info,
     "xl_mind_doctor": _tool_doctor,
@@ -640,6 +678,7 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "xl_mind_tans_cycle_check": _tool_tans_cycle_check,
     "xl_mind_lie_rollout": _tool_lie_rollout,
     "xl_mind_pot_verify": _tool_pot_verify,
+    "xl_mind_plan_se3": _tool_plan_se3,
 }
 
 
@@ -965,7 +1004,7 @@ def run_self_test() -> dict[str, Any]:
     list_resp = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert isinstance(list_resp, dict)
     tool_names = [t["name"] for t in list_resp.get("result", {}).get("tools", [])]
-    tools_ok = len(tool_names) == 10
+    tools_ok = len(tool_names) == 11
 
     doc_resp = srv.handle_message(
         {

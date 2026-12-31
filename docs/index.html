@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="XL v2.5.0 — deterministic AI kernel compiler and certified runtime targeting C99, AVX-512 VNNI, zero-import WASM32 SIMD128, CUDA, WGSL, and Lean 4.16.0 proofs.">
-  <title>XL · xeno-lang v2.5.0 — Deterministic AI Kernel Compiler</title>
+  <meta name="description" content="XL v2.6.0 — deterministic AI kernel compiler and certified runtime targeting C99, AVX-512 VNNI, zero-import WASM32 SIMD128, CUDA, WGSL, and Lean 4.16.0 proofs.">
+  <title>XL · xeno-lang v2.6.0 — Deterministic AI Kernel Compiler</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
     :root {
@@ -1107,7 +1107,7 @@
           <path d="M13.6 7.2V16.8H18.2" stroke="var(--signal)" stroke-width="1.9" stroke-linecap="square"/>
         </svg>
         <span>xeno-lang</span>
-        <span class="brand-ver">v2.5.0</span>
+        <span class="brand-ver">v2.6.0</span>
       </a>
 
       <nav class="primary-nav" aria-label="Primary navigation">
@@ -1146,7 +1146,7 @@
           </div>
 
           <p class="hero-meta">
-            <a href="https://pypi.org/project/xl-lang/">PyPI 2.5.0</a>
+            <a href="https://pypi.org/project/xl-lang/">PyPI 2.6.0</a>
             <span aria-hidden="true">·</span>
             <a href="https://doi.org/10.5281/zenodo.25120894">DOI 10.5281/zenodo.25120894</a>
             <span aria-hidden="true">·</span>
@@ -1269,7 +1269,7 @@
   <span class="cs">"elapsed_ms"</span>: <span class="cn">0.0588</span>, <span class="cs">"solver"</span>: <span class="cs">"xl_qubo_bnb"</span>
 }</pre>
             <div class="spec-foot">
-              <span>Zero deps · 10 tools · 3 resources · 2 prompts</span>
+              <span>Zero deps · 11 tools · 3 resources · 2 prompts · smithery.yaml</span>
               <a href="https://github.com/bahira/xeno-lang/blob/main/docs/MCP.md">MCP guide ↗</a>
             </div>
           </div>
@@ -1288,7 +1288,7 @@
           <div class="ledger-item">
             <div class="ledger-num">10,058 B</div>
             <div class="ledger-lbl">QUBO WASM32 binary</div>
-            <div class="ledger-note">0 imports · SIMD128 · 3 live .wasm</div>
+            <div class="ledger-note">0 imports · SIMD128 · 4 live .wasm</div>
           </div>
           <div class="ledger-item">
             <div class="ledger-num">65</div>
@@ -1340,10 +1340,10 @@
             <div>
               <div class="demo-top">
                 <span class="demo-idx">02</span>
-                <span class="demo-spec">WASM SIMD128 · K=500 ortho 6.84e-15</span>
+                <span class="demo-spec">22,991 B · xeno_se3_planner.wasm · 0 imports</span>
               </div>
               <h3>Certified SE(3) + QUBO 3D Planner</h3>
-              <p>Couple norm-preserving Block-SO(3) latent transport and rigid-body SE(3) Lie integration with live <code>xeno_qubo_bnb.wasm</code> contact scheduling across quadruped, drone, and arm scenarios.</p>
+              <p>Couple norm-preserving Block-SO(3) latent transport and rigid-body SE(3) Lie integration with live <code>xeno_se3_planner.wasm</code> (plus <code>xeno_qubo_bnb.wasm</code> fallback) contact scheduling across quadruped, drone, and arm scenarios.</p>
             </div>
             <div class="demo-links">
               <a href="xeno_se3_planner.html">Launch 3D Planner →</a>
@@ -1387,7 +1387,7 @@
         <div class="section-head">
           <div>
             <p class="sec-kicker">02 · System Architecture</p>
-            <h2>New in v2.5.0 &amp; core subsystems</h2>
+            <h2>New in v2.6.0 &amp; core subsystems</h2>
           </div>
           <p class="sec-desc">
             A compact compiler pipeline paired with self-contained C99 runtime headers, formal Lean 4 proofs, and zero-dependency agent tooling.
@@ -1411,7 +1411,7 @@
             <h3>Exact search &amp; proofs</h3>
             <ul class="arch-list">
               <li><strong>11 bundled C99 headers</strong> including <code>xl_qubo_bnb.h</code>, <code>xl_qubo_decomp.h</code>, <code>xl_lie_so3.h</code>, <code>xl_se3_planner.h</code>, <code>xl_tans11.h</code>, and <code>xl_mind_loop.h</code>.</li>
-              <li><strong><code>xl-mind</code> &amp; <code>xl-mind-mcp</code>:</strong> zero-dependency stdio MCP <code>2025-06-18</code> server exposing 10 tools, 3 resources, and 2 audit prompts.</li>
+              <li><strong><code>xl-mind</code> &amp; <code>xl-mind-mcp</code>:</strong> zero-dependency stdio MCP <code>2025-06-18</code> server exposing 11 tools (incl. <code>xl_mind_plan_se3</code>), 3 resources, 2 audit prompts, and <code>smithery.yaml</code>.</li>
               <li><strong>CSV verticals:</strong> auditable <code>portfolio</code>, <code>placement</code>, and <code>scheduling</code> optimization with deterministic Ed25519 receipts.</li>
               <li><strong>Lean 4.16.0 core:</strong> <code>proofs/XenoMind.lean</code> verifies 65 theorems (<code>0 sorry</code>, <code>0 axiom</code>, <code>0 Mathlib</code>) in CI.</li>
             </ul>
@@ -1421,7 +1421,7 @@
             <div class="arch-idx">03 · Quantized Inference &amp; Jewels</div>
             <h3>Tight memory, exact checks</h3>
             <ul class="arch-list">
-              <li><strong>Q8H + AVX-512 VNNI:</strong> <code>51.79–53.48 tok/s</code> decode on <code>Qwen2.5-0.5B</code> CPU with <code>-60.8%</code> weight RAM and <code>Q8HOmegaHead</code>.</li>
+              <li><strong>Q8H + AVX-512 VNNI:</strong> <code>51.79–53.48 tok/s</code> decode on <code>Qwen2.5-0.5B</code> CPU with <code>-60.8%</code> weight RAM, <code>Q8HOmegaHead</code>, and tiled GEMM prefill (<code>496.4 GF/s</code> VNNI, <code>316.2 GF/s</code> AVX2).</li>
               <li><strong>XL-TERNLOG:</strong> runtime-dispatched <code>vpternlogd</code> hitting <code>116.43 GS/s</code> (<code>256/256 imm8</code> bit-exact, <code>0 B</code> weights).</li>
               <li><strong>KV &amp; pruning:</strong> <code>XLVKS001</code> snapshots with <code>O(1)</code> COW fork, <code>MoEExpertPager</code>, and <code>xl_v04_bucket_xpv4.h</code> (<code>ABI 0x00040101u</code>).</li>
               <li><strong>Algebraic Jewels:</strong> Mersenne-61 Freivalds, zero-malloc Kulisch92/32 &amp; Welford-Bucket, 0-mul Valuation RBF, and Hist-LSE.</li>
