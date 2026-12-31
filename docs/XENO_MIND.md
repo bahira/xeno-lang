@@ -1,0 +1,55 @@
+# XENO-MIND v3
+
+Unified, MIT clean-room System-2 & verifiable-edge stack shipped in `bahira/xeno-lang`.
+Every primitive runs locally on CPU or freestanding 0-import WASM32 SIMD128 with zero external runtime dependencies in the core `xl-mind` CLI.
+
+Interactive browser demo: [`docs/xeno_mind_demo.html`](xeno_mind_demo.html) · Live WASM Studio: [`docs/playground.html`](playground.html)
+
+## Architecture
+
+| Layer | Files | Purpose |
+| :--- | :--- | :--- |
+| **Unified CLI & zero-dep API** | `xlc_core/mind.py`, `xl_mind.py` | Bare Python 3.10+ stdlib facade (`xl-mind info\|doctor\|qubo\|tans\|lie\|pot`), `.so` cache under `<tempdir>/xl_mind_cache` |
+| **Trained adaptive loop** | `runtime/xl_mind_loop.h`, `notebooks/xeno_mind_trained.py` | Fused `CertStop-K` Cauchy-Schwarz halting + GPR-only `tANS-11` lag-XOR sterile-cycle breaker (`XL_MIND_HALT_CERTSTOP=1`, `XL_MIND_HALT_CYCLE_TANS=2`, `XL_MIND_HALT_MAX_STEPS=3`) |
+| **Exact / LNS QUBO solver** | `runtime/xl_qubo_bnb.h`, `runtime/xl_qubo_decomp.h`, `notebooks/xeno_qubo_scale.py` | Exact B&B (`N<=32`), exact multi-component split (`N<=256`, `certified=1` iff all `|C|<=32` finish), honest monotone Exact-Block LNS (`certified=0` for coupled `|C|>32`) |
+| **Isometric Lie transport** | `runtime/xl_lie_so3.h`, `notebooks/xeno_lie_latent.py` | FP64/FP32 `Block-SO(3)` Rodrigues + 2-half invertible RevNet coupling (`norm_ratio=1.0`) |
+| **GPR-only entropy halting** | `runtime/xl_tans11.h`, `notebooks/xeno_tans_halting.py` | Framed `XT11` 8-lane `tANS-11` codec (`-mno-sse -mno-mmx`, `0` FP/SIMD ops) |
+| **Verifiable WASM32 PoT v2** | `examples/proof_of_thought_v2_wasm.xl`, `docs/assets/xeno_pot_v2.wasm`, `docs/xeno_mind_demo.html` | Pure-XL FIPS 180-4 SHA-256 weight/transcript commitment, exact algebraic `y_m61` witness, dual Fiat-Shamir challenges `(r1, r2) ∈ F_{2^61-1}*`, dual Freivalds |
+| **Neuro-symbolic local agent** | `notebooks/xeno_neuro_agent.py` | `XLQ8HModel` (`Q8H-VNNI`) + `xlvks-v2` `Q4-SPEAR` COW KV-fork + `xl_qubo_bnb.h` exact tool-call |
+
+## Quick Start (`xl-mind`)
+
+```bash
+xl-mind info --json
+xl-mind doctor --json
+xl-mind qubo --input problem.json --json                 # exact (n<=32) or --decomp (n<=256)
+xl-mind tans --check-trace trace.json --threshold 0.35 --json
+xl-mind lie --dim 64 --steps 100 --scale 0.08 --json
+xl-mind pot --wasm docs/assets/xeno_pot_v2.wasm --tamper none --json
+```
+
+## Three Concrete Use Cases
+
+1. **Local CPU neuro-symbolic agent (0 GPU)**: prefill a shared system prompt once with `Qwen/Qwen3-0.6B` (`Q8H-VNNI`), save an `xlvks-v2` `Q4-SPEAR` snapshot (`6.08×` file compression, `7.53×` KV pack), fork in `O(1)` COW (`41.78 us`), and delegate hard binary decisions (`portfolio`, `placement`, `scheduling`) to `xl_qubo_bnb.h` (`90/90` certified, `0.722 ms` mean, `< 5 ms` max at `NQ=24`).
+2. **Auditable client-side micro-AI (`14.6 KiB` WASM)**: `docs/assets/xeno_pot_v2.wasm` runs with `0` imports and SIMD128 in Node/browser, producing a FIPS 180-4 SHA-256 + dual `M61` Freivalds Proof-of-Thought (`24.28 us`/prove, `67.76 us`/verify) that rejects `96/96` forgery and adaptive-replay attacks (`0` false accepts).
+3. **CPU System-2 latent reasoning lab**: train a compact `MicroXLTransformer` (`149,824` params) matching `XLModel`, export straight to C99 (`max_abs_diff=1.93e-5`), and run `CertStop-K` + `tANS-11` lag-XOR halting (`0/768` false cycle halts, sterile 2/3-cycles broken at `step=2/3`).
+
+## Verified Metrics (`v3` + `v2`)
+
+| Pillar | Key Verified Numbers | Honest Caveats |
+| :--- | :--- | :--- |
+| **Trained `CertStop-K` + `tANS-11`** (`tests/test_mind_trained.py`) | `26.47s` CPU train (1T); C99 vs PT `1.93e-5`, `32/32` argmax; fused vs Python `k_mismatch=0`, **`1.90×`** (`310.5 us` vs `591.2 us`); val-calibrated `alpha=8.0`: `H1=0.984 (1.03)`, `H2=0.977 (2.03)`, `H3=0.969 (3.10)`, `OOD4=0.883 (4.04)` vs fixed `K=6` (`0.812 / 0.789 / 0.859 / 0.820`); strict CS `alpha=1.0`: `H1..H3 mean=0.880`; `0/768` false cycle halts; 2/3-cycles intercepted @ `step=2/3` (`10 B`, ratio `0.15625`) | `alpha_cert=8.0` is empirical (strict CS `alpha=1.0` reported separately). `OOD H5/H6` under `CertStop-K` (`0.391 / 0.227`) trail fixed `K=6` (`0.594 / 0.336`). `xl_tans11_compress()` internally allocates scratch inside `xl_tans11.h` |
+| **QUBO Scaling** (`tests/test_qubo_decomp.py`) | Multi-component `NQ=64` (`4×16`) & `NQ=128` (`8×16`, `6×20+8`): **`9/9` `certified=1`**, `0.275 ms` mean, `max_err=2.27e-13`, `+33.48` vs greedy. Dense `NQ=64/128`: **`6/6` honest `certified=0`**, strictly monotone (`3.581 ms` mean, `+1.78` vs warm start, `+4.49` vs independent `py_ls16`, `+49.58` vs greedy, `max_cond_err=2.49e-14`) | Single-trajectory LNS on 2 frustrated dense spin-glass seeds trailed an independent RNG seed `py_ls16` (`-3.30`, `-2.42`); exact global optimality is strictly limited to components `|C| <= 32` |
+| **WASM32 PoT v2 Fiat-Shamir** (`tests/test_wasm_pot_v2.py`) | **`14,632 B`**, **`0` imports**, `SIMD128=True`; SHA-256 KAT bit-exact (`7/7` single-block, `3/3` `8192 B` weights, `256/256` `588 B` transcripts vs `hashlib.sha256`); **`256/256`** honest pass (FP32 err `<= 7.15e-7`); **`96/96`** forgery/replay rejected (`0` false accepts); **`24.28 us`/prove**, **`67.76 us`/verify** | Proves exact quantized `y_m61 = W_emb_q · hn_q (mod 2^61-1)` over `F_{2^61-1}^2` (soundness error `<= 1/M61^2`); not a general-purpose ZK-SNARK |
+| **Neuro-Symbolic Agent** (`tests/test_neuro_agent.py`) | 90-instance offline benchmark (`portfolio`/`placement`/`scheduling`, `NQ=16/20/24`): `bnb` **`90/90` cert & feasible** (`0.722 ms` mean, `4.734 ms` max @ `NQ=24`) vs `greedy 0/90`, `ls16 37/90` exact opt (`beats_bnb=0`). Live `Qwen/Qwen3-0.6B` (`Q8H-VNNI 4T`): `1.50 GB → 633 MB`, `xlvks-v2` `Q4-SPEAR` **`6.08×`** file ratio (`kv_pack=7.53×`, `k_cos=0.99955`, `v_cos=0.99620`), `O(1)` COW fork **`41.78 us`**, decode `37.27 / 3.98 / 36.68 tok/s` | The `Qwen3-0.6B` prompt includes the target JSON schema line (`3/3` direct JSON). `placement` decode hit a transient 4-vCPU contention spike (`3.98 tok/s`) during parallel verification |
+| **`xl-mind` CLI** (`tests/test_xl_mind_cli.py`) | `7/7` pass in bare Python (zero NumPy); `doctor ok: true` across all 6 headers + `xeno_pot_v2.wasm` + WASM toolchain | Requires a C compiler on `PATH` (and `node` for live WASM PoT verification) |
+
+### Earlier v2 Highlights (`d55e9b8`)
+- `CertStop-K` fused XL micro-bench (Gaussian weights): `5.73×` latent-cert (`107.21 us` vs `613.97 us`), `2.82×` E2E.
+- `QUBO B&B` `NQ=24` (`16.77M` states): `10/10` cert, `5.898 ms`, `98.71%` pruned.
+- `Block-SO(3) RevNet`: FP64 parity `0.0`, `K=500` drift `7.19e-14`, `401.1 ns/step` (`norm_ratio=1.0` vs Residual `37.55×`); Lyapunov chaos sweep logged for `scale=0.50..0.80`.
+- `tANS-11` GPR-only: `0` FP/SIMD ops, `177.18 MB/s` @ `64 KiB`, lag-XOR sterile-cycle AUROC **`1.000`** (vs `L2-delta 0.426`).
+- `PoT v1` WASM: `8,525 B`, `0` imports, `2.657 us`/thought, `0.840 us`/verify.
+
+## License
+SPDX-License-Identifier: MIT (clean-room).

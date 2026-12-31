@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XENO-MIND v3 &mdash; WASM32 Fiat-Shamir Proof-of-Thought v2 Demo</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #060913;
+      --surface: rgba(14, 21, 38, 0.90);
+      --border: rgba(148, 163, 184, 0.20);
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #22d3ee;
+      --accent2: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      color: var(--text);
+      background: radial-gradient(960px 480px at 10% -5%, rgba(34,211,238,0.13), transparent 60%), var(--bg);
+      line-height: 1.55;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 1.05rem 1.2rem;
+      border-bottom: 1px solid var(--border);
+    }
+    header a { color: var(--accent); text-decoration: none; font-size: 0.9rem; }
+    main { max-width: 1180px; margin: 0 auto; padding: 1.8rem 1.2rem 4rem; }
+    h1 { margin: 0 0 0.45rem; font-size: clamp(1.65rem, 3.2vw, 2.4rem); }
+    h2 { margin: 1.8rem 0 0.5rem; font-size: 1.25rem; }
+    .sub { color: var(--muted); margin: 0 0 1.2rem; max-width: 82ch; }
+    .badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.9rem; }
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      padding: 0.22rem 0.62rem;
+      border-radius: 999px;
+      border: 1px solid rgba(52,211,153,0.45);
+      color: var(--accent2);
+      background: rgba(52,211,153,0.08);
+    }
+    .badge.cyan {
+      border-color: rgba(34,211,238,0.45);
+      color: var(--accent);
+      background: rgba(34,211,238,0.08);
+    }
+    .badge.warn {
+      border-color: rgba(251,191,36,0.45);
+      color: var(--warn);
+      background: rgba(251,191,36,0.08);
+    }
+    .badge.err {
+      border-color: rgba(248,113,113,0.55);
+      color: var(--err);
+      background: rgba(248,113,113,0.10);
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.15rem 1.2rem;
+      margin: 1.1rem 0;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      align-items: center;
+      margin-bottom: 0.85rem;
+    }
+    button {
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #041016;
+      border: 0;
+      border-radius: 8px;
+      padding: 0.5rem 0.95rem;
+      font-weight: 700;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.attack {
+      background: rgba(248,113,113,0.12);
+      color: #fecaca;
+      border: 1px solid rgba(248,113,113,0.45);
+      font-weight: 600;
+    }
+    button.attack:hover:not(:disabled) { background: rgba(248,113,113,0.22); }
+    .meta { font-family: var(--font-mono); font-size: 0.76rem; color: var(--muted); }
+    .table-wrap { overflow-x: auto; margin-top: 0.75rem; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.55rem 0.65rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+    td.commit { word-break: break-all; max-width: 240px; }
+    .pill-ok {
+      display: inline-block;
+      padding: 0.14rem 0.48rem;
+      border-radius: 6px;
+      border: 1px solid rgba(52,211,153,0.45);
+      color: var(--accent2);
+      background: rgba(52,211,153,0.10);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .pill-rej {
+      display: inline-block;
+      padding: 0.14rem 0.48rem;
+      border-radius: 6px;
+      border: 1px solid rgba(248,113,113,0.55);
+      color: var(--err);
+      background: rgba(248,113,113,0.12);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .out {
+      margin-top: 0.65rem;
+      padding: 0.75rem 0.9rem;
+      border-radius: 10px;
+      background: #080d1a;
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+      min-height: 3.1rem;
+    }
+    .out.ok { border-color: rgba(52,211,153,0.45); color: var(--accent2); }
+    .out.err { border-color: rgba(248,113,113,0.55); color: var(--err); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 0.9rem;
+      margin-top: 0.9rem;
+    }
+    .stat-card {
+      background: #080d1a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem 0.9rem;
+    }
+    .stat-card .label { color: var(--muted); font-size: 0.74rem; font-family: var(--font-mono); }
+    .stat-card .val { font-size: 1.15rem; font-weight: 700; font-family: var(--font-mono); margin-top: 0.2rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>XENO-MIND v3</strong> &mdash; WASM32 Fiat-Shamir Proof-of-Thought v2</div>
+    <nav style="display:flex;gap:1rem;flex-wrap:wrap;align-items:center;">
+      <a href="./playground.html">XL Playground</a>
+      <a href="./index.html">&larr; Overview</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="badges">
+      <span class="badge" id="badge-imports">imports: checking...</span>
+      <span class="badge" id="badge-size">size: loading...</span>
+      <span class="badge cyan" id="badge-simd">SIMD128: checking...</span>
+      <span class="badge cyan">zero CDNs</span>
+      <span class="badge warn" id="badge-status">loading ./assets/xeno_pot_v2.wasm...</span>
+    </div>
+
+    <h1>Cryptographically verified latent reasoning, 100% in-browser</h1>
+    <p class="sub">
+      Runs the real freestanding <code>docs/assets/xeno_pot_v2.wasm</code> binary compiled from pure XL
+      (<code>examples/proof_of_thought_v2_wasm.xl</code>) with an empty import object <code>{}</code>.
+      Every step computes a residual projection + RMSNorm + LM-head (<code>D=64</code>, <code>V=32</code>),
+      global Cauchy-Schwarz stability radius <code>r_cert</code>, exact algebraic witness
+      <code>y_m61 = W_emb_q &middot; hn_q (mod 2^61-1)</code>, pure-XL FIPS 180-4 SHA-256 transcript commit,
+      and dual non-interactive Fiat-Shamir Freivalds checks <code>(r1, r2)</code>.
+    </p>
+
+    <div class="grid">
+      <div class="stat-card">
+        <div class="label">WEIGHT COMMITMENT (8,192 B SHA-256)</div>
+        <div class="val" id="stat-wcommit" style="font-size:0.76rem;word-break:break-all;">&mdash;</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">LAST CHAIN STATUS</div>
+        <div class="val" id="stat-chain">idle</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">TOTAL PROVE / VERIFY</div>
+        <div class="val" id="stat-timing">&mdash;</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">BINARY EXPORTS</div>
+        <div class="val" id="stat-exports">&mdash;</div>
+      </div>
+    </div>
+
+    <section class="panel">
+      <h2>1. Honest 4-Step Proof-of-Thought Chain</h2>
+      <p class="sub" style="margin-bottom:0.8rem;">
+        Generates a fresh cryptographic 64-bit nonce per step via <code>crypto.getRandomValues</code>,
+        executes <code>xl_pot_v2_step_prove</code>, and independently checks every step via
+        <code>xl_pot_v2_verify</code>.
+      </p>
+      <div class="controls">
+        <button id="btn-run-chain" disabled>Run 4-step Proof-of-Thought</button>
+        <span class="meta" id="chain-nonce-meta">nonce: waiting for run</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Step</th>
+              <th>y1</th>
+              <th>r_cert</th>
+              <th>SHA-256 Commit (hex)</th>
+              <th>Challenges (r1, r2)</th>
+              <th>Prove / Verify</th>
+              <th>Result</th>
+            </tr>
+          </thead>
+          <tbody id="chain-tbody">
+            <tr>
+              <td colspan="7" class="meta">Click &ldquo;Run 4-step Proof-of-Thought&rdquo; to execute the WASM32 prover &amp; verifier.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>2. Live Adversarial Forgery &amp; Replay Lab</h2>
+      <p class="sub" style="margin-bottom:0.8rem;">
+        Mutates a single bit of the latest proved step (or replays it under a fresh verifier nonce)
+        and invokes the real <code>xl_pot_v2_verify</code> export. Every attack must return <code>0</code>.
+      </p>
+      <div class="controls">
+        <button class="attack" id="btn-atk-logit" disabled>Flip 1 bit: logit</button>
+        <button class="attack" id="btn-atk-weight" disabled>Flip 1 bit: weight</button>
+        <button class="attack" id="btn-atk-latent" disabled>Flip 1 bit: latent</button>
+        <button class="attack" id="btn-atk-replay" disabled>Replay w/ new nonce</button>
+      </div>
+      <div class="out" id="attack-out">Run a 4-step chain first, then launch any attack above.</div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const D = 64;
+      const V = 32;
+      const STEPS = 4;
+
+      function readUleb(bytes, state) {
+        let val = 0;
+        let shift = 0;
+        while (state.pos < bytes.length) {
+          const b = bytes[state.pos++];
+          val |= (b & 0x7f) << shift;
+          if ((b & 0x80) === 0) return val >>> 0;
+          shift += 7;
+        }
+        return val >>> 0;
+      }
+
+      function readSleb(bytes, state) {
+        let val = 0;
+        let shift = 0;
+        while (state.pos < bytes.length) {
+          const b = bytes[state.pos++];
+          val |= (b & 0x7f) << shift;
+          shift += 7;
+          if ((b & 0x80) === 0) {
+            if (shift < 32 && (b & 0x40)) val |= (~0) << shift;
+            return val;
+          }
+        }
+        return val;
+      }
+
+      function scanCodeForSimd128(bytes, start, end) {
+        const st = { pos: start };
+        const nDecls = readUleb(bytes, st);
+        for (let i = 0; i < nDecls; i++) {
+          readUleb(bytes, st);
+          st.pos += 1;
+        }
+        while (st.pos < end) {
+          const op = bytes[st.pos++];
+          if (op === 0xfd) return true;
+          if (op === 0x02 || op === 0x03 || op === 0x04) {
+            const bt = bytes[st.pos];
+            if (bt === 0x40 || (bt >= 0x7c && bt <= 0x7f) || bt === 0x7b || bt === 0x70 || bt === 0x6f) {
+              st.pos += 1;
+            } else {
+              readSleb(bytes, st);
+            }
+          } else if (
+            op === 0x0c || op === 0x0d || op === 0x10 ||
+            (op >= 0x20 && op <= 0x26) || op === 0xd0 || op === 0xd2
+          ) {
+            readUleb(bytes, st);
+          } else if (op === 0x0e) {
+            const cnt = readUleb(bytes, st);
+            for (let k = 0; k <= cnt; k++) readUleb(bytes, st);
+          } else if (op === 0x11) {
+            readUleb(bytes, st);
+            readUleb(bytes, st);
+          } else if (op === 0x1c) {
+            const cnt = readUleb(bytes, st);
+            st.pos += cnt;
+          } else if (op === 0x3f || op === 0x40) {
+            st.pos += 1;
+          } else if (op >= 0x28 && op <= 0x3e) {
+            readUleb(bytes, st);
+            readUleb(bytes, st);
+          } else if (op === 0x41) {
+            readSleb(bytes, st);
+          } else if (op === 0x42) {
+            while (st.pos < end && (bytes[st.pos++] & 0x80) !== 0) {}
+          } else if (op === 0x43) {
+            st.pos += 4;
+          } else if (op === 0x44) {
+            st.pos += 8;
+          } else if (op === 0xfc) {
+            const sub = readUleb(bytes, st);
+            if (sub === 8 || sub === 10 || sub === 12 || sub === 14) {
+              readUleb(bytes, st);
+              readUleb(bytes, st);
+            } else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) {
+              readUleb(bytes, st);
+            }
+          }
+        }
+        return false;
+      }
+
+      function inspectWasm(arrayBuf) {
+        const bytes = new Uint8Array(arrayBuf);
+        const st = { pos: 8 };
+        let imports = 0;
+        let hasSimd128 = false;
+        const exportsList = [];
+        const dec = new TextDecoder();
+        while (st.pos < bytes.length) {
+          const secId = bytes[st.pos++];
+          const secSize = readUleb(bytes, st);
+          const secEnd = st.pos + secSize;
+          if (secId === 2) {
+            imports += readUleb(bytes, st);
+          } else if (secId === 7) {
+            const cnt = readUleb(bytes, st);
+            for (let i = 0; i < cnt; i++) {
+              const nlen = readUleb(bytes, st);
+              exportsList.push(dec.decode(bytes.subarray(st.pos, st.pos + nlen)));
+              st.pos += nlen + 1;
+              readUleb(bytes, st);
+            }
+          } else if (secId === 10) {
+            const nBodies = readUleb(bytes, st);
+            for (let i = 0; i < nBodies; i++) {
+              const bSz = readUleb(bytes, st);
+              const bEnd = st.pos + bSz;
+              if (!hasSimd128 && scanCodeForSimd128(bytes, st.pos, bEnd)) {
+                hasSimd128 = true;
+              }
+              st.pos = bEnd;
+            }
+          }
+          st.pos = secEnd;
+        }
+        return { bytes: bytes.length, imports, hasSimd128, exports: exportsList };
+      }
+
+      function wordsToHex(words) {
+        let out = "";
+        for (let i = 0; i < words.length; i++) {
+          out += (words[i] >>> 0).toString(16).padStart(8, "0");
+        }
+        return out;
+      }
+
+      function randomNonceU32() {
+        const arr = new Uint32Array(2);
+        crypto.getRandomValues(arr);
+        return arr;
+      }
+
+      function makeRng(seed) {
+        let s = seed >>> 0;
+        return () => {
+          s = (s + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function gauss(rng) {
+        const u1 = Math.max(1e-7, rng());
+        const u2 = rng();
+        return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+      }
+
+      const f32Tmp = new Float32Array(1);
+      function roundToI32F32(x) {
+        f32Tmp[0] = x;
+        const v = f32Tmp[0];
+        if (v >= 0) {
+          f32Tmp[0] = v + 0.5;
+          return Math.trunc(f32Tmp[0]) | 0;
+        }
+        f32Tmp[0] = (-v) + 0.5;
+        return (-Math.trunc(f32Tmp[0])) | 0;
+      }
+
+      function align8(n) {
+        return (n + 7) & ~7;
+      }
+
+      function initDemoModel() {
+        const rng = makeRng(0x20261231);
+        const wProj = new Float32Array(D * D);
+        const wEmb = new Float32Array(V * D);
+        const h0 = new Float32Array(D);
+        const sProj = 0.35 / Math.sqrt(D);
+        const sEmb = 1.0 / Math.sqrt(D);
+        for (let i = 0; i < D * D; i++) wProj[i] = gauss(rng) * sProj;
+        for (let i = 0; i < V * D; i++) wEmb[i] = gauss(rng) * sEmb;
+        let ss = 0;
+        for (let i = 0; i < D; i++) {
+          h0[i] = gauss(rng);
+          ss += h0[i] * h0[i];
+        }
+        const inv = 1.0 / Math.sqrt(ss / D + 1e-5);
+        for (let i = 0; i < D; i++) h0[i] *= inv;
+        return { wProj, wEmb, h0 };
+      }
+
+      async function loadPotWasm(url) {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const respClone = resp.clone();
+        const rawBytes = await respClone.arrayBuffer();
+        const meta = inspectWasm(rawBytes);
+
+        let instance;
+        if (typeof WebAssembly.instantiateStreaming === "function") {
+          try {
+            const streamed = await WebAssembly.instantiateStreaming(resp, {});
+            instance = streamed.instance;
+          } catch (_) {
+            const fallback = await WebAssembly.instantiate(rawBytes, {});
+            instance = fallback.instance;
+          }
+        } else {
+          const fallback = await WebAssembly.instantiate(rawBytes, {});
+          instance = fallback.instance;
+        }
+        return { ex: instance.exports, meta };
+      }
+
+      function setAttackButtonsEnabled(enabled) {
+        ["btn-atk-logit", "btn-atk-weight", "btn-atk-latent", "btn-atk-replay"].forEach((id) => {
+          document.getElementById(id).disabled = !enabled;
+        });
+      }
+
+      (async () => {
+        const badgeImports = document.getElementById("badge-imports");
+        const badgeSize = document.getElementById("badge-size");
+        const badgeSimd = document.getElementById("badge-simd");
+        const badgeStatus = document.getElementById("badge-status");
+        const statWCommit = document.getElementById("stat-wcommit");
+        const statChain = document.getElementById("stat-chain");
+        const statTiming = document.getElementById("stat-timing");
+        const statExports = document.getElementById("stat-exports");
+        const chainMeta = document.getElementById("chain-nonce-meta");
+        const tbody = document.getElementById("chain-tbody");
+        const attackOut = document.getElementById("attack-out");
+        const btnRun = document.getElementById("btn-run-chain");
+
+        let ex = null;
+        let ptrs = null;
+        let views = null;
+        let model = null;
+        let lastProof = null;
+
+        try {
+          const loaded = await loadPotWasm("./assets/xeno_pot_v2.wasm");
+          ex = loaded.ex;
+          const meta = loaded.meta;
+
+          badgeImports.textContent = "imports: " + meta.imports;
+          badgeSize.textContent = "wasm32 (" + meta.bytes.toLocaleString("en-US") + " B)";
+          badgeSimd.textContent = "SIMD128: " + (meta.hasSimd128 ? "active (0xFD)" : "absent");
+          badgeStatus.textContent = "READY";
+          badgeStatus.className = "badge";
+          statExports.textContent = meta.exports.filter((k) => k.startsWith("xl_")).length + " xl_*";
+
+          ex.xl_wasm_reset();
+          ptrs = {
+            pLogits: ex.xl_wasm_alloc(align8(V * 4)),
+            pHnOut: ex.xl_wasm_alloc(align8(D * 4)),
+            pCertOut: ex.xl_wasm_alloc(align8(4 * 4)),
+            pYM61: ex.xl_wasm_alloc(align8(V * 8)),
+            pCommitOut: ex.xl_wasm_alloc(align8(8 * 4)),
+            pFreivOut: ex.xl_wasm_alloc(align8(4 * 8)),
+            pHIn: ex.xl_wasm_alloc(align8(D * 4)),
+            pWProj: ex.xl_wasm_alloc(align8(D * D * 4)),
+            pWEmb: ex.xl_wasm_alloc(align8(V * D * 4)),
+            pWEmbQ: ex.xl_wasm_alloc(align8(V * D * 4)),
+            pHnQ: ex.xl_wasm_alloc(align8(D * 4)),
+            pPrevCommit: ex.xl_wasm_alloc(align8(8 * 4)),
+            pWCommit: ex.xl_wasm_alloc(align8(8 * 4)),
+            pNonce: ex.xl_wasm_alloc(align8(2 * 4)),
+            pCommitClaim: ex.xl_wasm_alloc(align8(8 * 4)),
+            pFreivClaim: ex.xl_wasm_alloc(align8(4 * 8)),
+          };
+          const buf = ex.memory.buffer;
+          views = {
+            logits: new Float32Array(buf, ptrs.pLogits, V),
+            hnOut: new Float32Array(buf, ptrs.pHnOut, D),
+            cert: new Float32Array(buf, ptrs.pCertOut, 4),
+            yM61: new BigUint64Array(buf, ptrs.pYM61, V),
+            commitOut: new Uint32Array(buf, ptrs.pCommitOut, 8),
+            freivOut: new BigUint64Array(buf, ptrs.pFreivOut, 4),
+            hIn: new Float32Array(buf, ptrs.pHIn, D),
+            wProj: new Float32Array(buf, ptrs.pWProj, D * D),
+            wEmb: new Float32Array(buf, ptrs.pWEmb, V * D),
+            wEmbQ: new Int32Array(buf, ptrs.pWEmbQ, V * D),
+            hnQ: new Int32Array(buf, ptrs.pHnQ, D),
+            prevCommit: new Uint32Array(buf, ptrs.pPrevCommit, 8),
+            wCommit: new Uint32Array(buf, ptrs.pWCommit, 8),
+            nonce: new Uint32Array(buf, ptrs.pNonce, 2),
+            commitClaim: new Uint32Array(buf, ptrs.pCommitClaim, 8),
+            freivClaim: new BigUint64Array(buf, ptrs.pFreivClaim, 4),
+          };
+
+          model = initDemoModel();
+          views.wProj.set(model.wProj);
+          views.wEmb.set(model.wEmb);
+          for (let i = 0; i < V * D; i++) {
+            views.wEmbQ[i] = roundToI32F32(model.wEmb[i] * 1024.0);
+          }
+          ex.xl_pot_v2_commit_weights(ptrs.pWCommit, ptrs.pWEmbQ);
+          statWCommit.textContent = wordsToHex(views.wCommit);
+
+          btnRun.disabled = false;
+        } catch (err) {
+          badgeStatus.textContent = "ERROR: " + err.message;
+          badgeStatus.className = "badge err";
+          return;
+        }
+
+        function runChain() {
+          const baseWEmbQ = new Int32Array(views.wEmbQ);
+          const baseWCommit = new Uint32Array(views.wCommit);
+          views.hIn.set(model.h0);
+
+          const genesis = new Uint32Array(8);
+          crypto.getRandomValues(genesis);
+          views.prevCommit.set(genesis);
+
+          tbody.textContent = "";
+          let totalProveUs = 0;
+          let totalVerifyUs = 0;
+          let verifiedCount = 0;
+          const noncesUsed = [];
+
+          for (let s = 0; s < STEPS; s++) {
+            const stepPrev = new Uint32Array(views.prevCommit);
+            const nonce = randomNonceU32();
+            noncesUsed.push("0x" + wordsToHex(nonce));
+            views.nonce.set(nonce);
+
+            const t0 = performance.now();
+            ex.xl_pot_v2_step_prove(
+              ptrs.pLogits, ptrs.pHnOut, ptrs.pCertOut, ptrs.pYM61,
+              ptrs.pCommitOut, ptrs.pFreivOut,
+              ptrs.pHIn, ptrs.pWProj, ptrs.pWEmb,
+              ptrs.pPrevCommit, ptrs.pWCommit, ptrs.pNonce
+            );
+            const proveUs = (performance.now() - t0) * 1000.0;
+
+            const y1 = (views.cert[0] | 0) >>> 0;
+            const rCert = views.cert[3];
+            for (let j = 0; j < D; j++) {
+              views.hnQ[j] = roundToI32F32(views.hnOut[j] * 1024.0);
+            }
+            views.commitClaim.set(views.commitOut);
+            views.freivClaim.set(views.freivOut);
+
+            const tv0 = performance.now();
+            const ok = ex.xl_pot_v2_verify(
+              ptrs.pHnQ, ptrs.pYM61, ptrs.pWEmbQ,
+              ptrs.pPrevCommit, ptrs.pWCommit, ptrs.pNonce,
+              y1, ptrs.pCommitClaim, ptrs.pFreivClaim
+            );
+            const verifyUs = (performance.now() - tv0) * 1000.0;
+
+            totalProveUs += proveUs;
+            totalVerifyUs += verifyUs;
+            if (ok === 1n) verifiedCount += 1;
+
+            const commitHex = wordsToHex(views.commitOut);
+            const r1 = views.freivOut[0].toString(16);
+            const r2 = views.freivOut[1].toString(16);
+
+            const tr = document.createElement("tr");
+            const tdStep = document.createElement("td");
+            tdStep.textContent = String(s);
+            const tdY1 = document.createElement("td");
+            tdY1.textContent = String(y1);
+            const tdRCert = document.createElement("td");
+            tdRCert.textContent = rCert.toFixed(4);
+            const tdCommit = document.createElement("td");
+            tdCommit.className = "commit";
+            tdCommit.textContent = commitHex;
+            const tdChal = document.createElement("td");
+            tdChal.textContent = "0x" + r1.slice(0, 8) + ".. / 0x" + r2.slice(0, 8) + "..";
+            const tdTime = document.createElement("td");
+            tdTime.textContent = proveUs.toFixed(0) + " / " + verifyUs.toFixed(0) + " us";
+            const tdRes = document.createElement("td");
+            const pill = document.createElement("span");
+            pill.className = ok === 1n ? "pill-ok" : "pill-rej";
+            pill.textContent = ok === 1n ? "VERIFIED (1)" : "REJECTED (0)";
+            tdRes.appendChild(pill);
+
+            tr.append(tdStep, tdY1, tdRCert, tdCommit, tdChal, tdTime, tdRes);
+            tbody.appendChild(tr);
+
+            lastProof = {
+              step: s,
+              hnQ: new Int32Array(views.hnQ),
+              yM61: new BigUint64Array(views.yM61),
+              wEmbQ: baseWEmbQ,
+              prevCommit: stepPrev,
+              wCommit: baseWCommit,
+              nonce: new Uint32Array(nonce),
+              y1,
+              commitClaim: new Uint32Array(views.commitClaim),
+              freivClaim: new BigUint64Array(views.freivClaim),
+            };
+
+            // Advance chain state
+            views.hIn.set(views.hnOut);
+            views.prevCommit.set(views.commitOut);
+          }
+
+          statChain.textContent = verifiedCount + "/" + STEPS + (verifiedCount === STEPS ? " VERIFIED" : " FAIL");
+          statTiming.textContent = totalProveUs.toFixed(0) + " / " + totalVerifyUs.toFixed(0) + " us";
+          chainMeta.textContent = "step 0 nonce: " + noncesUsed[0];
+          attackOut.className = "out ok";
+          attackOut.textContent = "Step " + lastProof.step + " snapshot saved. Launch any 1-bit tamper or replay attack above.";
+          setAttackButtonsEnabled(true);
+        }
+
+        function runAttack(kind) {
+          if (!lastProof) return;
+          // Restore honest snapshot into linear memory first
+          views.hnQ.set(lastProof.hnQ);
+          views.yM61.set(lastProof.yM61);
+          views.wEmbQ.set(lastProof.wEmbQ);
+          views.prevCommit.set(lastProof.prevCommit);
+          views.wCommit.set(lastProof.wCommit);
+          views.nonce.set(lastProof.nonce);
+          views.commitClaim.set(lastProof.commitClaim);
+          views.freivClaim.set(lastProof.freivClaim);
+
+          let desc = "";
+          if (kind === "logit") {
+            const before = views.yM61[0];
+            views.yM61[0] = before ^ 1n;
+            desc = "Flipped 1 LSB of y_m61[0]: " + before.toString(16) + " -> " + views.yM61[0].toString(16);
+          } else if (kind === "weight") {
+            const before = views.wEmbQ[0];
+            views.wEmbQ[0] = before ^ 1;
+            desc = "Flipped 1 LSB of w_emb_q[0,0]: " + before + " -> " + views.wEmbQ[0];
+          } else if (kind === "latent") {
+            const before = views.hnQ[0];
+            views.hnQ[0] = before ^ 1;
+            desc = "Flipped 1 LSB of hn_q[0]: " + before + " -> " + views.hnQ[0];
+          } else if (kind === "replay") {
+            const fresh = randomNonceU32();
+            if (fresh[0] === lastProof.nonce[0] && fresh[1] === lastProof.nonce[1]) {
+              fresh[0] ^= 1;
+            }
+            views.nonce.set(fresh);
+            desc = "Replayed valid step-" + lastProof.step + " proof with fresh verifier nonce: 0x" +
+              wordsToHex(lastProof.nonce) + " -> 0x" + wordsToHex(fresh);
+          }
+
+          const t0 = performance.now();
+          const ok = ex.xl_pot_v2_verify(
+            ptrs.pHnQ, ptrs.pYM61, ptrs.pWEmbQ,
+            ptrs.pPrevCommit, ptrs.pWCommit, ptrs.pNonce,
+            lastProof.y1, ptrs.pCommitClaim, ptrs.pFreivClaim
+          );
+          const us = (performance.now() - t0) * 1000.0;
+
+          if (ok === 0n) {
+            attackOut.className = "out err";
+            attackOut.textContent = "REJECTED (0) in " + us.toFixed(1) + " us\n" + desc;
+          } else {
+            attackOut.className = "out warn";
+            attackOut.textContent = "UNEXPECTED ACCEPT (1) in " + us.toFixed(1) + " us\n" + desc;
+          }
+        }
+
+        btnRun.addEventListener("click", runChain);
+        document.getElementById("btn-atk-logit").addEventListener("click", () => runAttack("logit"));
+        document.getElementById("btn-atk-weight").addEventListener("click", () => runAttack("weight"));
+        document.getElementById("btn-atk-latent").addEventListener("click", () => runAttack("latent"));
+        document.getElementById("btn-atk-replay").addEventListener("click", () => runAttack("replay"));
+      })();
+    })();
+  </script>
+</body>
+</html>

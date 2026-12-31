@@ -41,6 +41,18 @@ python examples/build.py hello                            # compile, link and ru
 
 Python 3.10+, a C compiler on `PATH`.
 
+### XENO-MIND v3 (`xl-mind` zero-dep CLI + interactive demo)
+
+```bash
+xl-mind doctor --json                                     # self-test C99 headers + WASM PoT v2 (< 50 ms)
+xl-mind qubo --input problem.json --json                  # exact B&B (n<=32) or decomp/LNS (n<=256)
+xl-mind tans --check-trace trace.json --json              # GPR-only tANS-11 sterile-cycle detector
+xl-mind lie --dim 64 --steps 100 --scale 0.08 --json      # isometric Block-SO(3) RevNet rollout
+xl-mind pot --wasm docs/assets/xeno_pot_v2.wasm --json    # 0-import Fiat-Shamir SHA-256 PoT v2 verify
+```
+
+Full reference, verified benchmarks, and honest limits: [`docs/XENO_MIND.md`](https://github.com/bahira/xeno-lang/blob/main/docs/XENO_MIND.md) · Interactive browser demo: [XENO-MIND PoT v2 Demo](https://bahira.github.io/xeno-lang/xeno_mind_demo.html).
+
 ### Real Hugging Face checkpoint
 
 XL can import the pinned `shibatch/tiny1m` Llama-family checkpoint, use its

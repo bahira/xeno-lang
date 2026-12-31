@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: MIT
+// examples/proof_of_thought_v2_wasm.xl — Freestanding 0-import WASM32 SIMD128
+// Fiat-Shamir Proof-of-Thought v2 (PoT v2) kernel for XENO-MIND v3.
+//
+// Features:
+//   - Pure XL FIPS 180-4 SHA-256 (streaming multi-block + single-block KAT)
+//   - Weight matrix commitment over quantized w_emb_q[V][D]
+//   - Exact algebraic witness y_m61[V] = (W_emb_q * hn_q) mod (2^61 - 1)
+//   - Non-interactive dual Fiat-Shamir challenges (r1, r2) in F_{2^61 - 1}^*
+//     derived from SHA-256(prev_commit || w_commit || nonce || y1 || hn_q || y_m61)
+//   - Dual Freivalds verification: (r_i^T W_emb_q) * hn_q == r_i^T y_m61 (mod M61)
+//   - Exact global Cauchy-Schwarz stability radius r_cert_global
+//
+// Canonical big-endian SHA-256 encodings (matching Python struct.pack('>...') / hashlib.sha256):
+//   1. pot_v2_commit_weights:
+//        V*D = 2048 i32 words (8192 bytes), row-major [k=0..V-1][j=0..D-1],
+//        each encoded as big-endian two's-complement u32 (struct.pack('>i', w)).
+//   2. Transcript commit (588 bytes = 147 u32 words):
+//        prev_commit[0..7]   (8 x u32 BE)
+//        w_commit[0..7]      (8 x u32 BE)
+//        nonce_u32[0..1]     (2 x u32 BE)
+//        y1                  (1 x u32 BE)
+//        hn_q[0..D-1]        (64 x i32 two's-complement BE)
+//        y_m61[0..V-1]       (32 x u64 BE, i.e. hi32 then lo32 per element)
+//   3. Dual Fiat-Shamir challenges:
+//        r1 = (((u64(commit[0]) << 32) | u64(commit[1])) % (M61 - 1)) + 1
+//        r2 = (((u64(commit[2]) << 32) | u64(commit[3])) % (M61 - 1)) + 1
+//
+// Exports:
+//   pot_v2_sha256_block    : FIPS 180-4 SHA-256 on 0..64 byte big-endian message
+//   pot_v2_commit_weights  : SHA-256 commitment over quantized w_emb_q[V][D]
+//   pot_v2_step_prove      : Residual + RMSNorm + LM-head + cert + PoT v2 proof
+//   pot_v2_verify          : Full weight-commit + transcript + dual-Freivalds verifier
+
+const D: usize = 64
+const V: usize = 32
+const EPS: f32 = 1e-5
+const QSCALE: f32 = 1024.0
+const M61: u64 = 2305843009213693951
+
+fn rotr32(x: u32, n: u32) -> u32 {
+  return (x >> n) | (x << (32 - n))
+}
+
+fn sha256_compress(state: u32[8], block: u32[16]) -> void {
+  let k: u32[64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]
+  let w: u32[64]
+  for i in 0..16 {
+    w[i] = block[i]
+  }
+  for i in 16..64 {
+    let x0: u32 = w[i - 15]
+    let x1: u32 = w[i - 2]
+    let s0: u32 = rotr32(x0, 7) ^ rotr32(x0, 18) ^ (x0 >> 3)
+    let s1: u32 = rotr32(x1, 17) ^ rotr32(x1, 19) ^ (x1 >> 10)
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1
+  }
+
+  let a: u32 = state[0]
+  let b: u32 = state[1]
+  let c: u32 = state[2]
+  let d: u32 = state[3]
+  let e: u32 = state[4]
+  let f: u32 = state[5]
+  let g: u32 = state[6]
+  let h: u32 = state[7]
+
+  for i in 0..64 {
+    let S1: u32 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+    let ch: u32 = (e & f) ^ ((~e) & g)
+    let t1: u32 = h + S1 + ch + k[i] + w[i]
+    let S0: u32 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+    let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+    let t2: u32 = S0 + maj
+    h = g
+    g = f
+    f = e
+    e = d + t1
+    d = c
+    c = b
+    b = a
+    a = t1 + t2
+  }
+
+  state[0] = state[0] + a
+  state[1] = state[1] + b
+  state[2] = state[2] + c
+  state[3] = state[3] + d
+  state[4] = state[4] + e
+  state[5] = state[5] + f
+  state[6] = state[6] + g
+  state[7] = state[7] + h
+}
+
+fn sha256_init(state: u32[8], meta: u64[2]) -> void {
+  state[0] = 0x6a09e667
+  state[1] = 0xbb67ae85
+  state[2] = 0x3c6ef372
+  state[3] = 0xa54ff53a
+  state[4] = 0x510e527f
+  state[5] = 0x9b05688c
+  state[6] = 0x1f83d9ab
+  state[7] = 0x5be0cd19
+  meta[0] = 0
+  meta[1] = 0
+}
+
+fn sha256_push_u32(state: u32[8], block: u32[16], meta: u64[2], word: u32) -> void {
+  let idx: usize = usize(meta[0])
+  block[idx] = word
+  idx = idx + 1
+  meta[1] = meta[1] + 1
+  if idx == 16 {
+    sha256_compress(state, block)
+    idx = 0
+  }
+  meta[0] = u64(idx)
+}
+
+fn sha256_final_words(digest_out: u32[8], state: u32[8], block: u32[16], meta: u64[2]) -> void {
+  let bit_len: u64 = meta[1] * 32
+  let idx: usize = usize(meta[0])
+  block[idx] = 0x80000000
+  idx = idx + 1
+  if idx > 14 {
+    while idx < 16 {
+      block[idx] = 0
+      idx = idx + 1
+    }
+    sha256_compress(state, block)
+    idx = 0
+  }
+  while idx < 14 {
+    block[idx] = 0
+    idx = idx + 1
+  }
+  block[14] = u32(bit_len >> 32)
+  block[15] = u32(bit_len & 0xffffffff)
+  sha256_compress(state, block)
+  for i in 0..8 {
+    digest_out[i] = state[i]
+  }
+}
+
+fn sha256_transcript(
+  digest_out: u32[8],
+  prev_commit: u32[8],
+  w_commit: u32[8],
+  nonce_u32: u32[2],
+  y1: u32,
+  hn_q: i32[D],
+  y_m61: u64[V]
+) -> void {
+  let state: u32[8]
+  let block: u32[16]
+  let meta: u64[2]
+  sha256_init(state, meta)
+
+  for i in 0..8 {
+    sha256_push_u32(state, block, meta, prev_commit[i])
+  }
+  for i in 0..8 {
+    sha256_push_u32(state, block, meta, w_commit[i])
+  }
+  sha256_push_u32(state, block, meta, nonce_u32[0])
+  sha256_push_u32(state, block, meta, nonce_u32[1])
+  sha256_push_u32(state, block, meta, y1)
+  for j in 0..D {
+    sha256_push_u32(state, block, meta, u32(hn_q[j]))
+  }
+  for k in 0..V {
+    let yv: u64 = y_m61[k]
+    sha256_push_u32(state, block, meta, u32(yv >> 32))
+    sha256_push_u32(state, block, meta, u32(yv & 0xffffffff))
+  }
+  sha256_final_words(digest_out, state, block, meta)
+}
+
+fn derive_challenge(hi: u32, lo: u32) -> u64 {
+  let raw: u64 = (u64(hi) << 32) | u64(lo)
+  return (raw % (M61 - 1)) + 1
+}
+
+fn to_m61_i32(v: i32) -> u64 {
+  let m: u64 = M61
+  if v >= 0 {
+    return u64(v)
+  }
+  return m - u64(-(i64(v)))
+}
+
+fn round_to_i32(x: f32) -> i32 {
+  if x >= 0.0 {
+    return i32(x + 0.5)
+  }
+  return -i32((-x) + 0.5)
+}
+
+@export
+fn pot_v2_sha256_block(
+  digest_out: u32[8],
+  msg_words: u32[16],
+  msg_len_bytes: u32
+) -> void {
+  if msg_len_bytes > 64 {
+    for i in 0..8 {
+      digest_out[i] = 0
+    }
+    return
+  }
+  let state: u32[8]
+  let meta: u64[2]
+  sha256_init(state, meta)
+
+  let block: u32[16]
+  for i in 0..16 {
+    block[i] = 0
+  }
+  let full_w: usize = usize(msg_len_bytes / 4)
+  let rem: u32 = msg_len_bytes % 4
+  for i in 0..full_w {
+    block[i] = msg_words[i]
+  }
+  let bit_len: u32 = msg_len_bytes * 8
+  if full_w == 16 {
+    sha256_compress(state, block)
+    for i in 0..16 {
+      block[i] = 0
+    }
+    block[0] = 0x80000000
+    block[14] = 0
+    block[15] = bit_len
+    sha256_compress(state, block)
+  } else {
+    if rem == 0 {
+      block[full_w] = 0x80000000
+    } else if rem == 1 {
+      block[full_w] = (msg_words[full_w] & 0xff000000) | 0x00800000
+    } else if rem == 2 {
+      block[full_w] = (msg_words[full_w] & 0xffff0000) | 0x00008000
+    } else {
+      block[full_w] = (msg_words[full_w] & 0xffffff00) | 0x00000080
+    }
+    if full_w >= 14 {
+      sha256_compress(state, block)
+      for i in 0..16 {
+        block[i] = 0
+      }
+    }
+    block[14] = 0
+    block[15] = bit_len
+    sha256_compress(state, block)
+  }
+  for i in 0..8 {
+    digest_out[i] = state[i]
+  }
+}
+
+@export
+fn pot_v2_commit_weights(
+  w_commit_out: u32[8],
+  w_emb_q: i32[V][D]
+) -> void {
+  let state: u32[8]
+  let block: u32[16]
+  let meta: u64[2]
+  sha256_init(state, meta)
+
+  for k in 0..V {
+    for j in 0..D {
+      sha256_push_u32(state, block, meta, u32(w_emb_q[k, j]))
+    }
+  }
+  sha256_final_words(w_commit_out, state, block, meta)
+}
+
+@export
+fn pot_v2_step_prove(
+  logits: f32[V],
+  hn_out: f32[D],
+  cert_out: f32[4],
+  y_m61_out: u64[V],
+  commit_out: u32[8],
+  freivalds_out: u64[4],
+  h_in: f32[D],
+  w_proj: f32[D][D],
+  w_emb: f32[V][D],
+  prev_commit: u32[8],
+  w_commit: u32[8],
+  nonce_u32: u32[2]
+) -> void {
+  // 1. Residual linear projection: raw = h_in + W_proj * h_in
+  let raw: f32[D]
+  for i in 0..D {
+    let acc: f32 = 0.0
+    for j in 0..D {
+      acc += w_proj[i, j] * h_in[j]
+    }
+    raw[i] = h_in[i] + acc
+  }
+
+  // 2. RMSNorm: hn_out = raw / sqrt(mean(raw^2) + EPS)
+  let ss: f32 = 0.0
+  for i in 0..D {
+    ss += raw[i] * raw[i]
+  }
+  let rs: f32 = sqrt(ss / f32(D) + EPS)
+  let inv_rs: f32 = 1.0 / rs
+  for i in 0..D {
+    hn_out[i] = raw[i] * inv_rs
+  }
+
+  // 3. LM-head projection: logits = W_emb * hn_out
+  for k in 0..V {
+    let acc: f32 = 0.0
+    for j in 0..D {
+      acc += w_emb[k, j] * hn_out[j]
+    }
+    logits[k] = acc
+  }
+
+  // 4. Latent step delta = ||hn_out - h_in||_2
+  let d2: f32 = 0.0
+  for i in 0..D {
+    let diff: f32 = hn_out[i] - h_in[i]
+    d2 += diff * diff
+  }
+  let delta: f32 = sqrt(d2)
+
+  // 5. Argmax y1 and top-2 margin
+  let y1: usize = 0
+  let best: f32 = logits[0]
+  for k in 1..V {
+    if logits[k] > best {
+      best = logits[k]
+      y1 = k
+    }
+  }
+  let second_best: f32 = logits[0]
+  let has_second: bool = false
+  for k in 0..V {
+    if k != y1 {
+      if !has_second || logits[k] > second_best {
+        second_best = logits[k]
+        has_second = true
+      }
+    }
+  }
+  let margin: f32 = best - second_best
+
+  // 6. Exact global Cauchy-Schwarz radius across all j != y1
+  let r_cert_global: f32 = 0.0
+  let has_r: bool = false
+  for j in 0..V {
+    if j != y1 {
+      let gap: f32 = best - logits[j]
+      let dist2: f32 = 0.0
+      for d in 0..D {
+        let wdiff: f32 = w_emb[y1, d] - w_emb[j, d]
+        dist2 += wdiff * wdiff
+      }
+      let rj: f32 = 0.0
+      if gap > 0.0 && dist2 > 1e-24 {
+        rj = gap / sqrt(dist2)
+      }
+      if !has_r || rj < r_cert_global {
+        r_cert_global = rj
+        has_r = true
+      }
+    }
+  }
+
+  cert_out[0] = f32(y1)
+  cert_out[1] = margin
+  cert_out[2] = delta
+  cert_out[3] = r_cert_global
+
+  // 7. Quantize hn_out -> hn_q and compute exact algebraic witness y_m61 = (W_emb_q * hn_q) mod M61
+  let hn_q: i32[D]
+  let hn_m: u64[D]
+  for j in 0..D {
+    let q: i32 = round_to_i32(hn_out[j] * QSCALE)
+    hn_q[j] = q
+    hn_m[j] = to_m61_i32(q)
+  }
+  for k in 0..V {
+    let acc_m: u64 = 0
+    for j in 0..D {
+      let wq: i32 = round_to_i32(w_emb[k, j] * QSCALE)
+      acc_m = add_m61(acc_m, mul_m61(to_m61_i32(wq), hn_m[j]))
+    }
+    y_m61_out[k] = acc_m
+  }
+
+  // 8. Fiat-Shamir SHA-256 transcript commitment
+  sha256_transcript(commit_out, prev_commit, w_commit, nonce_u32, u32(y1), hn_q, y_m61_out)
+
+  // 9. Derive two independent non-zero challenges (r1, r2) in F_{M61}^*
+  let r1: u64 = derive_challenge(commit_out[0], commit_out[1])
+  let r2: u64 = derive_challenge(commit_out[2], commit_out[3])
+
+  // 10. Dual Freivalds projections: lhs_i = sum_k r_i^k * y_m61_out[k] mod M61
+  let lhs1: u64 = 0
+  let lhs2: u64 = 0
+  let r1_pow: u64 = 1
+  let r2_pow: u64 = 1
+  for k in 0..V {
+    let yk: u64 = y_m61_out[k]
+    lhs1 = add_m61(lhs1, mul_m61(r1_pow, yk))
+    lhs2 = add_m61(lhs2, mul_m61(r2_pow, yk))
+    r1_pow = mul_m61(r1_pow, r1)
+    r2_pow = mul_m61(r2_pow, r2)
+  }
+
+  freivalds_out[0] = r1
+  freivalds_out[1] = r2
+  freivalds_out[2] = lhs1
+  freivalds_out[3] = lhs2
+}
+
+@export
+fn pot_v2_verify(
+  hn_q: i32[D],
+  y_m61: u64[V],
+  w_emb_q: i32[V][D],
+  prev_commit: u32[8],
+  w_commit: u32[8],
+  nonce_u32: u32[2],
+  claimed_y1: u32,
+  claimed_commit: u32[8],
+  claimed_freivalds: u64[4]
+) -> i64 {
+  // 1. Check claimed_y1 is in vocabulary bounds
+  if claimed_y1 >= u32(V) {
+    return 0
+  }
+
+  // 2. Check all witness elements are canonical in F_{M61}
+  for k in 0..V {
+    if y_m61[k] >= M61 {
+      return 0
+    }
+  }
+
+  // 3. Recompute and verify weight commitment over w_emb_q
+  let w_commit_check: u32[8]
+  pot_v2_commit_weights(w_commit_check, w_emb_q)
+  for i in 0..8 {
+    if w_commit_check[i] != w_commit[i] {
+      return 0
+    }
+  }
+
+  // 4. Recompute and verify SHA-256 Fiat-Shamir transcript commitment
+  let commit_check: u32[8]
+  sha256_transcript(commit_check, prev_commit, w_commit, nonce_u32, claimed_y1, hn_q, y_m61)
+  for i in 0..8 {
+    if commit_check[i] != claimed_commit[i] {
+      return 0
+    }
+  }
+
+  // 5. Re-derive independent challenges (r1, r2) and verify match
+  let r1: u64 = derive_challenge(commit_check[0], commit_check[1])
+  let r2: u64 = derive_challenge(commit_check[2], commit_check[3])
+  if r1 != claimed_freivalds[0] || r2 != claimed_freivalds[1] {
+    return 0
+  }
+
+  // 6. Dual Freivalds check: lhs_i = r_i^T y_m61, rhs_i = (r_i^T W_emb_q) * hn_q (mod M61)
+  let p1: u64[D]
+  let p2: u64[D]
+  let lhs1: u64 = 0
+  let lhs2: u64 = 0
+  let r1_pow: u64 = 1
+  let r2_pow: u64 = 1
+  for k in 0..V {
+    let yk: u64 = y_m61[k]
+    lhs1 = add_m61(lhs1, mul_m61(r1_pow, yk))
+    lhs2 = add_m61(lhs2, mul_m61(r2_pow, yk))
+    for j in 0..D {
+      let wm: u64 = to_m61_i32(w_emb_q[k, j])
+      p1[j] = add_m61(p1[j], mul_m61(r1_pow, wm))
+      p2[j] = add_m61(p2[j], mul_m61(r2_pow, wm))
+    }
+    r1_pow = mul_m61(r1_pow, r1)
+    r2_pow = mul_m61(r2_pow, r2)
+  }
+
+  let rhs1: u64 = 0
+  let rhs2: u64 = 0
+  for j in 0..D {
+    let hm: u64 = to_m61_i32(hn_q[j])
+    rhs1 = add_m61(rhs1, mul_m61(p1[j], hm))
+    rhs2 = add_m61(rhs2, mul_m61(p2[j], hm))
+  }
+
+  if lhs1 == rhs1 && lhs1 == claimed_freivalds[2] && lhs2 == rhs2 && lhs2 == claimed_freivalds[3] {
+    return 1
+  }
+  return 0
+}
