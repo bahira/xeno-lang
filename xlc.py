@@ -144,7 +144,7 @@ from xlc_core.cli import main as _cli_main, render_error
 from xlc_core.parser import parse_all
 from xlc_core.wasm import _read_uleb128
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 manifest_entries = _manifest_entries
 validate_program_certs = _validate_program_certs

@@ -6,6 +6,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-31
+
 ### Added
 - **Zero-dependency stdio MCP `2025-06-18` server (`xl-mind-mcp`)** ([`xlc_core/mcp_mind.py`](xlc_core/mcp_mind.py), [`xl_mind_mcp.py`](xl_mind_mcp.py), [`tests/test_xl_mind_mcp.py`](tests/test_xl_mind_mcp.py), registered in `pyproject.toml` and `xl-mind mcp|mcp-config`): bare Python 3.10+ stdlib, binary-safe NDJSON + `Content-Length` framing, batch arrays & notification suppression, **10 tools** (`xl_mind_info`, `xl_mind_doctor`, `xl_mind_solve_qubo`, `xl_mind_optimize_vertical`, `xl_mind_verify_receipt`, `xl_mind_tans_compress`, `xl_mind_tans_decompress`, `xl_mind_tans_cycle_check`, `xl_mind_lie_rollout`, `xl_mind_pot_verify`), **3 resources**, **2 prompts**, `--print-config`, `--self-test`.
 - **Auditable Ed25519 decision verticals & verifiable edge scoring receipts** ([`xlc_core/verticals.py`](xlc_core/verticals.py), [`tests/test_verticals.py`](tests/test_verticals.py), `xl-mind vertical`): bare Python 3.10+ stdlib (`portfolio`, `placement`, `scheduling`, `score_verifiable_edge`, `verify_receipt`), canonical sorted-JSON SHA-256 digests (`xl.mind.vertical.receipt.v1` / `xl.mind.score.receipt.v1`), honest `certified` propagation (`True` iff all C99 B&B components `|C|<=32` certify), optional RFC 8032 Ed25519 signatures.

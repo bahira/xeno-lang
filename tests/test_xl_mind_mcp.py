@@ -187,7 +187,7 @@ def test_stdio_ndjson_framing_batch_and_errors():
     assert r_init["id"] == 1
     assert r_init["result"]["protocolVersion"] == "2025-06-18"
     assert r_init["result"]["serverInfo"]["name"] == "xl-mind-mcp"
-    assert r_init["result"]["serverInfo"]["version"] == "2.4.0"
+    assert r_init["result"]["serverInfo"]["version"] == "2.5.0"
     assert set(r_init["result"]["capabilities"].keys()) == {"tools", "resources", "prompts"}
 
     assert r_ping == {"jsonrpc": "2.0", "id": 2, "result": {}}

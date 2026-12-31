@@ -51,6 +51,8 @@ jobs:
           test -f /tmp/venv/share/xl/runtime/xl_tans11.h
           test -f /tmp/venv/share/xl/runtime/xl_mind_loop.h
           /tmp/venv/bin/xl-mind doctor --json
+          /tmp/venv/bin/xl-mind-mcp --self-test
+          /tmp/venv/bin/xl-mind mcp-config
           test -f /tmp/venv/share/xl/lib/xeno.xl
           test -f /tmp/venv/share/xl/lib/ternlog.xl
           test -f /tmp/venv/share/xl/lib/kan.xl
