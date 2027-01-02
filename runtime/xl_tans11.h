@@ -215,25 +215,112 @@ struct xl_tans11_enc {
     int32_t d_fs[256];
 };
 
-static int xl_tans11_compress(
+static inline size_t xl_tans11_align8_up(size_t n, int *ok)
+{
+    if (n > (SIZE_MAX - 7u)) {
+        *ok = 0;
+        return 0u;
+    }
+    return (n + 7u) & ~(size_t)7u;
+}
+
+static inline size_t xl_tans11_add_align8(size_t total, size_t bytes, int *ok)
+{
+    size_t aligned = xl_tans11_align8_up(bytes, ok);
+    if (!(*ok) || aligned > (SIZE_MAX - total)) {
+        *ok = 0;
+        return 0u;
+    }
+    return total + aligned;
+}
+
+static inline uint8_t *xl_tans11_scratch_align_base(
+    void *scratch,
+    size_t scratch_bytes,
+    size_t *avail_out)
+{
+    uintptr_t raw = (uintptr_t)scratch;
+    size_t rem = (size_t)(raw & (uintptr_t)7u);
+    size_t pad = (rem == 0u) ? 0u : (8u - rem);
+    if (pad > scratch_bytes) {
+        *avail_out = 0u;
+        return NULL;
+    }
+    *avail_out = scratch_bytes - pad;
+    return ((uint8_t *)scratch) + pad;
+}
+
+static inline uint8_t *xl_tans11_scratch_take(
+    uint8_t **cursor,
+    size_t *avail,
+    size_t bytes,
+    int *ok)
+{
+    size_t need = xl_tans11_align8_up(bytes, ok);
+    uint8_t *ptr;
+    if (!(*ok) || need > *avail) {
+        *ok = 0;
+        return NULL;
+    }
+    ptr = *cursor;
+    *cursor += need;
+    *avail -= need;
+    return ptr;
+}
+
+static inline size_t xl_tans11_compress_scratch_size(size_t len)
+{
+    int ok = 1;
+    size_t padded;
+    size_t pad_bytes;
+    size_t lanes_len;
+    size_t raw_sc;
+    size_t sc_cap;
+    size_t total = 7u; /* base pointer alignment slack */
+
+    if (len > (size_t)XL_TANS11_MAX_INPUT) {
+        return 0u;
+    }
+    padded = xl_tans11_pad8(len);
+    pad_bytes = (padded != len) ? padded : 0u;
+    lanes_len = padded / 8u;
+    if (lanes_len > (SIZE_MAX / (size_t)XL_TANS11_LOG)) {
+        return 0u;
+    }
+    raw_sc = (lanes_len * (size_t)XL_TANS11_LOG) / 8u;
+    if (raw_sc > (SIZE_MAX - 16u)) {
+        return 0u;
+    }
+    sc_cap = raw_sc + 16u;
+
+    total = xl_tans11_add_align8(total, pad_bytes, &ok);
+    total = xl_tans11_add_align8(total, 256u * sizeof(uint32_t), &ok);
+    total = xl_tans11_add_align8(total, 256u * sizeof(uint16_t), &ok);
+    total = xl_tans11_add_align8(total, (size_t)XL_TANS11_L, &ok);
+    total = xl_tans11_add_align8(total, (size_t)XL_TANS11_L * sizeof(uint16_t), &ok);
+    total = xl_tans11_add_align8(total, sizeof(struct xl_tans11_enc), &ok);
+    total = xl_tans11_add_align8(total, sc_cap, &ok);
+    return ok ? total : 0u;
+}
+
+static inline int xl_tans11_compress_core(
     const uint8_t *src,
     size_t len,
+    size_t padded,
     uint8_t *out,
     size_t cap,
-    size_t *out_len)
+    size_t *out_len,
+    uint8_t *pad_buf,
+    uint32_t *cnt,
+    uint16_t *norm,
+    uint8_t *ts,
+    uint16_t *et,
+    struct xl_tans11_enc *enc,
+    uint8_t *sc,
+    size_t sc_cap)
 {
-    size_t bound;
-    size_t padded;
+    const uint8_t *work;
     size_t lanes_len;
-    size_t sc_cap;
-    const uint8_t *work = NULL;
-    uint8_t *pad_buf = NULL;
-    uint8_t *sc = NULL;
-    uint32_t *cnt = NULL;
-    uint16_t *norm = NULL;
-    uint8_t *ts = NULL;
-    uint16_t *et = NULL;
-    struct xl_tans11_enc *enc = NULL;
     uint8_t *payload;
     size_t payload_cap;
     size_t hp;
@@ -244,51 +331,14 @@ static int xl_tans11_compress(
     uint32_t tot = 0u;
     uint32_t pos = 0u;
     uint32_t lane;
-    int ret = XL_TANS11_EINVAL;
 
-    if (out == NULL || out_len == NULL) {
-        return XL_TANS11_EINVAL;
-    }
-    if (len > 0u && src == NULL) {
-        return XL_TANS11_EINVAL;
-    }
-    bound = xl_tans11_bound(len);
-    if (bound == 0u) {
-        return XL_TANS11_EINVAL;
-    }
-    if (cap < bound) {
-        return XL_TANS11_ENOSPC;
-    }
-
-    if (len == 0u) {
-        out[0] = (uint8_t)'X';
-        out[1] = (uint8_t)'T';
-        out[2] = (uint8_t)'1';
-        out[3] = (uint8_t)'1';
-        xl_tans11_store_le32(out + 4, 0u);
-        *out_len = XL_TANS11_HDR_BYTES;
-        return XL_TANS11_OK;
-    }
-
-    padded = xl_tans11_pad8(len);
     if (padded != len) {
         uint8_t fill = src[len - 1u];
-        pad_buf = (uint8_t *)malloc(padded);
-        if (pad_buf == NULL) {
-            return XL_TANS11_ENOMEM;
-        }
         memcpy(pad_buf, src, len);
         memset(pad_buf + len, (int)fill, padded - len);
         work = pad_buf;
     } else {
         work = src;
-    }
-
-    cnt = (uint32_t *)calloc(256u, sizeof(uint32_t));
-    norm = (uint16_t *)calloc(256u, sizeof(uint16_t));
-    if (cnt == NULL || norm == NULL) {
-        ret = XL_TANS11_ENOMEM;
-        goto cleanup;
     }
 
     for (i = 0u; i < padded; i++) {
@@ -314,21 +364,10 @@ static int xl_tans11_compress(
         payload[0] = 0xFFu;
         payload[1] = work[0];
         *out_len = XL_TANS11_HDR_BYTES + 2u;
-        ret = XL_TANS11_OK;
-        goto cleanup;
+        return XL_TANS11_OK;
     }
 
     lanes_len = padded / 8u;
-    sc_cap = (lanes_len * XL_TANS11_LOG) / 8u + 16u;
-    ts = (uint8_t *)malloc(XL_TANS11_L);
-    et = (uint16_t *)malloc(XL_TANS11_L * sizeof(uint16_t));
-    enc = (struct xl_tans11_enc *)calloc(1u, sizeof(struct xl_tans11_enc));
-    sc = (uint8_t *)malloc(sc_cap);
-    if (ts == NULL || et == NULL || enc == NULL || sc == NULL) {
-        ret = XL_TANS11_ENOMEM;
-        goto cleanup;
-    }
-
     for (sym = 0u; sym < 256u; sym++) {
         uint16_t idx;
         for (idx = 0u; idx < norm[sym]; idx++) {
@@ -376,8 +415,7 @@ static int xl_tans11_compress(
         size_t so_cap;
 
         if (hp + 48u > payload_cap) {
-            ret = XL_TANS11_ENOSPC;
-            goto cleanup;
+            return XL_TANS11_ENOSPC;
         }
         so_cap = payload_cap - (hp + 48u);
 
@@ -403,8 +441,7 @@ static int xl_tans11_compress(
                 while (bc >= 8) {
                     bc -= 8;
                     if (rp >= sc_cap) {
-                        ret = XL_TANS11_ENOSPC;
-                        goto cleanup;
+                        return XL_TANS11_ENOSPC;
                     }
                     sc[rp++] = (uint8_t)((bb >> (uint32_t)bc) & 0xFFu);
                     bb &= (1ULL << (uint32_t)bc) - 1ULL;
@@ -414,8 +451,7 @@ static int xl_tans11_compress(
             }
 
             if (ts_off + rp + ((bc > 0) ? 1u : 0u) + 16u > so_cap) {
-                ret = XL_TANS11_ENOSPC;
-                goto cleanup;
+                return XL_TANS11_ENOSPC;
             }
             if (bc > 0) {
                 so[ts_off + sl++] = (uint8_t)((bb << (uint32_t)(8 - bc)) & 0xFFu);
@@ -438,7 +474,163 @@ static int xl_tans11_compress(
     out[3] = (uint8_t)'1';
     xl_tans11_store_le32(out + 4, (uint32_t)len);
     *out_len = XL_TANS11_HDR_BYTES + hp + 48u + ts_off;
-    ret = XL_TANS11_OK;
+    return XL_TANS11_OK;
+}
+
+static inline int xl_tans11_compress_with_scratch(
+    const uint8_t *in,
+    size_t len,
+    uint8_t *out,
+    size_t cap,
+    size_t *out_len,
+    void *scratch,
+    size_t scratch_bytes)
+{
+    size_t bound;
+    size_t req;
+    size_t padded;
+    size_t pad_bytes;
+    size_t lanes_len;
+    size_t sc_cap;
+    size_t avail = 0u;
+    uint8_t *cursor;
+    uint8_t *pad_buf = NULL;
+    uint32_t *cnt;
+    uint16_t *norm;
+    uint8_t *ts;
+    uint16_t *et;
+    struct xl_tans11_enc *enc;
+    uint8_t *sc;
+    int ok = 1;
+
+    if (out == NULL || out_len == NULL) {
+        return XL_TANS11_EINVAL;
+    }
+    if (len > 0u && in == NULL) {
+        return XL_TANS11_EINVAL;
+    }
+    bound = xl_tans11_bound(len);
+    if (bound == 0u) {
+        return XL_TANS11_EINVAL;
+    }
+    if (cap < bound) {
+        return XL_TANS11_ENOSPC;
+    }
+    req = xl_tans11_compress_scratch_size(len);
+    if (req == 0u || scratch == NULL || scratch_bytes < req) {
+        return XL_TANS11_ENOSPC;
+    }
+
+    if (len == 0u) {
+        out[0] = (uint8_t)'X';
+        out[1] = (uint8_t)'T';
+        out[2] = (uint8_t)'1';
+        out[3] = (uint8_t)'1';
+        xl_tans11_store_le32(out + 4, 0u);
+        *out_len = XL_TANS11_HDR_BYTES;
+        return XL_TANS11_OK;
+    }
+
+    cursor = xl_tans11_scratch_align_base(scratch, scratch_bytes, &avail);
+    if (cursor == NULL) {
+        return XL_TANS11_ENOSPC;
+    }
+
+    padded = xl_tans11_pad8(len);
+    pad_bytes = (padded != len) ? padded : 0u;
+    lanes_len = padded / 8u;
+    sc_cap = (lanes_len * (size_t)XL_TANS11_LOG) / 8u + 16u;
+
+    if (pad_bytes > 0u) {
+        pad_buf = xl_tans11_scratch_take(&cursor, &avail, pad_bytes, &ok);
+    }
+    cnt = (uint32_t *)xl_tans11_scratch_take(&cursor, &avail, 256u * sizeof(uint32_t), &ok);
+    norm = (uint16_t *)xl_tans11_scratch_take(&cursor, &avail, 256u * sizeof(uint16_t), &ok);
+    ts = xl_tans11_scratch_take(&cursor, &avail, (size_t)XL_TANS11_L, &ok);
+    et = (uint16_t *)xl_tans11_scratch_take(&cursor, &avail, (size_t)XL_TANS11_L * sizeof(uint16_t), &ok);
+    enc = (struct xl_tans11_enc *)xl_tans11_scratch_take(&cursor, &avail, sizeof(struct xl_tans11_enc), &ok);
+    sc = xl_tans11_scratch_take(&cursor, &avail, sc_cap, &ok);
+    if (!ok) {
+        return XL_TANS11_ENOSPC;
+    }
+
+    memset(cnt, 0, 256u * sizeof(uint32_t));
+    memset(norm, 0, 256u * sizeof(uint16_t));
+    memset(enc, 0, sizeof(struct xl_tans11_enc));
+
+    return xl_tans11_compress_core(
+        in, len, padded, out, cap, out_len,
+        pad_buf, cnt, norm, ts, et, enc, sc, sc_cap);
+}
+
+static int xl_tans11_compress(
+    const uint8_t *src,
+    size_t len,
+    uint8_t *out,
+    size_t cap,
+    size_t *out_len)
+{
+    size_t bound;
+    size_t padded;
+    size_t lanes_len;
+    size_t sc_cap;
+    uint8_t *pad_buf = NULL;
+    uint8_t *sc = NULL;
+    uint32_t *cnt = NULL;
+    uint16_t *norm = NULL;
+    uint8_t *ts = NULL;
+    uint16_t *et = NULL;
+    struct xl_tans11_enc *enc = NULL;
+    int ret = XL_TANS11_EINVAL;
+
+    if (out == NULL || out_len == NULL) {
+        return XL_TANS11_EINVAL;
+    }
+    if (len > 0u && src == NULL) {
+        return XL_TANS11_EINVAL;
+    }
+    bound = xl_tans11_bound(len);
+    if (bound == 0u) {
+        return XL_TANS11_EINVAL;
+    }
+    if (cap < bound) {
+        return XL_TANS11_ENOSPC;
+    }
+
+    if (len == 0u) {
+        out[0] = (uint8_t)'X';
+        out[1] = (uint8_t)'T';
+        out[2] = (uint8_t)'1';
+        out[3] = (uint8_t)'1';
+        xl_tans11_store_le32(out + 4, 0u);
+        *out_len = XL_TANS11_HDR_BYTES;
+        return XL_TANS11_OK;
+    }
+
+    padded = xl_tans11_pad8(len);
+    lanes_len = padded / 8u;
+    sc_cap = (lanes_len * (size_t)XL_TANS11_LOG) / 8u + 16u;
+
+    if (padded != len) {
+        pad_buf = (uint8_t *)malloc(padded);
+        if (pad_buf == NULL) {
+            return XL_TANS11_ENOMEM;
+        }
+    }
+    cnt = (uint32_t *)calloc(256u, sizeof(uint32_t));
+    norm = (uint16_t *)calloc(256u, sizeof(uint16_t));
+    ts = (uint8_t *)malloc(XL_TANS11_L);
+    et = (uint16_t *)malloc(XL_TANS11_L * sizeof(uint16_t));
+    enc = (struct xl_tans11_enc *)calloc(1u, sizeof(struct xl_tans11_enc));
+    sc = (uint8_t *)malloc(sc_cap);
+    if (cnt == NULL || norm == NULL || ts == NULL || et == NULL || enc == NULL || sc == NULL) {
+        ret = XL_TANS11_ENOMEM;
+        goto cleanup;
+    }
+
+    ret = xl_tans11_compress_core(
+        src, len, padded, out, cap, out_len,
+        pad_buf, cnt, norm, ts, et, enc, sc, sc_cap);
 
 cleanup:
     free(pad_buf);
@@ -451,25 +643,52 @@ cleanup:
     return ret;
 }
 
-static int xl_tans11_decompress(
-    const uint8_t *in_data,
-    size_t in_len,
-    uint8_t *out,
-    size_t out_cap,
-    size_t *out_len)
+static inline size_t xl_tans11_decompress_scratch_size(size_t comp_len, size_t out_cap)
 {
-    uint32_t orig_len;
+    int ok = 1;
     size_t payload_len;
+    size_t in_buf_bytes;
+    size_t padded_out;
+    size_t total = 7u; /* base pointer alignment slack */
+
+    payload_len = (comp_len > (size_t)XL_TANS11_HDR_BYTES)
+                      ? (comp_len - (size_t)XL_TANS11_HDR_BYTES)
+                      : 0u;
+    if (payload_len > (SIZE_MAX - 16u)) {
+        return 0u;
+    }
+    in_buf_bytes = payload_len + 16u;
+    padded_out = xl_tans11_align8_up(out_cap, &ok);
+    if (!ok) {
+        return 0u;
+    }
+
+    total = xl_tans11_add_align8(total, in_buf_bytes, &ok);
+    total = xl_tans11_add_align8(total, 256u * sizeof(uint16_t), &ok);
+    total = xl_tans11_add_align8(total, 256u * sizeof(uint8_t), &ok);
+    total = xl_tans11_add_align8(total, (size_t)XL_TANS11_L, &ok);
+    total = xl_tans11_add_align8(total, (size_t)XL_TANS11_L * sizeof(uint32_t), &ok);
+    total = xl_tans11_add_align8(total, 256u * sizeof(uint32_t), &ok);
+    total = xl_tans11_add_align8(total, padded_out, &ok);
+    return ok ? total : 0u;
+}
+
+static inline int xl_tans11_decompress_core(
+    const uint8_t *in_buf,
+    size_t payload_len,
+    uint32_t orig_len,
+    uint8_t *out,
+    size_t *out_len,
+    uint16_t *norm,
+    uint8_t *seen,
+    uint8_t *ts,
+    uint32_t *tbl,
+    uint32_t *nsub,
+    uint8_t *dec_buf)
+{
     size_t padded;
     size_t lanes_len;
-    uint8_t *in_buf = NULL;
-    uint8_t *dec_buf = NULL;
-    uint8_t *dst = NULL;
-    uint16_t *norm = NULL;
-    uint8_t *seen = NULL;
-    uint8_t *ts = NULL;
-    uint32_t *tbl = NULL;
-    uint32_t *nsub = NULL;
+    uint8_t *dst;
     uint32_t ns;
     uint32_t sum = 0u;
     uint32_t sym;
@@ -484,81 +703,28 @@ static int xl_tans11_decompress(
     uint32_t st[8];
     uint32_t bp[8];
     size_t step = 0u;
-    int ret = XL_TANS11_EINVAL;
-
-    if (in_data == NULL || out_len == NULL || in_len < XL_TANS11_HDR_BYTES) {
-        return XL_TANS11_EINVAL;
-    }
-    if (in_data[0] != (uint8_t)'X' || in_data[1] != (uint8_t)'T' ||
-        in_data[2] != (uint8_t)'1' || in_data[3] != (uint8_t)'1') {
-        return XL_TANS11_EINVAL;
-    }
-    orig_len = xl_tans11_load_le32(in_data + 4);
-    if (orig_len > XL_TANS11_MAX_INPUT || (size_t)orig_len > out_cap) {
-        return XL_TANS11_EINVAL;
-    }
-    if (orig_len == 0u) {
-        *out_len = 0u;
-        return XL_TANS11_OK;
-    }
-    if (out == NULL) {
-        return XL_TANS11_EINVAL;
-    }
-
-    payload_len = in_len - XL_TANS11_HDR_BYTES;
-    if (payload_len < 2u) {
-        return XL_TANS11_EINVAL;
-    }
-
-    in_buf = (uint8_t *)malloc(payload_len + 16u);
-    if (in_buf == NULL) {
-        return XL_TANS11_ENOMEM;
-    }
-    memcpy(in_buf, in_data + XL_TANS11_HDR_BYTES, payload_len);
-    memset(in_buf + payload_len, 0, 16u);
-
-    if (in_buf[0] == 0xFFu) {
-        memset(out, (int)in_buf[1], (size_t)orig_len);
-        *out_len = (size_t)orig_len;
-        free(in_buf);
-        return XL_TANS11_OK;
-    }
-    if (in_buf[0] != 0x01u) {
-        free(in_buf);
-        return XL_TANS11_EINVAL;
-    }
-
-    norm = (uint16_t *)calloc(256u, sizeof(uint16_t));
-    seen = (uint8_t *)calloc(256u, sizeof(uint8_t));
-    if (norm == NULL || seen == NULL) {
-        ret = XL_TANS11_ENOMEM;
-        goto cleanup;
-    }
+    int use_dec_buf;
 
     ns = (uint32_t)in_buf[1] + 1u;
     if ((size_t)pos + (size_t)ns * 3u > payload_len) {
-        ret = XL_TANS11_EINVAL;
-        goto cleanup;
+        return XL_TANS11_EINVAL;
     }
     for (sym = 0u; sym < ns; sym++) {
         uint8_t sbyte = in_buf[pos++];
         uint16_t freq = xl_tans11_load_le16(in_buf + pos);
         pos += 2u;
         if (seen[sbyte] != 0u || freq == 0u || freq > XL_TANS11_L) {
-            ret = XL_TANS11_EINVAL;
-            goto cleanup;
+            return XL_TANS11_EINVAL;
         }
         seen[sbyte] = 1u;
         norm[sbyte] = freq;
         sum += (uint32_t)freq;
     }
     if (sum != XL_TANS11_L) {
-        ret = XL_TANS11_EINVAL;
-        goto cleanup;
+        return XL_TANS11_EINVAL;
     }
     if ((size_t)pos + 48u > payload_len) {
-        ret = XL_TANS11_EINVAL;
-        goto cleanup;
+        return XL_TANS11_EINVAL;
     }
 
     hdrb = in_buf + pos;
@@ -568,22 +734,13 @@ static int xl_tans11_decompress(
         uint16_t hv = xl_tans11_load_le16(hdrb + 2u * lane);
         uint32_t lv = xl_tans11_load_le32(lenb + 4u * lane);
         if ((size_t)lv > payload_len - cur_off) {
-            ret = XL_TANS11_EINVAL;
-            goto cleanup;
+            return XL_TANS11_EINVAL;
         }
         ptrs[lane] = in_buf + cur_off;
         lane_end[lane] = in_buf + cur_off + lv;
         cur_off += (size_t)lv;
         st[lane] = (uint32_t)(hv & 0x7FFu);
         bp[lane] = (uint32_t)((hv >> 11) & 7u);
-    }
-
-    ts = (uint8_t *)malloc(XL_TANS11_L);
-    tbl = (uint32_t *)malloc(XL_TANS11_L * sizeof(uint32_t));
-    nsub = (uint32_t *)malloc(256u * sizeof(uint32_t));
-    if (ts == NULL || tbl == NULL || nsub == NULL) {
-        ret = XL_TANS11_ENOMEM;
-        goto cleanup;
     }
 
     for (sym = 0u; sym < 256u; sym++) {
@@ -604,16 +761,8 @@ static int xl_tans11_decompress(
     }
 
     padded = xl_tans11_pad8((size_t)orig_len);
-    if (padded != (size_t)orig_len) {
-        dec_buf = (uint8_t *)malloc(padded);
-        if (dec_buf == NULL) {
-            ret = XL_TANS11_ENOMEM;
-            goto cleanup;
-        }
-        dst = dec_buf;
-    } else {
-        dst = out;
-    }
+    use_dec_buf = (padded != (size_t)orig_len);
+    dst = use_dec_buf ? dec_buf : out;
 
     lanes_len = padded / 8u;
     while (step + 5u <= lanes_len) {
@@ -622,8 +771,7 @@ static int xl_tans11_decompress(
 
         for (lane = 0u; lane < 8u; lane++) {
             if (ptrs[lane] > lane_end[lane]) {
-                ret = XL_TANS11_EINVAL;
-                goto cleanup;
+                return XL_TANS11_EINVAL;
             }
         }
         w0 = xl_tans11_load_le64(ptrs[0]);
@@ -673,8 +821,7 @@ static int xl_tans11_decompress(
 
         for (lane = 0u; lane < 8u; lane++) {
             if (ptrs[lane] > lane_end[lane]) {
-                ret = XL_TANS11_EINVAL;
-                goto cleanup;
+                return XL_TANS11_EINVAL;
             }
             ws[lane] = xl_tans11_load_le64(ptrs[lane]);
         }
@@ -698,16 +845,191 @@ static int xl_tans11_decompress(
 
     for (lane = 0u; lane < 8u; lane++) {
         if (st[lane] != 0u || ptrs[lane] != lane_end[lane] || bp[lane] != 0u) {
-            ret = XL_TANS11_EINVAL;
+            return XL_TANS11_EINVAL;
+        }
+    }
+
+    if (use_dec_buf) {
+        memcpy(out, dec_buf, (size_t)orig_len);
+    }
+    *out_len = (size_t)orig_len;
+    return XL_TANS11_OK;
+}
+
+static inline int xl_tans11_decompress_with_scratch(
+    const uint8_t *in,
+    size_t comp_len,
+    uint8_t *out,
+    size_t out_cap,
+    size_t *out_len,
+    void *scratch,
+    size_t scratch_bytes)
+{
+    uint32_t orig_len;
+    size_t payload_len;
+    size_t req;
+    size_t avail = 0u;
+    size_t padded_out;
+    uint8_t *cursor;
+    uint8_t *in_buf;
+    uint16_t *norm;
+    uint8_t *seen;
+    uint8_t *ts;
+    uint32_t *tbl;
+    uint32_t *nsub;
+    uint8_t *dec_buf = NULL;
+    int ok = 1;
+
+    if (in == NULL || out_len == NULL || comp_len < XL_TANS11_HDR_BYTES) {
+        return XL_TANS11_EINVAL;
+    }
+    req = xl_tans11_decompress_scratch_size(comp_len, out_cap);
+    if (req == 0u || scratch == NULL || scratch_bytes < req) {
+        return XL_TANS11_ENOSPC;
+    }
+    if (in[0] != (uint8_t)'X' || in[1] != (uint8_t)'T' ||
+        in[2] != (uint8_t)'1' || in[3] != (uint8_t)'1') {
+        return XL_TANS11_EINVAL;
+    }
+    orig_len = xl_tans11_load_le32(in + 4);
+    if (orig_len > XL_TANS11_MAX_INPUT || (size_t)orig_len > out_cap) {
+        return XL_TANS11_EINVAL;
+    }
+    if (orig_len == 0u) {
+        *out_len = 0u;
+        return XL_TANS11_OK;
+    }
+    if (out == NULL) {
+        return XL_TANS11_EINVAL;
+    }
+
+    payload_len = comp_len - XL_TANS11_HDR_BYTES;
+    if (payload_len < 2u) {
+        return XL_TANS11_EINVAL;
+    }
+
+    cursor = xl_tans11_scratch_align_base(scratch, scratch_bytes, &avail);
+    if (cursor == NULL) {
+        return XL_TANS11_ENOSPC;
+    }
+    padded_out = xl_tans11_pad8(out_cap);
+
+    in_buf = xl_tans11_scratch_take(&cursor, &avail, payload_len + 16u, &ok);
+    norm = (uint16_t *)xl_tans11_scratch_take(&cursor, &avail, 256u * sizeof(uint16_t), &ok);
+    seen = xl_tans11_scratch_take(&cursor, &avail, 256u * sizeof(uint8_t), &ok);
+    ts = xl_tans11_scratch_take(&cursor, &avail, (size_t)XL_TANS11_L, &ok);
+    tbl = (uint32_t *)xl_tans11_scratch_take(&cursor, &avail, (size_t)XL_TANS11_L * sizeof(uint32_t), &ok);
+    nsub = (uint32_t *)xl_tans11_scratch_take(&cursor, &avail, 256u * sizeof(uint32_t), &ok);
+    if (padded_out > 0u) {
+        dec_buf = xl_tans11_scratch_take(&cursor, &avail, padded_out, &ok);
+    }
+    if (!ok) {
+        return XL_TANS11_ENOSPC;
+    }
+
+    memcpy(in_buf, in + XL_TANS11_HDR_BYTES, payload_len);
+    memset(in_buf + payload_len, 0, 16u);
+
+    if (in_buf[0] == 0xFFu) {
+        memset(out, (int)in_buf[1], (size_t)orig_len);
+        *out_len = (size_t)orig_len;
+        return XL_TANS11_OK;
+    }
+    if (in_buf[0] != 0x01u) {
+        return XL_TANS11_EINVAL;
+    }
+
+    memset(norm, 0, 256u * sizeof(uint16_t));
+    memset(seen, 0, 256u * sizeof(uint8_t));
+
+    return xl_tans11_decompress_core(
+        in_buf, payload_len, orig_len, out, out_len,
+        norm, seen, ts, tbl, nsub, dec_buf);
+}
+
+static int xl_tans11_decompress(
+    const uint8_t *in_data,
+    size_t in_len,
+    uint8_t *out,
+    size_t out_cap,
+    size_t *out_len)
+{
+    uint32_t orig_len;
+    size_t payload_len;
+    size_t padded;
+    uint8_t *in_buf = NULL;
+    uint8_t *dec_buf = NULL;
+    uint16_t *norm = NULL;
+    uint8_t *seen = NULL;
+    uint8_t *ts = NULL;
+    uint32_t *tbl = NULL;
+    uint32_t *nsub = NULL;
+    int ret = XL_TANS11_EINVAL;
+
+    if (in_data == NULL || out_len == NULL || in_len < XL_TANS11_HDR_BYTES) {
+        return XL_TANS11_EINVAL;
+    }
+    if (in_data[0] != (uint8_t)'X' || in_data[1] != (uint8_t)'T' ||
+        in_data[2] != (uint8_t)'1' || in_data[3] != (uint8_t)'1') {
+        return XL_TANS11_EINVAL;
+    }
+    orig_len = xl_tans11_load_le32(in_data + 4);
+    if (orig_len > XL_TANS11_MAX_INPUT || (size_t)orig_len > out_cap) {
+        return XL_TANS11_EINVAL;
+    }
+    if (orig_len == 0u) {
+        *out_len = 0u;
+        return XL_TANS11_OK;
+    }
+    if (out == NULL) {
+        return XL_TANS11_EINVAL;
+    }
+
+    payload_len = in_len - XL_TANS11_HDR_BYTES;
+    if (payload_len < 2u) {
+        return XL_TANS11_EINVAL;
+    }
+
+    in_buf = (uint8_t *)malloc(payload_len + 16u);
+    if (in_buf == NULL) {
+        return XL_TANS11_ENOMEM;
+    }
+    memcpy(in_buf, in_data + XL_TANS11_HDR_BYTES, payload_len);
+    memset(in_buf + payload_len, 0, 16u);
+
+    if (in_buf[0] == 0xFFu) {
+        memset(out, (int)in_buf[1], (size_t)orig_len);
+        *out_len = (size_t)orig_len;
+        free(in_buf);
+        return XL_TANS11_OK;
+    }
+    if (in_buf[0] != 0x01u) {
+        free(in_buf);
+        return XL_TANS11_EINVAL;
+    }
+
+    norm = (uint16_t *)calloc(256u, sizeof(uint16_t));
+    seen = (uint8_t *)calloc(256u, sizeof(uint8_t));
+    ts = (uint8_t *)malloc(XL_TANS11_L);
+    tbl = (uint32_t *)malloc(XL_TANS11_L * sizeof(uint32_t));
+    nsub = (uint32_t *)malloc(256u * sizeof(uint32_t));
+    if (norm == NULL || seen == NULL || ts == NULL || tbl == NULL || nsub == NULL) {
+        ret = XL_TANS11_ENOMEM;
+        goto cleanup;
+    }
+
+    padded = xl_tans11_pad8((size_t)orig_len);
+    if (padded != (size_t)orig_len) {
+        dec_buf = (uint8_t *)malloc(padded);
+        if (dec_buf == NULL) {
+            ret = XL_TANS11_ENOMEM;
             goto cleanup;
         }
     }
 
-    if (dec_buf != NULL) {
-        memcpy(out, dec_buf, (size_t)orig_len);
-    }
-    *out_len = (size_t)orig_len;
-    ret = XL_TANS11_OK;
+    ret = xl_tans11_decompress_core(
+        in_buf, payload_len, orig_len, out, out_len,
+        norm, seen, ts, tbl, nsub, dec_buf);
 
 cleanup:
     free(dec_buf);

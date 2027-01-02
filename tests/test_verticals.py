@@ -371,10 +371,16 @@ def test_invalid_inputs_raise_value_error() -> None:
         optimize_portfolio([{"id": "A0", "expected_return": 1.0}], risk_weight=-0.5)
     with pytest.raises(ValueError):
         optimize_portfolio([{"id": "A0", "expected_return": 1.0}], penalty=0.0)
+    # max_per_sector > 1 is now supported via exact binary slack-bit encoding
     with pytest.raises(ValueError):
         optimize_portfolio(
             [{"id": "A0", "expected_return": 1.0, "sector": "s"}, {"id": "A1", "expected_return": 2.0, "sector": "s"}],
-            max_per_sector=2,
+            max_per_sector=0,
+        )
+    with pytest.raises(ValueError):
+        optimize_portfolio(
+            [{"id": "A0", "expected_return": 1.0, "sector": "s"}, {"id": "A1", "expected_return": 2.0, "sector": "s"}],
+            max_per_sector=-1,
         )
     with pytest.raises(ValueError):
         optimize_portfolio(

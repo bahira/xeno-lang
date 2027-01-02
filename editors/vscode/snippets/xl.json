@@ -1,0 +1,130 @@
+{
+  "Export Function": {
+    "prefix": "export",
+    "body": [
+      "@export",
+      "fn ${1:kernel}(${2:x: f32[n], out: f32[n], n: usize}) -> ${3:void} {",
+      "  $0",
+      "}"
+    ],
+    "description": "Exported XL kernel entry point (@export)"
+  },
+  "Pure Export Function": {
+    "prefix": "pure",
+    "body": [
+      "@pure",
+      "@export",
+      "fn ${1:compute}(${2:x: f32}) -> ${3:f32} {",
+      "  return ${0:x}",
+      "}"
+    ],
+    "description": "Pure zero-I/O, zero-allocation exported XL function (@pure)"
+  },
+  "No-Alloc Kernel": {
+    "prefix": "noalloc",
+    "body": [
+      "@no_alloc",
+      "@no_io",
+      "fn ${1:kernel}(${2:x: f32[n], n: usize}) -> ${3:f32} {",
+      "  let acc: f32 = 0.0",
+      "  for i in 0..n {",
+      "    acc += x[i]",
+      "  }",
+      "  return ${0:acc}",
+      "}"
+    ],
+    "description": "Zero-allocation, zero-I/O XL function (@no_alloc @no_io)"
+  },
+  "Certified Function": {
+    "prefix": "certified",
+    "body": [
+      "@certified(\"${1|tanh,sigmoid,gelu,silu,erf,exp,log|}\")",
+      "@export",
+      "fn ${2:eval_cert}(${3:x: f32}) -> ${4:f32} {",
+      "  return cert_eval(\"${1}\", ${5:x})",
+      "}"
+    ],
+    "description": "Cryptographically verified Bernstein polynomial kernel (@certified)"
+  },
+  "Property Test": {
+    "prefix": "prop",
+    "body": [
+      "@prop",
+      "fn prop_${1:invariant}(${2:x: i32}) -> bool {",
+      "  return ${0:x == x}",
+      "}"
+    ],
+    "description": "Property-based test predicate for xlc --check-props (@prop)"
+  },
+  "Persistent Kernel": {
+    "prefix": "persistent",
+    "body": [
+      "@persistent(${1:86400})",
+      "@export",
+      "fn ${2:step}(${3:x: f64}) -> ${4:f64} {",
+      "  return ${0:x}",
+      "}"
+    ],
+    "description": "Persistent-mode deadline-budgeted exported kernel (@persistent)"
+  },
+  "Function Definition": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:x: f32}) -> ${3:f32} {",
+      "  $0",
+      "}"
+    ],
+    "description": "XL function definition"
+  },
+  "For Range Loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:i} in ${2:0}..${3:n} {",
+      "  $0",
+      "}"
+    ],
+    "description": "XL half-open range loop (for i in start..end)"
+  },
+  "Struct Declaration": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "  ${2:x}: ${3:f32}",
+      "  $0",
+      "}"
+    ],
+    "description": "XL struct declaration"
+  },
+  "Matrix Multiply Kernel": {
+    "prefix": "matmul",
+    "body": [
+      "@export",
+      "fn ${1:matmul}(a: f32[${2:M}][${3:K}], b: f32[${3:K}][${4:N}], out: f32[${2:M}][${4:N}]) -> void {",
+      "  for i in 0..${2:M} {",
+      "    for j in 0..${4:N} {",
+      "      let acc: f32 = 0.0",
+      "      for k in 0..${3:K} {",
+      "        acc += a[i][k] * b[k][j]",
+      "      }",
+      "      out[i][j] = acc",
+      "    }",
+      "  }",
+      "}"
+    ],
+    "description": "Exported fixed-size 2D matrix multiply kernel"
+  },
+  "Local Array Declaration": {
+    "prefix": "letarr",
+    "body": [
+      "let ${1:buf}: ${2:f32}[${3:N}]"
+    ],
+    "description": "Stack-allocated fixed-size XL array declaration"
+  },
+  "Import Module": {
+    "prefix": "import",
+    "body": [
+      "import ${1|tensor,nn,quant,spear|}"
+    ],
+    "description": "Import an XL module or stdlib library"
+  }
+}

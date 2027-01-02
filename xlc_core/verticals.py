@@ -273,6 +273,20 @@ def _validate_solver_opts(
 # ---------------------------------------------------------------------------
 
 
+def _bounded_slack_weights(cap: int) -> list[int]:
+    """Exact binary decomposition covering every integer in [0, cap] with sum == cap."""
+    weights: list[int] = []
+    rem = cap
+    p = 1
+    while p <= rem:
+        weights.append(p)
+        rem -= p
+        p *= 2
+    if rem > 0:
+        weights.append(rem)
+    return weights
+
+
 def _eval_objective_and_audit(
     bits: Sequence[int],
     ids: Sequence[str],
@@ -281,6 +295,9 @@ def _eval_objective_and_audit(
     weight: float,
     conflicts: set[tuple[int, int]],
     target_k: int | None,
+    *,
+    sectors: Sequence[str | None] | None = None,
+    max_per_sector: int | None = None,
 ) -> dict[str, Any]:
     n = len(ids)
     selected_idx = [i for i in range(n) if bits[i]]
@@ -303,8 +320,18 @@ def _eval_objective_and_audit(
         if u in selected_set and v in selected_set
     ]
     conflicts_violated = len(violated_pairs)
+    sector_cap_violated = 0
+    if max_per_sector is not None and sectors is not None:
+        sec_counts: dict[str, int] = {}
+        for i in selected_idx:
+            sec = sectors[i]
+            if sec is not None:
+                sec_counts[sec] = sec_counts.get(sec, 0) + 1
+        sector_cap_violated = sum(
+            max(0, cnt - max_per_sector) for cnt in sec_counts.values()
+        )
     cardinality_ok = True if target_k is None else (selected_count == target_k)
-    feasible = cardinality_ok and (conflicts_violated == 0)
+    feasible = cardinality_ok and (conflicts_violated == 0) and (sector_cap_violated == 0)
 
     return {
         "selected_indices": selected_idx,
@@ -313,6 +340,7 @@ def _eval_objective_and_audit(
         "cardinality_ok": cardinality_ok,
         "conflicts_violated": conflicts_violated,
         "violated_pairs": violated_pairs,
+        "sector_cap_violated": sector_cap_violated,
         "feasible": feasible,
         "gross_return": gross_return,
         "risk_cost": risk_cost,
@@ -327,6 +355,9 @@ def _run_greedy_baseline(
     weight: float,
     conflicts: set[tuple[int, int]],
     target_k: int | None,
+    *,
+    sectors: Sequence[str | None] | None = None,
+    max_per_sector: int | None = None,
 ) -> dict[str, Any]:
     n = len(ids)
     adj: list[set[int]] = [set() for _ in range(n)]
@@ -337,11 +368,15 @@ def _run_greedy_baseline(
     order = sorted(range(n), key=lambda i: (-values[i], ids[i]))
     bits = [0] * n
     selected: list[int] = []
+    sec_counts: dict[str, int] = {}
 
     for i in order:
         if target_k is not None and len(selected) >= target_k:
             break
         if any(j in adj[i] for j in selected):
+            continue
+        sec = sectors[i] if (sectors is not None) else None
+        if max_per_sector is not None and sec is not None and sec_counts.get(sec, 0) >= max_per_sector:
             continue
         if target_k is None:
             marginal = values[i] - weight * (
@@ -351,8 +386,20 @@ def _run_greedy_baseline(
                 continue
         bits[i] = 1
         selected.append(i)
+        if sec is not None:
+            sec_counts[sec] = sec_counts.get(sec, 0) + 1
 
-    audit = _eval_objective_and_audit(bits, ids, values, mat, weight, conflicts, target_k)
+    audit = _eval_objective_and_audit(
+        bits,
+        ids,
+        values,
+        mat,
+        weight,
+        conflicts,
+        target_k,
+        sectors=sectors,
+        max_per_sector=max_per_sector,
+    )
     return {
         "greedy_selected_ids": audit["selected_ids"],
         "greedy_selected_count": audit["selected_count"],
@@ -397,8 +444,20 @@ def _solve_vertical(
     max_sweeps: int,
     sign_seed_hex: str | None,
     input_payload: dict[str, Any],
+    sectors: list[str | None] | None = None,
+    max_per_sector: int | None = None,
+    sector_slack_groups: list[tuple[list[int], int, list[int]]] | None = None,
 ) -> dict[str, Any]:
     n = len(ids)
+    groups = sector_slack_groups or []
+    total_slack = sum(len(ws) for _, _, ws in groups)
+    n_total = n + total_slack
+    if n_total > _MAX_N:
+        raise ValueError(
+            f"Total QUBO variables including sector slack bits ({n} + {total_slack} = {n_total}) "
+            f"exceeds max {_MAX_N}"
+        )
+
     penalty_used = (
         _compute_auto_penalty(values, mat, weight) if penalty is None else penalty
     )
@@ -407,7 +466,8 @@ def _solve_vertical(
     #   -sum_i v_i x_i + weight * x^T mat x
     #   + penalty * (sum_i x_i - target_k)^2   [when target_k is not None]
     #   + penalty * sum_{(u,v) in conflicts} x_u x_v
-    q_mat = [[0.0] * n for _ in range(n)]
+    #   + penalty * sum_S (sum_{i in S} x_i + sum_j w_j s_j - mps)^2  [when mps >= 2]
+    q_mat = [[0.0] * n_total for _ in range(n_total)]
     for i in range(n):
         q_mat[i][i] = -values[i] + weight * mat[i][i]
         for j in range(n):
@@ -427,15 +487,27 @@ def _solve_vertical(
                 if i != j:
                     q_mat[i][j] += penalty_used
 
+    slack_off = n
+    for members, mps, weights in groups:
+        terms: list[tuple[int, float]] = [(i, 1.0) for i in members]
+        for j, wj in enumerate(weights):
+            terms.append((slack_off + j, float(wj)))
+        slack_off += len(weights)
+        for u, cu in terms:
+            q_mat[u][u] += penalty_used * (cu * cu - 2.0 * float(mps) * cu)
+            for v, cv in terms:
+                if u != v:
+                    q_mat[u][v] += penalty_used * cu * cv
+
     # Exact QUBO -> Ising conversion matching xl_qubo_bnb.h:
     #   z_i = 1 - 2 * x_i  (bit=0 => x=0, z=+1; bit=1 => x=1, z=-1)
     #   J_ij = 0.25 * (Q_ij + Q_ji)
     #   h_i  = -0.5 * Q_ii - sum_{j != i} J_ij
-    h_vec = [0.0] * n
-    j_mat = [[0.0] * n for _ in range(n)]
-    for i in range(n):
+    h_vec = [0.0] * n_total
+    j_mat = [[0.0] * n_total for _ in range(n_total)]
+    for i in range(n_total):
         row_sum = 0.0
-        for j in range(n):
+        for j in range(n_total):
             if i == j:
                 continue
             jv = 0.25 * (q_mat[i][j] + q_mat[j][i])
@@ -448,7 +520,7 @@ def _solve_vertical(
             raise ValueError("Non-finite Ising field h_i produced")
         h_vec[i] = hi
 
-    use_decomp = (n > 32) if decomp is None else bool(decomp)
+    use_decomp = (n_total > 32) if decomp is None else bool(decomp)
     solver_raw = solve_qubo(
         h_vec,
         j_mat,
@@ -458,12 +530,51 @@ def _solve_vertical(
         max_sweeps=max_sweeps,
     )
 
-    bits = [1 if b else 0 for b in solver_raw["best_bits"]]
+    bits = [1 if b else 0 for b in solver_raw["best_bits"][:n]]
     audit_raw = _eval_objective_and_audit(
-        bits, ids, values, mat, weight, conflicts, target_k
+        bits,
+        ids,
+        values,
+        mat,
+        weight,
+        conflicts,
+        target_k,
+        sectors=sectors,
+        max_per_sector=max_per_sector,
     )
-    greedy = _run_greedy_baseline(ids, values, mat, weight, conflicts, target_k)
+    greedy = _run_greedy_baseline(
+        ids,
+        values,
+        mat,
+        weight,
+        conflicts,
+        target_k,
+        sectors=sectors,
+        max_per_sector=max_per_sector,
+    )
     certified = bool(solver_raw["certified"])
+
+    audit_dict: dict[str, Any] = {
+        "cardinality_ok": audit_raw["cardinality_ok"],
+        "selected_count": audit_raw["selected_count"],
+        "target_k": target_k,
+        "conflicts_violated": audit_raw["conflicts_violated"],
+        "violated_pairs": audit_raw["violated_pairs"],
+        "feasible": audit_raw["feasible"],
+        "gross_return": audit_raw["gross_return"],
+        "risk_cost": audit_raw["risk_cost"],
+        "net_objective": audit_raw["net_objective"],
+        "penalty_used": penalty_used,
+        "weight_used": weight,
+        "sector_conflicts_added": sector_conflicts_added,
+        "num_items": n,
+        "num_conflicts": len(conflicts),
+    }
+    if max_per_sector is not None:
+        audit_dict["max_per_sector"] = max_per_sector
+        audit_dict["sector_cap_violated"] = audit_raw["sector_cap_violated"]
+    if total_slack > 0:
+        audit_dict["slack_vars_added"] = total_slack
 
     input_sha256 = _sha256_hex(input_payload)
     payload: dict[str, Any] = {
@@ -475,22 +586,7 @@ def _solve_vertical(
             "selected_indices": audit_raw["selected_indices"],
             "selected_bits": bits,
         },
-        "audit": {
-            "cardinality_ok": audit_raw["cardinality_ok"],
-            "selected_count": audit_raw["selected_count"],
-            "target_k": target_k,
-            "conflicts_violated": audit_raw["conflicts_violated"],
-            "violated_pairs": audit_raw["violated_pairs"],
-            "feasible": audit_raw["feasible"],
-            "gross_return": audit_raw["gross_return"],
-            "risk_cost": audit_raw["risk_cost"],
-            "net_objective": audit_raw["net_objective"],
-            "penalty_used": penalty_used,
-            "weight_used": weight,
-            "sector_conflicts_added": sector_conflicts_added,
-            "num_items": n,
-            "num_conflicts": len(conflicts),
-        },
+        "audit": audit_dict,
         "baseline_greedy": greedy,
         "solver": {
             "name": str(solver_raw["solver"]),
@@ -556,26 +652,29 @@ def optimize_portfolio(
     conflicts = _validate_pairs(conflict_pairs, n, id_to_idx, "conflict_pairs")
 
     sector_conflicts_added = 0
+    sector_slack_groups: list[tuple[list[int], int, list[int]]] = []
+    eff_mps: int | None = None
     if max_per_sector is not None:
         mps = _require_int(max_per_sector, "max_per_sector")
         if mps < 1:
             raise ValueError(f"max_per_sector must be >= 1, got {mps}")
-        if mps > 1:
-            raise ValueError(
-                f"max_per_sector={mps} (> 1) requires slack-bit cardinality encoding and is not supported; "
-                "use max_per_sector=1 or explicit conflict_pairs"
-            )
+        eff_mps = mps
         buckets: dict[str, list[int]] = {}
         for i, sec in enumerate(sectors):
             if sec is not None:
                 buckets.setdefault(sec, []).append(i)
-        for members in buckets.values():
-            for a in range(len(members)):
-                for b in range(a + 1, len(members)):
-                    edge = (members[a], members[b]) if members[a] < members[b] else (members[b], members[a])
-                    if edge not in conflicts:
-                        conflicts.add(edge)
-                        sector_conflicts_added += 1
+        if mps == 1:
+            for members in buckets.values():
+                for a in range(len(members)):
+                    for b in range(a + 1, len(members)):
+                        edge = (members[a], members[b]) if members[a] < members[b] else (members[b], members[a])
+                        if edge not in conflicts:
+                            conflicts.add(edge)
+                            sector_conflicts_added += 1
+        else:
+            for members in buckets.values():
+                if len(members) > mps:
+                    sector_slack_groups.append((members, mps, _bounded_slack_weights(mps)))
 
     input_payload = {
         "domain": "portfolio",
@@ -583,7 +682,7 @@ def optimize_portfolio(
         "target_k": target_k,
         "risk_matrix": mat,
         "conflict_pairs": [list(e) for e in sorted(conflicts)],
-        "max_per_sector": max_per_sector,
+        "max_per_sector": eff_mps,
         "risk_weight": w,
         "penalty": pen,
     }
@@ -603,6 +702,9 @@ def optimize_portfolio(
         max_sweeps=ms,
         sign_seed_hex=sign_seed_hex,
         input_payload=input_payload,
+        sectors=sectors,
+        max_per_sector=eff_mps,
+        sector_slack_groups=sector_slack_groups,
     )
 
 
@@ -1007,14 +1109,30 @@ def _check_vertical_consistency(receipt: dict[str, Any], errors: list[str]) -> N
             if not isinstance(vp, list) or len(vp) != conflicts_violated:
                 errors.append("audit.violated_pairs length != audit.conflicts_violated")
 
+    has_sector_cap_violated = "sector_cap_violated" in audit
+    sector_cap_violated = 0
+    sector_cap_valid = True
+    if "max_per_sector" in audit and audit["max_per_sector"] is not None:
+        mps_val = audit["max_per_sector"]
+        if isinstance(mps_val, bool) or not isinstance(mps_val, int) or mps_val < 1:
+            errors.append("audit.max_per_sector must be an int >= 1 or None")
+    if has_sector_cap_violated:
+        scv = audit["sector_cap_violated"]
+        if isinstance(scv, bool) or not isinstance(scv, int) or scv < 0:
+            errors.append("audit.sector_cap_violated must be a non-negative int")
+            sector_cap_valid = False
+        else:
+            sector_cap_violated = scv
+
     feasible = audit.get("feasible")
     if not isinstance(feasible, bool):
         errors.append("audit.feasible must be a bool")
-    elif conflicts_valid and isinstance(card_ok, bool):
-        expected_feasible = expected_card_ok and (conflicts_violated == 0)
+    elif conflicts_valid and sector_cap_valid and isinstance(card_ok, bool):
+        expected_feasible = expected_card_ok and (conflicts_violated == 0) and (sector_cap_violated == 0)
         if feasible is not expected_feasible:
             errors.append(
-                f"audit.feasible={feasible} inconsistent with cardinality_ok={expected_card_ok} and conflicts_violated={conflicts_violated}"
+                f"audit.feasible={feasible} inconsistent with cardinality_ok={expected_card_ok}, "
+                f"conflicts_violated={conflicts_violated}, and sector_cap_violated={sector_cap_violated}"
             )
 
     gross = audit.get("gross_return")
@@ -1033,6 +1151,13 @@ def _check_vertical_consistency(receipt: dict[str, Any], errors: list[str]) -> N
     if "num_items" in audit and audit["num_items"] != len(selected_bits):
         errors.append("audit.num_items != len(decision.selected_bits)")
 
+    slack_vars = audit.get("slack_vars_added", 0)
+    if isinstance(slack_vars, bool) or not isinstance(slack_vars, int) or slack_vars < 0:
+        errors.append("audit.slack_vars_added must be a non-negative int")
+        slack_valid = False
+    else:
+        slack_valid = True
+
     solver_cert = solver.get("certified")
     top_cert = receipt.get("certified")
     if not isinstance(solver_cert, bool):
@@ -1042,8 +1167,8 @@ def _check_vertical_consistency(receipt: dict[str, Any], errors: list[str]) -> N
     if isinstance(solver_cert, bool) and isinstance(top_cert, bool) and top_cert is not solver_cert:
         errors.append(f"certified={top_cert} != solver.certified={solver_cert}")
 
-    if "n" in solver and solver["n"] != len(selected_bits):
-        errors.append("solver.n != len(decision.selected_bits)")
+    if "n" in solver and slack_valid and solver["n"] != len(selected_bits) + slack_vars:
+        errors.append("solver.n != len(decision.selected_bits) + audit.slack_vars_added")
 
     if not isinstance(greedy.get("greedy_selected_ids"), list):
         errors.append("baseline_greedy.greedy_selected_ids must be a list")

@@ -16,6 +16,9 @@ Editor-agnostic JSON-RPC over stdio:
   textDocument/semanticTokens/full (UTF-16 delta-encoded 5-tuples)
   textDocument/inlayHint (inferred `let` types & >=2-arg call param hints)
   textDocument/foldingRange (`{...}` blocks, `/*...*/` comments, contiguous `import` runs)
+  textDocument/documentHighlight (scope-aware read/write highlights, UTF-16 safe)
+  textDocument/selectionRange (cursor/word -> line -> enclosing `{...}` blocks -> document)
+  textDocument/codeLens (XL: Run / XL: Bench on `@export`, XL: Check Properties on `@prop`)
   workspace/symbol (open docs + bounded <=256 `.xl` workspace walk)
   -> textDocument/publishDiagnostics (multi-error via Parser.parse_all() + Checker.check_all(),
      stdlib lib/ import resolution, unsaved buffer overlay, UTF-16 positions,
@@ -303,6 +306,7 @@ class _SymRef:
     col: int   # 0-based Unicode codepoint col
     length: int
     is_decl: bool = False
+    is_write: bool = False
 
 
 @dataclass
@@ -871,6 +875,22 @@ def _match_punct(toks: list[xlc.Tok], start_idx: int, open_ch: str, close_ch: st
     return -1
 
 
+_ASSIGN_OPS = frozenset({
+    "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+})
+
+
+def _is_assign_target(toks: list[xlc.Tok], idx: int, close_idx: int) -> bool:
+    """Return True if identifier token at `idx` is written by an assignment operator."""
+    j = idx + 1
+    while j < close_idx and toks[j].kind == "punct" and toks[j].val == "[":
+        bclose = _match_punct(toks, j, "[", "]")
+        if bclose < 0 or bclose >= close_idx:
+            return False
+        j = bclose + 1
+    return j < close_idx and toks[j].kind == "punct" and toks[j].val in _ASSIGN_OPS
+
+
 def _find_matching_param_close(toks: list[xlc.Tok], open_idx: int) -> int:
     """Match `(` .. `)` for a fn param list without crossing `{`, `}`, or top-level decls."""
     depth = 0
@@ -1215,7 +1235,11 @@ def _index_fn_body(
                     if vdef and vdef.var_type and vdef.var_type in index.struct_fields:
                         fdef = index.struct_fields[vdef.var_type].get(field_tok.val)
                         if fdef is not None:
-                            _add_ref(index, _SymRef(fdef.key, file_uri, file_norm, field_tok.line - 1, field_tok.col - 1, len(field_tok.val)))
+                            _add_ref(index, _SymRef(
+                                fdef.key, file_uri, file_norm,
+                                field_tok.line - 1, field_tok.col - 1, len(field_tok.val),
+                                is_write=_is_assign_target(toks, k + 1, close_idx),
+                            ))
                 k += 2
                 continue
             k += 1
@@ -1276,7 +1300,11 @@ def _index_fn_body(
             # Variable / const / struct resolution (innermost scope first)
             local_def = _lookup_scope(scopes, tok.val)
             if local_def is not None:
-                _add_ref(index, _SymRef(local_def.key, file_uri, file_norm, tok.line - 1, tok.col - 1, len(tok.val)))
+                _add_ref(index, _SymRef(
+                    local_def.key, file_uri, file_norm,
+                    tok.line - 1, tok.col - 1, len(tok.val),
+                    is_write=_is_assign_target(toks, k, close_idx),
+                ))
             elif tok.val in index.top_defs:
                 tdef = index.top_defs[tok.val]
                 _add_ref(index, _SymRef(tdef.key, file_uri, file_norm, tok.line - 1, tok.col - 1, len(tok.val)))
@@ -2115,6 +2143,172 @@ def _compute_folding_ranges(text: str) -> list[dict[str, Any]]:
     return ranges
 
 
+def _u16_span(lines: list[str], sl: int, scp: int, el: int, ecp: int) -> dict[str, Any]:
+    s_line = lines[sl] if 0 <= sl < len(lines) else ""
+    e_line = lines[el] if 0 <= el < len(lines) else ""
+    return {
+        "start": {"line": max(0, sl), "character": cp_to_utf16(s_line, scp)},
+        "end": {"line": max(0, el), "character": cp_to_utf16(e_line, ecp)},
+    }
+
+
+def _span_contains(
+    outer: tuple[int, int, int, int],
+    inner: tuple[int, int, int, int],
+) -> bool:
+    return (outer[0], outer[1]) <= (inner[0], inner[1]) and (inner[2], inner[3]) <= (outer[2], outer[3])
+
+
+def _scan_brace_blocks(lines: list[str]) -> list[tuple[int, int, int, int]]:
+    """Return matched `{...}` block spans as 0-based `(start_line, start_cp, end_line, end_cp)`."""
+    blocks: list[tuple[int, int, int, int]] = []
+    stack: list[tuple[int, int]] = []
+    in_block = False
+    for lidx, line in enumerate(lines):
+        i, n = 0, len(line)
+        while i < n:
+            if in_block:
+                end = line.find("*/", i)
+                if end < 0:
+                    break
+                in_block = False
+                i = end + 2
+                continue
+            ch = line[i]
+            if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                break
+            if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                end = line.find("*/", i + 2)
+                if end < 0:
+                    in_block = True
+                    break
+                i = end + 2
+                continue
+            if ch == '"':
+                i += 1
+                while i < n and line[i] != '"':
+                    i += 2 if line[i] == "\\" else 1
+                i += 1
+                continue
+            if ch == "{":
+                stack.append((lidx, i))
+            elif ch == "}" and stack:
+                sl, sc = stack.pop()
+                blocks.append((sl, sc, lidx, i + 1))
+            i += 1
+    return blocks
+
+
+def _compute_selection_ranges(text: str, positions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build nested SelectionRange chains: cursor/word -> line -> enclosing `{...}` blocks -> document."""
+    if not positions:
+        return []
+    lines = _split_lines(text)
+    last_line = len(lines) - 1
+    doc_span = (0, 0, last_line, len(lines[last_line]))
+    blocks = _scan_brace_blocks(lines) if text else []
+
+    out: list[dict[str, Any]] = []
+    for pos in positions:
+        raw_line = int(pos.get("line", 0))
+        line = max(0, min(raw_line, last_line))
+        ln = lines[line]
+        cp_col = utf16_to_cp(ln, int(pos.get("character", 0)))
+
+        left = cp_col
+        while left > 0 and (ln[left - 1].isalnum() or ln[left - 1] == "_"):
+            left -= 1
+        right = cp_col
+        while right < len(ln) and (ln[right].isalnum() or ln[right] == "_"):
+            right += 1
+        word_span = (line, left, line, right) if left < right else (line, cp_col, line, cp_col)
+        line_span = (line, 0, line, len(ln))
+
+        enclosing = [
+            b for b in blocks
+            if (b[0], b[1]) <= (line, cp_col) <= (b[2], b[3])
+        ]
+        single_line_blocks = sorted(
+            (b for b in enclosing if b[0] == b[2]),
+            key=lambda b: (-b[1], b[3]),
+        )
+        multi_line_blocks = sorted(
+            (b for b in enclosing if b[0] < b[2]),
+            key=lambda b: (-b[0], -b[1], b[2], b[3]),
+        )
+
+        candidates = [word_span, *single_line_blocks, line_span, *multi_line_blocks, doc_span]
+        chain: list[tuple[int, int, int, int]] = []
+        for cand in candidates:
+            if not chain:
+                chain.append(cand)
+            elif cand != chain[-1] and _span_contains(cand, chain[-1]):
+                chain.append(cand)
+
+        node: dict[str, Any] | None = None
+        for sl, scp, el, ecp in reversed(chain):
+            rng = _u16_span(lines, sl, scp, el, ecp)
+            if node is None:
+                node = {"range": rng}
+            else:
+                node = {"range": rng, "parent": node}
+        assert node is not None
+        out.append(node)
+    return out
+
+
+def _fn_header_line(lines: list[str], fn_node: xlc.Fn) -> int:
+    """Return 0-based line of the topmost attribute above `fn_node` (or the `fn` line)."""
+    line0 = max(0, (getattr(fn_node, "line", 1) or 1) - 1)
+    if line0 >= len(lines):
+        return max(0, len(lines) - 1)
+    # Parser._parse_decl() consumes @attrs before parse_fn(attrs), so fn_node.line
+    # points at `fn`; walk upward across contiguous attribute lines.
+    anchor = line0
+    while anchor > 0 and lines[anchor - 1].lstrip(" \t").startswith("@"):
+        anchor -= 1
+    return anchor
+
+
+def _compute_code_lens(text: str, uri: str, index: _DocIndex) -> list[dict[str, Any]]:
+    """Emit CodeLens items above `@export` and `@prop` functions."""
+    prog = index.prog
+    if prog is None or not text:
+        return []
+    lines = _split_lines(text)
+    root_norm = _norm_path(uri_to_path(uri))
+    lenses: list[dict[str, Any]] = []
+    for d in prog.decls:
+        if not isinstance(d, xlc.Fn) or d.extern:
+            continue
+        d_file = getattr(d, "file", None)
+        if d_file is not None and _norm_path(d_file) != root_norm:
+            continue
+        attrs = getattr(d, "attrs", None) or {}
+        has_export = "export" in attrs
+        has_prop = "prop" in attrs
+        if not (has_export or has_prop):
+            continue
+        anchor = _fn_header_line(lines, d)
+        line_len = len(lines[anchor]) if 0 <= anchor < len(lines) else 0
+        rng = _u16_range(lines, anchor, 0, line_len)
+        if has_export:
+            lenses.append({
+                "range": rng,
+                "command": {"title": "XL: Run", "command": "xl.run", "arguments": [uri, d.name]},
+            })
+            lenses.append({
+                "range": rng,
+                "command": {"title": "XL: Bench", "command": "xl.bench", "arguments": [uri, d.name]},
+            })
+        if has_prop:
+            lenses.append({
+                "range": rng,
+                "command": {"title": "XL: Check Properties", "command": "xl.test", "arguments": [uri, d.name]},
+            })
+    return lenses
+
+
 def _collect_in_scope_locals(
     text: str,
     cursor_line0: int,
@@ -2759,6 +2953,42 @@ class Server:
         text = self.docs.get(uri, "")
         return _compute_folding_ranges(text)
 
+    def _document_highlight(self, params: dict) -> list[dict]:
+        uri = params["textDocument"]["uri"]
+        pos = params["position"]
+        resolved = self._resolve_at_pos(uri, pos)
+        if resolved is None:
+            return []
+        entry, _, sdef = resolved
+        root_norm = _norm_path(uri_to_path(uri))
+        lines = entry.index.file_lines.get(root_norm) or _split_lines(self.docs.get(uri, ""))
+        refs = [r for r in entry.index.refs_by_key.get(sdef.key, []) if r.file_norm == root_norm]
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[int, int, int]] = set()
+        for r in sorted(refs, key=lambda x: (x.line, x.col)):
+            rng = _u16_range(lines, r.line, r.col, r.col + r.length)
+            dedup = (rng["start"]["line"], rng["start"]["character"], rng["end"]["character"])
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            out.append({
+                "range": rng,
+                "kind": 3 if (r.is_decl or r.is_write) else 2,
+            })
+        return out
+
+    def _selection_range(self, params: dict) -> list[dict]:
+        uri = params["textDocument"]["uri"]
+        positions = params.get("positions") or []
+        text = self.docs.get(uri, "")
+        return _compute_selection_ranges(text, positions)
+
+    def _code_lens(self, params: dict) -> list[dict]:
+        uri = params["textDocument"]["uri"]
+        text = self.docs.get(uri, "")
+        entry = self._get_doc_index(uri)
+        return _compute_code_lens(text, uri, entry.index)
+
     def _workspace_symbols(self, params: dict) -> list[dict]:
         query = str(params.get("query") or "").strip().lower()
         results: list[dict[str, Any]] = []
@@ -2867,6 +3097,9 @@ class Server:
                         },
                         "inlayHintProvider": True,
                         "foldingRangeProvider": True,
+                        "documentHighlightProvider": True,
+                        "selectionRangeProvider": True,
+                        "codeLensProvider": {"resolveProvider": False},
                         "workspaceSymbolProvider": True,
                     },
                     "serverInfo": {"name": "xl_lsp", "version": xlc.__version__},
@@ -2931,6 +3164,12 @@ class Server:
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._inlay_hints(params)})
             elif method == "textDocument/foldingRange":
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._folding_ranges(params)})
+            elif method == "textDocument/documentHighlight":
+                send({"jsonrpc": "2.0", "id": req_id, "result": self._document_highlight(params)})
+            elif method == "textDocument/selectionRange":
+                send({"jsonrpc": "2.0", "id": req_id, "result": self._selection_range(params)})
+            elif method == "textDocument/codeLens":
+                send({"jsonrpc": "2.0", "id": req_id, "result": self._code_lens(params)})
             elif method == "workspace/symbol":
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._workspace_symbols(params)})
             elif req_id is not None:

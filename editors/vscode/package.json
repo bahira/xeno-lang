@@ -2,7 +2,7 @@
   "name": "xl-lang",
   "displayName": "XL (Xeno-AI Language)",
   "description": "Syntax highlighting and xl-lsp v3 language server integration for XL (.xl).",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "publisher": "bahira",
   "license": "MIT",
   "engines": {
@@ -38,6 +38,12 @@
         "path": "./syntaxes/xl.tmLanguage.json"
       }
     ],
+    "snippets": [
+      {
+        "language": "xl",
+        "path": "./snippets/xl.json"
+      }
+    ],
     "commands": [
       {
         "command": "xl.check",
@@ -58,6 +64,14 @@
       {
         "command": "xl.facts",
         "title": "XL: Emit Compiler Facts"
+      },
+      {
+        "command": "xl.init",
+        "title": "XL: Init Project"
+      },
+      {
+        "command": "xl.doctor",
+        "title": "XL: Doctor"
       }
     ],
     "configuration": {

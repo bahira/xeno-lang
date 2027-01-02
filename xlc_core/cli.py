@@ -6,14 +6,16 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .ast_nodes import Program, XLError
+from .ast_nodes import Fn, Program, XLError
 from .bench import bench_xl_program, parse_dim_specs
 from .bindings import _detect_cc, build_artifacts, run_xl_program
 from .certs import cert_verification_mode, load_and_verify_cert, sign_cert_payload
@@ -30,10 +32,10 @@ from .fmt import diff_document, format_document
 from .paths import default_c_flags, default_simd_flags, find_lib_dir, find_runtime_dir
 from .propcheck import check_xl_properties
 from .superspear import lower_superspear_to_xl
-from .wasm import has_wasm_toolchain
+from .wasm import has_wasm_toolchain, verify_wasm_zero_imports
 
-VERSION = "2.6.1"
-SUBCOMMANDS = {"build", "run", "check", "test", "cert", "info", "fmt", "bench"}
+VERSION = "2.7.0"
+SUBCOMMANDS = {"build", "run", "check", "test", "cert", "info", "fmt", "bench", "init", "doctor"}
 
 
 def render_error(ex: XLError, src: Optional[str], name: Optional[str] = None) -> str:
@@ -138,6 +140,211 @@ def _cmd_info(_args: argparse.Namespace) -> int:
         "node": shutil.which("node"),
     }
     print(json.dumps(info, indent=2))
+    return 0
+
+
+def _find_lean() -> Optional[str]:
+    found = shutil.which("lean")
+    if found:
+        return found
+    exe = "lean.exe" if os.name == "nt" else "lean"
+    elan_lean = Path.home() / ".elan" / "bin" / exe
+    if elan_lean.is_file():
+        return str(elan_lean)
+    return None
+
+
+def _probe_clang_wasm32(clang_path: Optional[str]) -> tuple[bool, str]:
+    if not clang_path:
+        return False, "clang not found on PATH"
+    try:
+        with tempfile.TemporaryDirectory(prefix="xl_wasm_probe_") as td:
+            out_obj = Path(td) / "probe.o"
+            r = subprocess.run(
+                [clang_path, "--target=wasm32", "-ffreestanding", "-nostdlib", "-x", "c", "-c", "-", "-o", str(out_obj)],
+                input="int xl_doctor_probe(void) { return 0; }\n",
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode == 0 and out_obj.is_file():
+                return True, f"{clang_path} --target=wasm32"
+            detail = (r.stderr or r.stdout or "exit non-zero").strip().splitlines()[0]
+            return False, detail
+    except (OSError, subprocess.SubprocessError) as ex:
+        return False, str(ex)
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    gcc_path = shutil.which("gcc")
+    clang_path = shutil.which("clang")
+    gpp_path = shutil.which("g++")
+    cc_path = clang_path or gcc_path or shutil.which("cc")
+    wasm32_ok, wasm32_detail = _probe_clang_wasm32(clang_path)
+    wasm_ld_path = (
+        shutil.which("wasm-ld")
+        or shutil.which("wasm-ld-18")
+        or shutil.which("wasm-ld-19")
+        or shutil.which("wasm-ld-17")
+        or shutil.which("wasm-ld-20")
+    )
+    wasm_tc_ok, wasm_tc_detail = has_wasm_toolchain()
+    node_path = shutil.which("node")
+    nvcc_path = shutil.which("nvcc")
+    naga_path = shutil.which("naga")
+    lean_path = _find_lean()
+
+    rt_dir = find_runtime_dir()
+    rt_files = sorted(p.name for p in rt_dir.glob("*.h")) if rt_dir.is_dir() else []
+    rt_ok = bool(rt_files) and (rt_dir / "xl_runtime.h").is_file()
+
+    assets_dir = Path(__file__).resolve().parent.parent / "docs" / "assets"
+    docs_wasm: list[dict[str, Any]] = []
+    if assets_dir.is_dir():
+        for wp in sorted(assets_dir.glob("*.wasm")):
+            try:
+                w_info = verify_wasm_zero_imports(wp.read_bytes(), error_cls=XLError)
+                docs_wasm.append({
+                    "name": wp.name,
+                    "bytes": w_info["bytes"],
+                    "imports": w_info["imports"],
+                    "has_simd128": w_info["has_simd128"],
+                    "zero_imports": w_info["imports"] == 0,
+                })
+            except (XLError, OSError) as ex:
+                docs_wasm.append({
+                    "name": wp.name,
+                    "zero_imports": False,
+                    "error": str(ex),
+                })
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_ok = sys.version_info >= (3, 10)
+    core_ok = bool(cc_path) and rt_ok
+
+    report: dict[str, Any] = {
+        "ok": core_ok,
+        "version": VERSION,
+        "python": {"version": py_ver, "executable": sys.executable, "ok": py_ok},
+        "compilers": {
+            "cc": cc_path,
+            "gcc": gcc_path,
+            "clang": clang_path,
+            "g++": gpp_path,
+        },
+        "tools": {
+            "clang_wasm32": {"ok": wasm32_ok, "detail": wasm32_detail},
+            "wasm_ld": {"path": wasm_ld_path, "ok": bool(wasm_ld_path)},
+            "wasm_toolchain": {"ok": wasm_tc_ok, "detail": wasm_tc_detail},
+            "node": {"path": node_path, "ok": bool(node_path)},
+            "nvcc": {"path": nvcc_path, "ok": bool(nvcc_path)},
+            "naga": {"path": naga_path, "ok": bool(naga_path)},
+            "lean": {"path": lean_path, "ok": bool(lean_path)},
+        },
+        "runtime": {
+            "dir": str(rt_dir),
+            "count": len(rt_files),
+            "files": rt_files,
+            "ok": rt_ok,
+        },
+        "docs_wasm": docs_wasm,
+    }
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"xlc doctor v{VERSION}")
+        print(f"  [{'ok' if py_ok else 'warn'}] python: {py_ver} ({sys.executable})")
+        for label, path in (("gcc", gcc_path), ("clang", clang_path), ("g++", gpp_path)):
+            print(f"  [{'ok' if path else 'missing'}] {label}: {path or 'not found'}")
+        print(f"  [{'ok' if wasm32_ok else 'missing'}] clang --target=wasm32: {wasm32_detail}")
+        print(f"  [{'ok' if wasm_ld_path else 'missing'}] wasm-ld: {wasm_ld_path or 'not found'}")
+        print(f"  [{'ok' if node_path else 'missing'}] node: {node_path or 'not found'}")
+        print(f"  [{'ok' if nvcc_path else 'missing'}] nvcc: {nvcc_path or 'not found'}")
+        print(f"  [{'ok' if naga_path else 'missing'}] naga: {naga_path or 'not found'}")
+        print(f"  [{'ok' if lean_path else 'missing'}] lean: {lean_path or 'not found'}")
+        print(f"  [{'ok' if rt_ok else 'missing'}] runtime/*.h: {len(rt_files)} header(s) in {rt_dir}")
+        for w in docs_wasm:
+            if w.get("error"):
+                print(f"  [warn] docs/assets/{w['name']}: {w['error']}")
+            else:
+                tag = "ok" if w["zero_imports"] else "warn"
+                simd = "simd128" if w.get("has_simd128") else "no-simd128"
+                print(f"  [{tag}] docs/assets/{w['name']}: {w['bytes']} B, imports={w['imports']}, {simd}")
+        print(f"xlc doctor: {'OK' if core_ok else 'MISSING CORE (C compiler + runtime headers)'}")
+    return 0 if core_ok else 1
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    target = Path(args.dir)
+    if target.exists() and not target.is_dir():
+        raise XLError(f"xlc init: {target} exists and is not a directory")
+    if target.exists() and any(target.iterdir()) and not args.force:
+        raise XLError(f"xlc init: directory {target} is not empty (use --force to overwrite)")
+    raw_name = args.name if args.name else target.resolve().name
+    proj_name = re.sub(r"[\r\n]+", " ", raw_name).strip() or "xl_project"
+    target.mkdir(parents=True, exist_ok=True)
+
+    main_xl = (
+        "// SPDX-License-Identifier: MIT\n"
+        f"// {proj_name} - XL starter project\n"
+        "\n"
+        "@export\n"
+        "@pure\n"
+        "@no_alloc\n"
+        "@no_io\n"
+        "fn saxpy_scalar(a: f32, x: f32, y: f32) -> f32 {\n"
+        "    return a * x + y\n"
+        "}\n"
+        "\n"
+        "@export\n"
+        "@pure\n"
+        "@no_alloc\n"
+        "@no_io\n"
+        "fn saxpy(out: f32[n], x: f32[n], y: f32[n], a: f32, n: usize) -> void {\n"
+        "    for i in 0..n {\n"
+        "        out[i] = saxpy_scalar(a, x[i], y[i])\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "@prop\n"
+        "fn prop_saxpy_scalar_identity(x: f32) -> bool {\n"
+        "    return !(x == x) || saxpy_scalar(1.0, x, 0.0) == x\n"
+        "}\n"
+    )
+    xl_toml = (
+        "[package]\n"
+        f"name = {json.dumps(proj_name)}\n"
+        'version = "0.1.0"\n'
+        'license = "MIT"\n'
+        'entry = "main.xl"\n'
+        "\n"
+        "[build]\n"
+        'target = "c"\n'
+    )
+    readme = (
+        f"# {proj_name}\n"
+        "\n"
+        "Starter [XL](https://bahira.github.io/xeno-lang/) project (MIT license).\n"
+        "\n"
+        "## Quickstart\n"
+        "\n"
+        "```bash\n"
+        "xlc doctor\n"
+        "xlc check main.xl\n"
+        "xlc test main.xl\n"
+        "xlc build main.xl --target python -o dist/py\n"
+        "xlc build main.xl --target cpp -o dist/cpp\n"
+        "xlc build main.xl --target js -o dist/js\n"
+        "```\n"
+    )
+
+    created = []
+    for fname, content in (("main.xl", main_xl), ("xl.toml", xl_toml), ("README.md", readme)):
+        p = target / fname
+        p.write_text(content, encoding="utf-8")
+        created.append(str(p))
+    print(f"xlc init: initialized {proj_name!r} in {target} ({', '.join(created)})")
     return 0
 
 
@@ -306,64 +513,118 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _error_to_dict(ex: XLError) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "line": ex.line,
+        "col": ex.col,
+        "message": ex.msg,
+    }
+    if ex.file:
+        entry["file"] = ex.file
+    return entry
+
+
 def _cmd_check(
     args: argparse.Namespace,
     load_modules: Callable[..., Program],
     sources: dict[str, str],
 ) -> int:
-    inc = _resolve_include_dirs(args.include_dir)
-    parse_errs: list[XLError] = []
-    if "parse_errors" in inspect.signature(load_modules).parameters:
-        prog = load_modules(args.input, sources, include_dirs=inc, parse_errors=parse_errs)
-    else:
-        prog = load_modules(args.input, sources, include_dirs=inc)
-    ck = Checker(prog)
-    type_errs = ck.check_all()
-    errs = sorted(
-        [*parse_errs, *type_errs],
-        key=lambda e: (e.file or "", e.line or 0, e.col or 0),
-    )
-    if errs:
-        for ex in errs:
-            print(_format_exc(ex, sources, always_show_file=True), file=sys.stderr)
+    json_mode = bool(getattr(args, "json", False))
+    try:
+        inc = _resolve_include_dirs(args.include_dir)
+        parse_errs: list[XLError] = []
+        if "parse_errors" in inspect.signature(load_modules).parameters:
+            prog = load_modules(args.input, sources, include_dirs=inc, parse_errors=parse_errs)
+        else:
+            prog = load_modules(args.input, sources, include_dirs=inc)
+        ck = Checker(prog)
+        type_errs = ck.check_all()
+        errs = sorted(
+            [*parse_errs, *type_errs],
+            key=lambda e: (e.file or "", e.line or 0, e.col or 0),
+        )
+        if errs:
+            if json_mode:
+                print(json.dumps({
+                    "ok": False,
+                    "file": args.input,
+                    "version": VERSION,
+                    "exports": [],
+                    "errors": [_error_to_dict(ex) for ex in errs],
+                }, indent=2))
+            else:
+                for ex in errs:
+                    print(_format_exc(ex, sources, always_show_file=True), file=sys.stderr)
+            return 1
+        pub = _read_pubkey_arg(args.cert_pubkey)
+        vcerts = _load_certs(
+            args.cert_json,
+            expected_pubkey=pub,
+            require_signature=args.require_cert_sig,
+        )
+        if args.cert_json or args.facts:
+            validate_program_certs(
+                ck, vcerts,
+                require_if_used=True,
+                expected_pubkey=pub,
+                require_signature=args.require_cert_sig,
+            )
+        if args.facts:
+            _, _, facts_report = generate_with_facts(
+                prog,
+                target="c",
+                certs=vcerts or None,
+                require_certs=True,
+                expected_pubkey=pub,
+                require_signature=args.require_cert_sig,
+                bounds_check=args.bounds_check,
+                source_name=os.path.basename(args.input),
+                compiler_version=VERSION,
+            )
+            facts_report = _enrich_facts(
+                facts_report,
+                input_path=args.input,
+                sources=sources,
+                bounds_check=args.bounds_check,
+                cflags=default_c_flags(),
+                certs=vcerts or None,
+            )
+            with open(args.facts, "w", encoding="utf-8") as ff:
+                json.dump(facts_report, ff, indent=2)
+        if json_mode:
+            exports = [d.name for d in prog.decls if isinstance(d, Fn) and "export" in d.attrs]
+            print(json.dumps({
+                "ok": True,
+                "file": args.input,
+                "version": VERSION,
+                "exports": exports,
+                "errors": [],
+            }, indent=2))
+        else:
+            print(f"xlc check: {args.input}: OK ({len(ck.fns)} functions)")
+        return 0
+    except XLError as ex:
+        if not json_mode:
+            raise
+        print(json.dumps({
+            "ok": False,
+            "file": args.input,
+            "version": VERSION,
+            "exports": [],
+            "errors": [_error_to_dict(ex)],
+        }, indent=2))
         return 1
-    pub = _read_pubkey_arg(args.cert_pubkey)
-    vcerts = _load_certs(
-        args.cert_json,
-        expected_pubkey=pub,
-        require_signature=args.require_cert_sig,
-    )
-    if args.cert_json or args.facts:
-        validate_program_certs(
-            ck, vcerts,
-            require_if_used=True,
-            expected_pubkey=pub,
-            require_signature=args.require_cert_sig,
-        )
-    if args.facts:
-        _, _, facts_report = generate_with_facts(
-            prog,
-            target="c",
-            certs=vcerts or None,
-            require_certs=True,
-            expected_pubkey=pub,
-            require_signature=args.require_cert_sig,
-            bounds_check=args.bounds_check,
-            source_name=os.path.basename(args.input),
-            compiler_version=VERSION,
-        )
-        facts_report = _enrich_facts(
-            facts_report,
-            input_path=args.input,
-            sources=sources,
-            bounds_check=args.bounds_check,
-            cflags=default_c_flags(),
-            certs=vcerts or None,
-        )
-        with open(args.facts, "w", encoding="utf-8") as ff:
-            json.dump(facts_report, ff, indent=2)
-    print(f"xlc check: {args.input}: OK ({len(ck.fns)} functions)")
-    return 0
+    except OSError as ex:
+        if not json_mode:
+            raise
+        print(json.dumps({
+            "ok": False,
+            "file": args.input,
+            "version": VERSION,
+            "exports": [],
+            "errors": [{"line": None, "col": None, "message": str(ex)}],
+        }, indent=2))
+        return 1
 
 
 def _read_pubkey_arg(val: Optional[str]) -> Optional[str]:
@@ -817,6 +1078,16 @@ def main(
             if sub == "info":
                 parsed = ap.parse_args(args_list[1:])
                 return _cmd_info(parsed)
+            if sub == "doctor":
+                ap.add_argument("--json", action="store_true", help="emit machine-readable JSON diagnostics")
+                parsed = ap.parse_args(args_list[1:])
+                return _cmd_doctor(parsed)
+            if sub == "init":
+                ap.add_argument("dir", help="directory to scaffold the new XL project into")
+                ap.add_argument("--name", help="project name (default: directory basename)")
+                ap.add_argument("--force", action="store_true", help="allow scaffolding into a non-empty directory")
+                parsed = ap.parse_args(args_list[1:])
+                return _cmd_init(parsed)
             if sub == "check":
                 ap.add_argument("input")
                 ap.add_argument("-I", "--include-dir", action="append", default=[])
@@ -825,6 +1096,7 @@ def main(
                 ap.add_argument("--cert-json", action="append", default=[])
                 ap.add_argument("--cert-pubkey")
                 ap.add_argument("--require-cert-sig", action="store_true")
+                ap.add_argument("--json", action="store_true", help="emit structured JSON check result")
                 parsed = ap.parse_args(args_list[1:])
                 return _cmd_check(parsed, load_modules, sources)
             if sub == "test":
@@ -844,7 +1116,7 @@ def main(
                 return _cmd_test(parsed, sources)
             if sub == "build":
                 ap.add_argument("input")
-                ap.add_argument("--target", choices=["c", "python", "js"], default="python")
+                ap.add_argument("--target", choices=["c", "cpp", "python", "js"], default="python")
                 ap.add_argument("-o", "--out-dir", required=True)
                 ap.add_argument("-I", "--include-dir", action="append", default=[])
                 ap.add_argument("--bounds-check", action="store_true")

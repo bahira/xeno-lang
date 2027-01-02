@@ -106,7 +106,7 @@ Reusable stdlib modules shipped under `share/xl/lib/`:
 ## `libxl` - the versioned runtime library
 
 `lib/xl.h` (whole API of `runtime/xl_runtime.h`, header-only) plus
-`XL_VERSION_MAJOR/MINOR/PATCH`, `XL_VERSION`, `XL_VERSION_STRING "2.6.1"`,
+`XL_VERSION_MAJOR/MINOR/PATCH`, `XL_VERSION`, `XL_VERSION_STRING "2.7.0"`,
 `xl_version()` and `xl_version_string()`. Static archive: `python lib/build_libxl.py`
 -> `lib/build/libxl.a`.
 
@@ -138,11 +138,21 @@ Built-in primitives adapted clean-room from [`bahira/xeno-algebraic-jewels`](htt
 | `up_signsafe / down_signsafe(x, eta_rel, delta_abs) -> f64` | Sign-safe upper / lower rounding bounds (`f32` in WGSL) | C99, WASM32, CUDA, WGSL |
 | `box_dot_ub / box_abs_lb(q, L, U, dim) -> f64` | Sound upper bound on $\langle q, x\rangle$ and lower bound on $|\langle q, x\rangle|$ over $[L, U]$ | C99, WASM32, CUDA |
 
+## XENO-MIND runtime & receipt APIs (`2.7.0`)
+
+| Surface | API / Schema | Status & notes |
+|---|---|---|
+| `xlc_core.verticals` | `plan_se3_receipt(...)`, `verify_receipt(...)` (`xl.mind.se3.receipt.v1`) | Live since `2.6.1`: canonical sorted-JSON SHA-256 (`receipt_sha256`), optional RFC 8032 Ed25519 signature, `_check_se3_consistency` (mirrors `xl.mind.vertical.receipt.v1` and `xl.mind.score.receipt.v1`) |
+| `xlc_core.verticals` | `optimize_portfolio(..., max_per_sector=M)` | `2.7.0` supports `max_per_sector=1` and exact binary slack-bit cardinality encoding for `max_per_sector > 1` |
+| `runtime/xl_tans11.h` | `xl_tans11_*_with_scratch(...)` | Live in `2.7.0`: zero-malloc caller-owned scratch variants for GPR-only `tANS-11` (`xl_tans11_compress` / `xl_tans11_decompress` remain ABI-compatible) |
+| `xlc_core.mcp_mind` | `xl_mind_check_xl`, `xl-mind://lean-proofs`, `se3_motion_audit` | Live in `2.7.0`: 12th MCP tool, 4th resource, and 3rd prompt (see [`docs/MCP.md`](MCP.md)) |
+
 ## Caveats
 
 - Extracted from the `fn` lines on 2026-12-14, re-audited against `lib/*.xl` on
   2026-12-15, and extended with v2.0.0 Algebraic Jewels, `xlc_core.{facts,propcheck,jit}`,
-  `lib/kan.xl`, `lib/ternlog.xl`, `lib/nn.xl`, and `lib/quant.xl` on 2026-12-28.
+  `lib/kan.xl`, `lib/ternlog.xl`, `lib/nn.xl`, `lib/quant.xl` on 2026-12-28, and
+  XENO-MIND `2.7.0` notes on 2027-01-02.
 - `lib/xpv4.xl` and `lib/xeno.xl` have fixed compile-time shapes: changing
   `D`/`ROWS`/`K`/`N` means editing the constants (the Python bindings do it
   programmatically).

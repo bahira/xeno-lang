@@ -22,7 +22,7 @@ def test_mcp_server_manifest() -> None:
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     assert data["name"] == SERVER_NAME == "xl-mind-mcp"
-    assert data["version"] == SERVER_VERSION == "2.6.1"
+    assert data["version"] == SERVER_VERSION == "2.7.0"
     assert data["protocolVersion"] == PROTOCOL_VERSION == "2025-06-18"
     assert data["package"] == "xl-lang"
     assert data["transport"] == "stdio"
@@ -38,11 +38,11 @@ def test_mcp_server_manifest() -> None:
     expected_prompts = [p["name"] for p in PROMPTS]
 
     assert data["tools"] == expected_tools
-    assert len(data["tools"]) == 11
+    assert len(data["tools"]) == 12
     assert data["resources"] == expected_resources
-    assert len(data["resources"]) == 3
+    assert len(data["resources"]) == 4
     assert data["prompts"] == expected_prompts
-    assert len(data["prompts"]) == 2
+    assert len(data["prompts"]) == 3
 
 
 def test_portfolio_demo_fixture() -> None:
@@ -174,7 +174,7 @@ def test_docs_mcp_covers_tools_and_install() -> None:
     assert doc_path.is_file()
     text = doc_path.read_text(encoding="utf-8")
 
-    assert "xl-lang==2.6.1" in text
+    assert "xl-lang==2.7.0" in text
     assert "smithery.yaml" in text
     assert "xl-mind se3" in text
     assert "Claude Desktop" in text

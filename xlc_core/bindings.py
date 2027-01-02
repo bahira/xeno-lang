@@ -1,4 +1,4 @@
-"""Host bindings generators (.h, zero-dep Python ctypes, zero-dep JS/TS WASM) and `xlc build`."""
+"""Host bindings generators (.h, C++17 .hpp, zero-dep Python ctypes, zero-dep JS/TS WASM) and `xlc build`."""
 from __future__ import annotations
 
 import ctypes
@@ -93,22 +93,52 @@ _TS_SCALAR = {
     "i8": "number",
     "i16": "number",
     "i32": "number",
-    "i64": "bigint | number",
+    "i64": "bigint",
     "u8": "number",
     "u16": "number",
     "u32": "number",
-    "u64": "bigint | number",
+    "u64": "bigint",
     "usize": "number",
     "bool": "boolean",
     "void": "void",
 }
 
+_CPP_KEYWORDS = {
+    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
+    "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t",
+    "class", "compl", "concept", "const", "consteval", "constexpr", "constinit",
+    "const_cast", "continue", "co_await", "co_return", "co_yield", "decltype",
+    "default", "delete", "do", "double", "dynamic_cast", "else", "enum",
+    "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+    "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept",
+    "not", "not_eq", "nullptr", "operator", "or", "or_eq", "private",
+    "protected", "public", "register", "reinterpret_cast", "requires", "return",
+    "short", "signed", "sizeof", "static", "static_assert", "static_cast",
+    "struct", "switch", "template", "this", "thread_local", "throw", "true",
+    "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
+}
 
-def _safe_guard(name: str) -> str:
+
+def _safe_guard(name: str, prefix: str = "XL_HDR", suffix: str = "H") -> str:
     g = re.sub(r"[^A-Za-z0-9_]", "_", name).upper()
     if not g or g[0].isdigit():
         g = "XL_" + g
-    return f"XL_HDR_{g}_H"
+    return f"{prefix}_{g}_{suffix}"
+
+
+def _safe_cpp_ident(name: str) -> str:
+    ident = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not ident or ident[0].isdigit():
+        ident = "xl_" + ident
+    if ident in _CPP_KEYWORDS:
+        ident += "_"
+    return ident
+
+
+def _struct_guard(name: str) -> str:
+    g = re.sub(r"[^A-Za-z0-9_]", "_", name).upper()
+    return f"XL_STRUCT_{g}_DEFINED"
 
 
 def _shared_lib_ext() -> str:
@@ -162,7 +192,11 @@ def emit_c_header(
     if has_struct:
         for d in prog.decls:
             if isinstance(d, StructDecl):
+                sg = _struct_guard(d.name)
+                lines.append(f"#ifndef {sg}")
+                lines.append(f"#define {sg}")
                 lines.extend(cg.gen_struct(d))
+                lines.append(f"#endif /* {sg} */")
                 lines.append("")
     lines.extend([
         "#ifdef __cplusplus",
@@ -171,13 +205,196 @@ def emit_c_header(
         "",
     ])
     for name, params, ret, _fn in _exported_items(prog, ck, cg):
-        sig = ", ".join(cg.param_decl(n, t) for n, t in params) or "void"
+        sig = ", ".join(cg.param_decl(_safe_cpp_ident(n), t, restrict=False) for n, t in params) or "void"
         lines.append(f"{cg.ctype(ret)} xl_{name}({sig});")
     lines.extend([
         "",
         "#ifdef __cplusplus",
         "}",
         "#endif",
+        f"#endif /* {g} */",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _cpp_base_supported(base: str, ck: Checker, seen: Optional[set[str]] = None) -> bool:
+    if base == "str" or base.startswith("view"):
+        return False
+    if base in CTYPE:
+        return True
+    if base in ck.structs:
+        vis = set() if seen is None else seen
+        if base in vis:
+            return True
+        vis.add(base)
+        return all(_cpp_base_supported(ft.base, ck, vis) for ft in ck.structs[base].values())
+    return False
+
+
+def _cpp_type_supported(t: Type, ck: Checker) -> bool:
+    return _cpp_base_supported(t.base, ck)
+
+
+def _cpp_param_decl(cg: Codegen, name: str, t: Type, *, const_ptr: bool = False, span: bool = False) -> str:
+    safe_n = _safe_cpp_ident(name)
+    base_ct = cg.ctype(Type(base=t.base))
+    if t.is_array:
+        qual = f"const {base_ct}" if const_ptr else base_ct
+        if span:
+            return f"std::span<{qual}> {safe_n}"
+        return f"{qual} *{safe_n}"
+    if t.ptr:
+        qual = f"const {base_ct}" if const_ptr else base_ct
+        return f"{qual} *{safe_n}"
+    return f"{base_ct} {safe_n}"
+
+
+def _cpp_call_arg(cg: Codegen, name: str, t: Type, *, const_ptr: bool = False, span: bool = False) -> str:
+    safe_n = _safe_cpp_ident(name)
+    base_ct = cg.ctype(Type(base=t.base))
+    if t.is_array:
+        raw = f"{safe_n}.data()" if span else safe_n
+        if const_ptr:
+            return f"const_cast<{base_ct} *>({raw})"
+        return raw
+    if t.ptr and const_ptr:
+        return f"const_cast<{base_ct} *>({safe_n})"
+    return safe_n
+
+
+def emit_cpp_header(
+    prog: Program,
+    ck: Checker,
+    *,
+    header_name: str = "xl_module.hpp",
+    namespace: str = "xl_module",
+    guard: Optional[str] = None,
+) -> str:
+    """Emit a zero-dependency C++17 header (with C++20 std::span overloads) wrapping XL exports."""
+    cg = Codegen(prog, ck)
+    g = guard or _safe_guard(header_name, prefix="XL_HPP", suffix="HPP")
+    safe_ns = _safe_cpp_ident(namespace)
+    lines = [
+        "/* generated by xlc v2.0 - do not edit */",
+        f"#ifndef {g}",
+        f"#define {g}",
+        "",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "#if __cplusplus >= 202002L",
+        "#include <span>",
+        "#endif",
+        "",
+    ]
+    struct_decls = [d for d in prog.decls if isinstance(d, StructDecl) and _cpp_base_supported(d.name, ck)]
+    for d in struct_decls:
+        sg = _struct_guard(d.name)
+        lines.append(f"#ifndef {sg}")
+        lines.append(f"#define {sg}")
+        lines.extend(cg.gen_struct(d))
+        lines.append(f"#endif /* {sg} */")
+        lines.append("")
+
+    items = _exported_items(prog, ck, cg)
+    wrapped: list[tuple[str, list[tuple[str, Type]], Type, Fn]] = []
+    skipped: list[tuple[str, str]] = []
+    for name, params, ret, fn in items:
+        reason = _wrap_skip_reason(params, ret, "cpp", ck=ck)
+        if reason is not None:
+            skipped.append((name, reason))
+        else:
+            wrapped.append((name, params, ret, fn))
+
+    lines.append('extern "C" {')
+    for name, params, ret, _fn in wrapped:
+        sig = ", ".join(cg.param_decl(_safe_cpp_ident(n), t, restrict=False) for n, t in params) or "void"
+        lines.append(f"{cg.ctype(ret)} xl_{name}({sig});")
+    for name, reason in skipped:
+        lines.append(f"/* skipped export: {name} ({reason}) */")
+    lines.extend([
+        "} /* extern \"C\" */",
+        "",
+        f"namespace xl::{safe_ns} {{",
+        "",
+    ])
+
+    for name, params, ret, fn in wrapped:
+        cpp_name = _safe_cpp_ident(name)
+        ret_ct = cg.ctype(ret)
+        written = _written_array_params(fn, params)
+        # C++17 pointer/size overload (const-correct for read-only array params)
+        ptr_sig = ", ".join(
+            _cpp_param_decl(cg, pn, pt, const_ptr=(pt.is_array and pn not in written), span=False)
+            for pn, pt in params
+        )
+        ptr_args = ", ".join(
+            _cpp_call_arg(cg, pn, pt, const_ptr=(pt.is_array and pn not in written), span=False)
+            for pn, pt in params
+        )
+        call_stmt = f"::xl_{name}({ptr_args});" if ret.base == "void" else f"return ::xl_{name}({ptr_args});"
+        lines.append(f"inline {ret_ct} {cpp_name}({ptr_sig}) noexcept {{")
+        lines.append(f"    {call_stmt}")
+        lines.append("}")
+
+        arr_params = [(pn, pt) for pn, pt in params if pt.is_array]
+        if arr_params:
+            lines.append("#if __cplusplus >= 202002L")
+            span_sig = ", ".join(
+                _cpp_param_decl(cg, pn, pt, const_ptr=(pt.is_array and pn not in written), span=pt.is_array)
+                for pn, pt in params
+            )
+            span_args = ", ".join(
+                _cpp_call_arg(cg, pn, pt, const_ptr=(pt.is_array and pn not in written), span=pt.is_array)
+                for pn, pt in params
+            )
+            span_call = f"::xl_{name}({span_args});" if ret.base == "void" else f"return ::xl_{name}({span_args});"
+            lines.append(f"inline {ret_ct} {cpp_name}({span_sig}) noexcept {{")
+            lines.append(f"    {span_call}")
+            lines.append("}")
+
+            # When every dynamic dim param maps to a 1D array, also offer an inferred-size span overload.
+            dim_map = _find_dim_params(params)
+            if dim_map:
+                arr_by_name = dict(arr_params)
+                inferred_from: dict[str, str] = {}
+                for dp, refs in dim_map.items():
+                    for arr_n, axis in refs:
+                        arr_t = arr_by_name[arr_n]
+                        if len(arr_t.dims) == 1 and axis == 0:
+                            inferred_from[dp] = arr_n
+                            break
+                if len(inferred_from) == len(dim_map):
+                    inf_params = [(pn, pt) for pn, pt in params if pn not in inferred_from]
+                    inf_sig = ", ".join(
+                        _cpp_param_decl(cg, pn, pt, const_ptr=(pt.is_array and pn not in written), span=pt.is_array)
+                        for pn, pt in inf_params
+                    )
+                    inf_args_list: list[str] = []
+                    for pn, pt in params:
+                        if pn in inferred_from:
+                            dim_ct = cg.ctype(pt)
+                            src_arr = _safe_cpp_ident(inferred_from[pn])
+                            inf_args_list.append(f"static_cast<{dim_ct}>({src_arr}.size())")
+                        else:
+                            inf_args_list.append(
+                                _cpp_call_arg(cg, pn, pt, const_ptr=(pt.is_array and pn not in written), span=pt.is_array)
+                            )
+                    inf_args = ", ".join(inf_args_list)
+                    inf_call = f"::xl_{name}({inf_args});" if ret.base == "void" else f"return ::xl_{name}({inf_args});"
+                    lines.append(f"inline {ret_ct} {cpp_name}({inf_sig}) noexcept {{")
+                    lines.append(f"    {inf_call}")
+                    lines.append("}")
+            lines.append("#endif /* __cplusplus >= 202002L */")
+        lines.append("")
+
+    for name, reason in skipped:
+        lines.append(f"// skipped export: {name} ({reason})")
+    lines.extend([
+        f"}} // namespace xl::{safe_ns}",
+        "",
         f"#endif /* {g} */",
         "",
     ])
@@ -206,7 +423,13 @@ def _py_ctype_for_type(t: Type) -> str:
     return _PY_CTYPE.get(t.base, "ctypes.c_void_p")
 
 
-def _wrap_skip_reason(params: list[tuple[str, Type]], ret: Type, target: str) -> Optional[str]:
+def _wrap_skip_reason(
+    params: list[tuple[str, Type]],
+    ret: Type,
+    target: str,
+    *,
+    ck: Optional[Checker] = None,
+) -> Optional[str]:
     if target == "python":
         for pn, t in params:
             if t.base == "str" or t.base.startswith("view"):
@@ -214,6 +437,15 @@ def _wrap_skip_reason(params: list[tuple[str, Type]], ret: Type, target: str) ->
             if t.base not in _PY_CTYPE and not t.ptr:
                 return f"unsupported parameter {pn}: {t}"
         if ret.is_array or ret.ptr or (ret.base != "void" and ret.base not in _PY_CTYPE):
+            return f"unsupported return type: {ret}"
+        return None
+    if target == "cpp":
+        if ck is None:
+            return None
+        for pn, t in params:
+            if not _cpp_type_supported(t, ck):
+                return f"unsupported parameter {pn}: {t}"
+        if ret.is_array or not _cpp_type_supported(ret, ck):
             return f"unsupported return type: {ret}"
         return None
     if target == "js":
@@ -233,7 +465,7 @@ def _wrap_skip_reason(params: list[tuple[str, Type]], ret: Type, target: str) ->
 def _skipped_exports(prog: Program, ck: Checker, cg: Codegen, target: str) -> list[dict[str, str]]:
     skipped: list[dict[str, str]] = []
     for name, params, ret, _fn in _exported_items(prog, ck, cg):
-        reason = _wrap_skip_reason(params, ret, target)
+        reason = _wrap_skip_reason(params, ret, target, ck=ck)
         if reason is not None:
             skipped.append({"name": name, "reason": reason})
     return skipped
@@ -567,6 +799,74 @@ def _can_wrap_js(params: list[tuple[str, Type]], ret: Type) -> bool:
     return _wrap_skip_reason(params, ret, "js") is None
 
 
+def emit_ts_declarations(
+    prog: Program,
+    ck: Checker,
+    *,
+    module_name: str = "xl_module",
+    cg: Optional[WasmCodegen] = None,
+) -> str:
+    """Emit TypeScript declarations (.d.ts) for a compiled XL WASM module."""
+    if cg is None:
+        cg = WasmCodegen(prog, ck)
+    items = _exported_items(prog, ck, cg)
+    dts = [
+        f"// TypeScript declarations for {module_name} (generated by xlc v2.0).",
+        "export interface LoadOptions {",
+        "  source?: string | URL | Uint8Array | ArrayBuffer;",
+        "}",
+        "export interface XlModule {",
+        "  readonly instance: WebAssembly.Instance;",
+        "  readonly exports: WebAssembly.Exports;",
+        "  readonly memory: WebAssembly.Memory;",
+        "  alloc<T extends ArrayBufferView>(TA: { new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): T; readonly BYTES_PER_ELEMENT: number }, n: number): number;",
+        "  reset(): void;",
+        "  view<T extends ArrayBufferView>(TA: { new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): T }, ptr: number, n: number): T;",
+    ]
+    for name, params, ret, _fn in items:
+        reason = _wrap_skip_reason(params, ret, "js")
+        if reason is not None:
+            dts.append(f"  // skipped export: {name} ({reason})")
+            continue
+        dim_map = _find_dim_params(params)
+        ts_sig: list[str] = []
+        staged_tas: list[str] = []
+        for pn, pt in params:
+            if pn in dim_map:
+                ts_sig.append(f"{pn}?: number")
+            elif pt.is_array:
+                ta, _ = _JS_TYPED_ARRAY[pt.base]
+                staged_tas.append(ta)
+                if pt.base in ("i64", "u64"):
+                    elem_arr = "(bigint | number)[]" if len(pt.dims) == 1 else "(bigint | number)[] | (bigint | number)[][]"
+                else:
+                    elem_arr = "number[]" if len(pt.dims) == 1 else "number[] | number[][]"
+                ts_sig.append(f"{pn}?: {ta} | {elem_arr} | null")
+            else:
+                ts_sig.append(f"{pn}: {_TS_SCALAR[pt.base]}")
+        ta_types = list(dict.fromkeys(staged_tas))
+        ta_union = " | ".join(ta_types)
+        if ret.base == "void":
+            if not staged_tas:
+                dts_ret = "void"
+            elif len(staged_tas) == 1:
+                dts_ret = f"{staged_tas[0]} | undefined"
+            else:
+                dts_ret = f"{ta_union} | ({ta_union})[] | undefined"
+        else:
+            sr = _TS_SCALAR[ret.base]
+            dts_ret = sr if not staged_tas else f"{sr} | [{sr}, ...({ta_union})[]]"
+        dts.append(f"  {name}({', '.join(ts_sig)}): {dts_ret};")
+    dts.extend([
+        "}",
+        "export type XLModule = XlModule;",
+        "export function loadModule(options?: LoadOptions): Promise<XlModule>;",
+        "export function loadModule(source?: string | URL | Uint8Array | ArrayBuffer): Promise<XlModule>;",
+        "",
+    ])
+    return "\n".join(dts)
+
+
 def emit_js_wrapper(
     prog: Program,
     ck: Checker,
@@ -650,6 +950,9 @@ def emit_js_wrapper(
         "}",
         "",
         "export async function loadModule(source = DEFAULT_WASM) {",
+        "  if (source != null && typeof source === 'object' && !(source instanceof Uint8Array) && !(source instanceof ArrayBuffer) && !(source instanceof URL)) {",
+        "    source = source.source ?? DEFAULT_WASM;",
+        "  }",
         "  let bytes;",
         "  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {",
         "    bytes = source;",
@@ -736,16 +1039,6 @@ def emit_js_wrapper(
         "    reset,",
         "    view,",
     ]
-    dts = [
-        f"// TypeScript declarations for {module_name} (generated by xlc v2.0).",
-        "export interface XLModule {",
-        "  readonly instance: WebAssembly.Instance;",
-        "  readonly exports: WebAssembly.Exports;",
-        "  readonly memory: WebAssembly.Memory;",
-        "  alloc<T extends ArrayBufferView>(TA: { new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): T; readonly BYTES_PER_ELEMENT: number }, n: number): number;",
-        "  reset(): void;",
-        "  view<T extends ArrayBufferView>(TA: { new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): T }, ptr: number, n: number): T;",
-    ]
     for name, params, ret, fn in items:
         if not _can_wrap_js(params, ret):
             continue
@@ -753,22 +1046,13 @@ def emit_js_wrapper(
         written_params = _written_array_params(fn, params)
         arr_params = [(pn, pt) for pn, pt in params if pt.is_array]
         js_sig: list[str] = []
-        ts_sig: list[str] = []
         for pn, pt in params:
             if pn in dim_map:
                 js_sig.append(f"{pn} = undefined")
-                ts_sig.append(f"{pn}?: number")
             elif pt.is_array:
-                ta, _ = _JS_TYPED_ARRAY[pt.base]
                 js_sig.append(f"{pn} = null")
-                if pt.base in ("i64", "u64"):
-                    elem_arr = "(bigint | number)[]" if len(pt.dims) == 1 else "(bigint | number)[] | (bigint | number)[][]"
-                else:
-                    elem_arr = "number[]" if len(pt.dims) == 1 else "number[] | number[][]"
-                ts_sig.append(f"{pn}?: {ta} | {elem_arr} | null")
             else:
                 js_sig.append(pn)
-                ts_sig.append(f"{pn}: {_TS_SCALAR[pt.base]}")
         mjs.append(f"    {name}({', '.join(js_sig)}) {{")
         for pn, _pt in arr_params:
             mjs.append(f"      const _in_{pn} = _snap({pn});")
@@ -839,36 +1123,21 @@ def emit_js_wrapper(
                 mjs.append(f"      if (_s_{pn}.alloc) _allocs.push(_o_{pn});")
             else:
                 mjs.append(f"      if (_s_{pn}.alloc) _allocs.push(_readback({ta}, _s_{pn}.ptr, _s_{pn}.n, null));")
-        ta_types = list(dict.fromkeys(ta for _, ta in staged))
-        ta_union = " | ".join(ta_types)
         if ret.base == "void":
             mjs.append("      if (_allocs.length === 1) return _allocs[0];")
             mjs.append("      if (_allocs.length > 1) return _allocs;")
             mjs.append("      return undefined;")
-            if not staged:
-                dts_ret = "void"
-            elif len(staged) == 1:
-                dts_ret = f"{staged[0][1]} | undefined"
-            else:
-                dts_ret = f"{ta_union} | ({ta_union})[] | undefined"
         else:
             mjs.append(f"      if (_allocs.length > 0) return [{_ret_expr(ret)}, ..._allocs];")
             mjs.append(f"      return {_ret_expr(ret)};")
-            sr = _TS_SCALAR[ret.base]
-            dts_ret = sr if not staged else f"{sr} | [{sr}, ...({ta_union})[]]"
         mjs.append("    },")
-        dts.append(f"  {name}({', '.join(ts_sig)}): {dts_ret};")
     mjs.extend([
         "  };",
         "}",
         "",
     ])
-    dts.extend([
-        "}",
-        "export function loadModule(source?: string | URL | Uint8Array | ArrayBuffer): Promise<XLModule>;",
-        "",
-    ])
-    return "\n".join(mjs), "\n".join(dts)
+    dts_code = emit_ts_declarations(prog, ck, module_name=module_name, cg=cg)
+    return "\n".join(mjs), dts_code
 
 
 def _ret_expr(ret: Type) -> str:
@@ -882,6 +1151,27 @@ def _detect_cc(preferred: Optional[str] = None) -> str:
         if cand and shutil.which(cand):
             return cand
     raise XLError("no C compiler found (tried clang, gcc, cc)")
+
+
+def _compile_shared_lib(
+    c_path: Path,
+    so_path: Path,
+    *,
+    cc: Optional[str] = None,
+    cflags: Optional[list[str]] = None,
+) -> None:
+    compiler = _detect_cc(cc)
+    rt_dir = find_runtime_dir()
+    flags = list(cflags) if cflags is not None else default_c_flags()
+    cmd = [compiler, *flags]
+    if os.name != "nt":
+        cmd.append("-fPIC")
+    cmd.extend(["-shared", f"-I{rt_dir}", str(c_path), "-o", str(so_path)])
+    if os.name != "nt":
+        cmd.append("-lm")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise XLError(f"failed to build shared library:\n{r.stderr}")
 
 
 def build_artifacts(
@@ -899,7 +1189,7 @@ def build_artifacts(
     cc: Optional[str] = None,
     cflags: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Build C/header, zero-dep Python ctypes package, or zero-import JS/TS WASM package."""
+    """Build C/header, C++17 header + shared lib, zero-dep Python ctypes, or zero-import JS/TS WASM."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stem = Path(input_path).stem
@@ -928,6 +1218,39 @@ def build_artifacts(
         m_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
         return {"target": "c", "files": [str(c_path), str(h_path), str(m_path)], "manifest": man}
 
+    if target == "cpp":
+        cg = Codegen(prog, ck, bounds_check=bounds_check, line_directives=line_directives)
+        cg.certs = verified
+        c_code = cg.generate()
+        h_code = emit_c_header(prog, ck, header_name=f"{safe_stem}.h", include_runtime=False)
+        hpp_code = emit_cpp_header(
+            prog, ck, header_name=f"{safe_stem}.hpp", namespace=safe_stem
+        )
+        man = manifest_entries(prog, ck, cg, target="c", certs=verified)
+        ext = _shared_lib_ext()
+        lib_name = f"lib{safe_stem}{ext}"
+        c_path = out / f"{safe_stem}.c"
+        h_path = out / f"{safe_stem}.h"
+        hpp_path = out / f"{safe_stem}.hpp"
+        so_path = out / lib_name
+        m_path = out / f"{safe_stem}_manifest.json"
+        c_path.write_text(c_code, encoding="utf-8")
+        h_path.write_text(h_code, encoding="utf-8")
+        _compile_shared_lib(c_path, so_path, cc=cc, cflags=cflags)
+        skipped = _skipped_exports(prog, ck, cg, "cpp")
+        hpp_path.write_text(hpp_code, encoding="utf-8")
+        m_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
+        return {
+            "target": "cpp",
+            "files": [str(c_path), str(h_path), str(so_path), str(hpp_path), str(m_path)],
+            "lib": str(so_path),
+            "header": str(hpp_path),
+            "c_header": str(h_path),
+            "wrapper": str(hpp_path),
+            "skipped_exports": skipped,
+            "manifest": man,
+        }
+
     if target == "python":
         cg = Codegen(prog, ck, bounds_check=bounds_check, line_directives=line_directives)
         cg.certs = verified
@@ -943,18 +1266,7 @@ def build_artifacts(
         m_path = out / f"{safe_stem}_manifest.json"
         c_path.write_text(c_code, encoding="utf-8")
         h_path.write_text(h_code, encoding="utf-8")
-        compiler = _detect_cc(cc)
-        rt_dir = find_runtime_dir()
-        flags = list(cflags) if cflags is not None else default_c_flags()
-        cmd = [compiler, *flags]
-        if os.name != "nt":
-            cmd.append("-fPIC")
-        cmd.extend(["-shared", f"-I{rt_dir}", str(c_path), "-o", str(so_path)])
-        if os.name != "nt":
-            cmd.append("-lm")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise XLError(f"failed to build shared library:\n{r.stderr}")
+        _compile_shared_lib(c_path, so_path, cc=cc, cflags=cflags)
         py_code = emit_python_wrapper(prog, ck, lib_name=lib_name, module_name=safe_stem)
         skipped = _skipped_exports(prog, ck, cg, "python")
         py_path.write_text(py_code, encoding="utf-8")
@@ -1013,7 +1325,7 @@ def build_artifacts(
             "manifest": man,
         }
 
-    raise XLError(f"unsupported build target: {target!r} (expected c, python, or js)")
+    raise XLError(f"unsupported build target: {target!r} (expected c, cpp, python, or js)")
 
 
 def run_xl_program(

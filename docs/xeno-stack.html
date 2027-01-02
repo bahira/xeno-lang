@@ -316,7 +316,7 @@
           <path d="M13.6 7.2V16.8H18.2" stroke="var(--signal)" stroke-width="1.9" stroke-linecap="square"></path>
         </svg>
         <span>XENO Stack</span>
-        <span class="brand-ver">v2.6.1</span>
+        <span class="brand-ver">v2.7.0</span>
       </a>
       <nav class="nav-links" aria-label="Primary navigation">
         <a href="index.html">Overview</a>
@@ -369,7 +369,7 @@
           <tbody>
             <tr><td>Compile a small AI-native language to C99 / WASM32</td><td><a href="https://github.com/bahira/xeno-lang">xeno-lang</a></td><td><code>pip install xl-lang</code> then <code>xlc --version</code></td></tr>
             <tr><td>Call exact QUBO, PoT v2 &amp; Ed25519 tools from an AI agent</td><td><a href="https://github.com/bahira/xeno-lang/blob/main/docs/MCP.md">xl-mind-mcp</a></td><td><code>xl-mind-mcp --self-test</code> (stdio MCP <code>2025-06-18</code>)</td></tr>
-            <tr><td>Inspect machine-checked core proofs (0 sorry, 0 Mathlib)</td><td><a href="https://github.com/bahira/xeno-lang/blob/main/proofs/XenoMind.lean">XenoMind.lean</a></td><td><code>lean proofs/XenoMind.lean</code> (97 theorems)</td></tr>
+            <tr><td>Inspect machine-checked core proofs (0 sorry, 0 Mathlib)</td><td><a href="https://github.com/bahira/xeno-lang/blob/main/proofs/XenoMind.lean">XenoMind.lean</a></td><td><code>lean proofs/XenoMind.lean</code> (111 theorems)</td></tr>
             <tr><td>Compress BF16 weights losslessly from Python</td><td><a href="https://github.com/bahira/xenocodec">xenocodec</a></td><td><code>pip install xenocodec</code>, <code>import xeno_py</code></td></tr>
             <tr><td>Read <code>.xeno</code> files unchanged from any app</td><td><a href="https://github.com/bahira/xeno-osfs">xeno-osfs</a></td><td>repo (Linux <code>LD_PRELOAD</code> / Windows IAT)</td></tr>
             <tr><td>Decode <code>.xnt</code> on the GPU</td><td><a href="https://github.com/bahira/xnt-gpu">xnt-gpu</a></td><td>repo (CUDA, <code>sm_75</code>)</td></tr>
@@ -385,8 +385,8 @@
     <section>
       <h2>Start here</h2>
       <pre><code>pip install xl-lang
-xlc --version                          # xlc 2.6.1
-xl-mind-mcp --self-test                # stdio MCP 2025-06-18 (11 tools)
+xlc --version                          # xlc 2.7.0
+xl-mind-mcp --self-test                # stdio MCP 2025-06-18 (12 tools)
 python examples/build.py train_mlp     # a real training loop: loss 4.61 -&gt; 1.55
 python examples/build.py xeno_demo     # the codec, 9 bits/weight
 python examples/build.py xpv4_demo     # top-k with 15 of 16 pages pruned</code></pre>

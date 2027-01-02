@@ -1,6 +1,6 @@
 {
   "name": "xl-mind-mcp",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",
@@ -22,15 +22,18 @@
     "xl_mind_tans_cycle_check",
     "xl_mind_lie_rollout",
     "xl_mind_pot_verify",
-    "xl_mind_plan_se3"
+    "xl_mind_plan_se3",
+    "xl_mind_check_xl"
   ],
   "resources": [
     "xl-mind://info",
     "xl-mind://doctor",
-    "xl-mind://headers"
+    "xl-mind://headers",
+    "xl-mind://lean-proofs"
   ],
   "prompts": [
     "neuro_symbolic_qubo_audit",
-    "verifiable_edge_scorer"
+    "verifiable_edge_scorer",
+    "se3_motion_audit"
   ]
 }

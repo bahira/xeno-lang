@@ -17,12 +17,16 @@ import markdown
 DOCS = pathlib.Path(__file__).resolve().parent
 OUT = DOCS / "_site"
 
+SITE_URL = "https://bahira.github.io/xeno-lang/"
+
 # (source file, nav title)
 PAGES = [
     ("LANGUAGE.md", "Language reference"),
-    ("CLI.md", "CLI reference (v2.0)"),
+    ("CLI.md", "CLI reference"),
     ("API.md", "Library & runtime API"),
     ("LSP.md", "Editor support (LSP)"),
+    ("MCP.md", "MCP Server (xl-mind-mcp)"),
+    ("XENO_MIND.md", "XENO-MIND v3"),
     ("VERIFIED.md", "Verified results"),
     ("INFERENCE.md", "Tiny GPT inference"),
     ("HF_TINY1M.md", "Hugging Face tiny1m"),
@@ -83,6 +87,24 @@ def page(title: str, body: str, current: str) -> str:
 """
 
 
+def build_sitemap(filenames: list[str], base_url: str = SITE_URL) -> str:
+    base = base_url if base_url.endswith("/") else base_url + "/"
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ]
+    for name in filenames:
+        loc = html.escape(base + name.lstrip("/"))
+        lines.append(f"  <url><loc>{loc}</loc></url>")
+    lines.append("</urlset>")
+    return "\n".join(lines) + "\n"
+
+
+def build_robots(base_url: str = SITE_URL) -> str:
+    base = base_url if base_url.endswith("/") else base_url + "/"
+    return f"User-agent: *\nAllow: /\nSitemap: {base}sitemap.xml\n"
+
+
 def main() -> None:
     if OUT.exists():
         shutil.rmtree(OUT)
@@ -91,18 +113,20 @@ def main() -> None:
     readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
     (OUT / "index.html").write_text(page("Overview", md.convert(readme), "index.md"),
                                    encoding="utf-8")
-    rendered = 1
+    rendered_files = ["index.html"]
     for src, title in PAGES:
         path = DOCS / src
         if not path.exists():
             continue
         md.reset()
         body = md.convert(path.read_text(encoding="utf-8"))
-        out = OUT / (src[:-3] + ".html")
-        out.write_text(page(title, body, src), encoding="utf-8")
-        rendered += 1
+        out_name = src[:-3] + ".html"
+        (OUT / out_name).write_text(page(title, body, src), encoding="utf-8")
+        rendered_files.append(out_name)
     shutil.copy(DOCS / "dashboard.svg", OUT / "dashboard.svg")
-    print(f"docs site -> {OUT} ({rendered} pages)")
+    (OUT / "sitemap.xml").write_text(build_sitemap(rendered_files), encoding="utf-8")
+    (OUT / "robots.txt").write_text(build_robots(), encoding="utf-8")
+    print(f"docs site -> {OUT} ({len(rendered_files)} pages)")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ Sections:
      (mirroring `runtime/xl_lie_so3.h`)
   4. `Proof-of-Thought v2` `F_{2^61-1}` Freivalds Bilinear Completeness
   5. `SE(3)` Rigid-Body Group & Isometric Action
+  6. `XPv4` AABB Exact Pruning & `Q8H` Walsh-Hadamard Orthogonality
 -/
 
 namespace XenoMind
@@ -1172,6 +1173,212 @@ theorem se3_act_preserves_dist_sq (g : SE3) (hR : IsOrthogonal3 g.R) (p q : Vec3
     normSq3 (vec3Sub (se3Act g p) (se3Act g q)) = normSq3 (vec3Sub p q) := by
   simp only [se3Act]
   rw [vec3_sub_add_cancel_right, ← apply3_sub, ortho3_preserves_normSq3 g.R hR]
+
+/-! ## Section 6: XPv4 AABB Exact Pruning & Q8H Walsh-Hadamard Orthogonality -/
+
+/-! ### 6A. XPv4 Axis-Aligned Bounding Box (AABB) Exact Pruning -/
+
+/-- Query coordinate `q` paired with an axis-aligned interval `[lo, hi]`. -/
+structure BoxCoord where
+  q : Int
+  lo : Int
+  hi : Int
+
+/-- Exact single-coordinate AABB upper bound for `q * x` over `x ∈ [lo, hi]`. -/
+def boxTermMax (q lo hi : Int) : Int :=
+  if 0 ≤ q then q * hi else q * lo
+
+/-- Axis-aligned box dot-product upper bound (depends only on `q` and `[lo, hi]`). -/
+def boxDotUpper : List BoxCoord → Int
+  | [] => 0
+  | c :: cs => boxTermMax c.q c.lo c.hi + boxDotUpper cs
+
+/-- Dot product between query coordinates stored in `box` and a point `xs`. -/
+def boxDot : List BoxCoord → List Int → Int
+  | [], [] => 0
+  | c :: cs, x :: xs => c.q * x + boxDot cs xs
+  | _, _ => 0
+
+/-- Membership of a point `xs` inside an axis-aligned bounding box `box`. -/
+def InBox : List BoxCoord → List Int → Prop
+  | [], [] => True
+  | c :: cs, x :: xs => (c.lo ≤ x ∧ x ≤ c.hi) ∧ InBox cs xs
+  | _, _ => False
+
+/-- Singleton box predicate: every interval collapses to `[x_i, x_i]`. -/
+def IsSingletonBox : List BoxCoord → List Int → Prop
+  | [], [] => True
+  | c :: cs, x :: xs => (c.lo = x ∧ c.hi = x) ∧ IsSingletonBox cs xs
+  | _, _ => False
+
+/-- Single-coordinate AABB admissibility: `lo ≤ x ≤ hi → q * x ≤ boxTermMax q lo hi`. -/
+theorem box_term_admissible (q lo hi x : Int) (hlo : lo ≤ x) (hhi : x ≤ hi) :
+    q * x ≤ boxTermMax q lo hi := by
+  unfold boxTermMax
+  split
+  · rename_i hq
+    exact Int.mul_le_mul_of_nonneg_left hhi hq
+  · rename_i hq
+    have hnq : 0 ≤ -q := by omega
+    have hneg_le : -x ≤ -lo := by omega
+    have hmul : (-q) * (-x) ≤ (-q) * (-lo) :=
+      Int.mul_le_mul_of_nonneg_left hneg_le hnq
+    simpa [Int.neg_mul_neg] using hmul
+
+/-- Single-coordinate exactness on a degenerate interval `[x, x]`. -/
+private theorem box_term_singleton (q x : Int) : boxTermMax q x x = q * x := by
+  unfold boxTermMax
+  split <;> rfl
+
+/-- Full-box AABB admissibility: every point in the box satisfies `boxDot ≤ boxDotUpper`. -/
+theorem box_dot_upper_admissible : ∀ (box : List BoxCoord) (xs : List Int),
+    InBox box xs → boxDot box xs ≤ boxDotUpper box
+  | [], [], _ => by simp [boxDot, boxDotUpper]
+  | c :: cs, x :: xs, ⟨⟨hlo, hhi⟩, hrest⟩ => by
+    simp only [boxDot, boxDotUpper]
+    have hhead := box_term_admissible c.q c.lo c.hi x hlo hhi
+    have htail := box_dot_upper_admissible cs xs hrest
+    omega
+  | [], _ :: _, h => False.elim h
+  | _ :: _, [], h => False.elim h
+
+/-- XPv4 AABB pruning soundness: zero false prunes when upper bound `< threshold`. -/
+theorem xpv4_aabb_prune_sound
+    (box : List BoxCoord) (xs : List Int) (threshold : Int)
+    (hin : InBox box xs)
+    (hprune : boxDotUpper box < threshold) :
+    boxDot box xs < threshold := by
+  have hadm := box_dot_upper_admissible box xs hin
+  omega
+
+/-- XPv4 margin pruning soundness with nonnegative rounding slack `slack`. -/
+theorem xpv4_margin_prune_sound
+    (box : List BoxCoord) (xs : List Int) (leaderScore margin slack : Int)
+    (hslack : 0 ≤ slack)
+    (hin : InBox box xs)
+    (hprune : boxDotUpper box + slack < leaderScore - margin) :
+    boxDot box xs + margin < leaderScore := by
+  have hadm := box_dot_upper_admissible box xs hin
+  omega
+
+/-- Exactness on singleton boxes: zero relaxation gap when every interval is `[x_i, x_i]`. -/
+theorem box_dot_singleton_eq : ∀ (box : List BoxCoord) (xs : List Int),
+    IsSingletonBox box xs → boxDotUpper box = boxDot box xs
+  | [], [], _ => by simp [boxDot, boxDotUpper]
+  | c :: cs, x :: xs, ⟨⟨hlo, hhi⟩, hrest⟩ => by
+    simp only [boxDot, boxDotUpper]
+    rw [hlo, hhi, box_term_singleton, box_dot_singleton_eq cs xs hrest]
+  | [], _ :: _, h => False.elim h
+  | _ :: _, [], h => False.elim h
+
+/-! ### 6B. Q8H Walsh-Hadamard Orthogonality -/
+
+abbrev Vec2 := Int × Int
+abbrev Vec4 := Int × Int × Int × Int
+
+def scale2 (k : Int) (v : Vec2) : Vec2 :=
+  (k * v.1, k * v.2)
+
+def scale4 (k : Int) (v : Vec4) : Vec4 :=
+  (k * v.1, k * v.2.1, k * v.2.2.1, k * v.2.2.2)
+
+def vec4Add (u v : Vec4) : Vec4 :=
+  (u.1 + v.1, u.2.1 + v.2.1, u.2.2.1 + v.2.2.1, u.2.2.2 + v.2.2.2)
+
+def dot2 (u v : Vec2) : Int :=
+  u.1 * v.1 + u.2 * v.2
+
+def normSq2 (v : Vec2) : Int :=
+  dot2 v v
+
+def dot4 (u v : Vec4) : Int :=
+  u.1 * v.1 + u.2.1 * v.2.1 + u.2.2.1 * v.2.2.1 + u.2.2.2 * v.2.2.2
+
+def normSq4 (v : Vec4) : Int :=
+  dot4 v v
+
+/-- Unnormalized 2-point Walsh-Hadamard butterfly `H₂ (a, b) = (a + b, a - b)`. -/
+def fwht2 (v : Vec2) : Vec2 :=
+  (v.1 + v.2, v.1 - v.2)
+
+/-- Unnormalized 4-point Fast Walsh-Hadamard transform `H₄ = H₂ ⊗ H₂`. -/
+def fwht4 (v : Vec4) : Vec4 :=
+  let s0 := fwht2 (v.1, v.2.1)
+  let s1 := fwht2 (v.2.2.1, v.2.2.2)
+  let t0 := fwht2 (s0.1, s1.1)
+  let t1 := fwht2 (s0.2, s1.2)
+  (t0.1, t1.1, t0.2, t1.2)
+
+/-- `H₂` scaled involution: `H₂ (H₂ v) = 2 v`. -/
+theorem fwht2_involution (v : Vec2) : fwht2 (fwht2 v) = scale2 2 v := by
+  rcases v with ⟨a, b⟩
+  simp only [fwht2, scale2, Prod.mk.injEq]
+  exact ⟨by omega, by omega⟩
+
+/-- `H₄` scaled involution: `H₄ (H₄ v) = 4 v`. -/
+theorem fwht4_involution (v : Vec4) : fwht4 (fwht4 v) = scale4 4 v := by
+  rcases v with ⟨a, b, c, d⟩
+  simp only [fwht4, fwht2, scale4, Prod.mk.injEq]
+  exact ⟨by omega, by omega, by omega, by omega⟩
+
+/-- `H₂` scaled inner-product preservation: `⟨H₂ u, H₂ v⟩ = 2 ⟨u, v⟩`. -/
+theorem fwht2_dot_scaled (u v : Vec2) :
+    dot2 (fwht2 u) (fwht2 v) = 2 * dot2 u v := by
+  rcases u with ⟨u0, u1⟩
+  rcases v with ⟨v0, v1⟩
+  simp only [dot2, fwht2, Int.add_mul, Int.mul_add, Int.sub_mul, Int.mul_sub]
+  have h2 : ∀ x : Int, 2 * x = x + x := fun x => by
+    rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul, Int.one_mul]
+  rw [h2, h2]
+  omega
+
+/-- `H₄` scaled inner-product preservation: `⟨H₄ u, H₄ v⟩ = 4 ⟨u, v⟩`. -/
+theorem fwht4_dot_scaled (u v : Vec4) :
+    dot4 (fwht4 u) (fwht4 v) = 4 * dot4 u v := by
+  rcases u with ⟨u0, u1, u2, u3⟩
+  rcases v with ⟨v0, v1, v2, v3⟩
+  have hpair :
+      dot4 (fwht4 (u0, u1, u2, u3)) (fwht4 (v0, v1, v2, v3)) =
+        dot2 (fwht2 (u0 + u1, u2 + u3)) (fwht2 (v0 + v1, v2 + v3)) +
+        dot2 (fwht2 (u0 - u1, u2 - u3)) (fwht2 (v0 - v1, v2 - v3)) := by
+    simp only [fwht4, fwht2, dot4, dot2]
+    omega
+  rw [hpair, fwht2_dot_scaled, fwht2_dot_scaled]
+  simp only [dot2]
+  have hre :
+      2 * ((u0 + u1) * (v0 + v1) + (u2 + u3) * (v2 + v3)) +
+      2 * ((u0 - u1) * (v0 - v1) + (u2 - u3) * (v2 - v3)) =
+      2 * (dot2 (fwht2 (u0, u1)) (fwht2 (v0, v1)) +
+           dot2 (fwht2 (u2, u3)) (fwht2 (v2, v3))) := by
+    simp only [dot2, fwht2]
+    omega
+  rw [hre, fwht2_dot_scaled, fwht2_dot_scaled]
+  simp only [dot2, dot4]
+  omega
+
+/-- `H₂` scaled Parseval norm identity: `‖H₂ v‖² = 2 ‖v‖²`. -/
+theorem fwht2_norm_sq (v : Vec2) :
+    normSq2 (fwht2 v) = 2 * normSq2 v :=
+  fwht2_dot_scaled v v
+
+/-- `H₄` scaled Parseval norm identity: `‖H₄ v‖² = 4 ‖v‖²`. -/
+theorem fwht4_norm_sq (v : Vec4) :
+    normSq4 (fwht4 v) = 4 * normSq4 v :=
+  fwht4_dot_scaled v v
+
+/-- Additivity of `fwht4`: `H₄ (u + v) = H₄ u + H₄ v`. -/
+theorem fwht4_linearity_add (u v : Vec4) :
+    fwht4 (vec4Add u v) = vec4Add (fwht4 u) (fwht4 v) := by
+  rcases u with ⟨u0, u1, u2, u3⟩
+  rcases v with ⟨v0, v1, v2, v3⟩
+  simp only [fwht4, fwht2, vec4Add, Prod.mk.injEq]
+  exact ⟨by omega, by omega, by omega, by omega⟩
+
+/-- Homogeneity of `fwht4`: `H₄ (k v) = k (H₄ v)`. -/
+theorem fwht4_linearity_scale (k : Int) (v : Vec4) :
+    fwht4 (scale4 k v) = scale4 k (fwht4 v) := by
+  rcases v with ⟨a, b, c, d⟩
+  simp only [fwht4, fwht2, scale4, Int.mul_add, Int.mul_sub]
 
 end XenoMind
 

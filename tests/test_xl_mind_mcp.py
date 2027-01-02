@@ -33,17 +33,20 @@ EXPECTED_TOOLS = {
     "xl_mind_lie_rollout",
     "xl_mind_pot_verify",
     "xl_mind_plan_se3",
+    "xl_mind_check_xl",
 }
 
 EXPECTED_RESOURCES = {
     "xl-mind://info",
     "xl-mind://doctor",
     "xl-mind://headers",
+    "xl-mind://lean-proofs",
 }
 
 EXPECTED_PROMPTS = {
     "neuro_symbolic_qubo_audit",
     "verifiable_edge_scorer",
+    "se3_motion_audit",
 }
 
 
@@ -188,7 +191,7 @@ def test_stdio_ndjson_framing_batch_and_errors():
     assert r_init["id"] == 1
     assert r_init["result"]["protocolVersion"] == "2025-06-18"
     assert r_init["result"]["serverInfo"]["name"] == "xl-mind-mcp"
-    assert r_init["result"]["serverInfo"]["version"] == "2.6.1"
+    assert r_init["result"]["serverInfo"]["version"] == "2.7.0"
     assert set(r_init["result"]["capabilities"].keys()) == {"tools", "resources", "prompts"}
 
     assert r_ping == {"jsonrpc": "2.0", "id": 2, "result": {}}
@@ -521,7 +524,7 @@ def test_cli_print_config_and_self_test():
     summary = json.loads(st_proc.stdout)
     assert summary["ok"] is True
     assert summary["protocol_version"] == "2025-06-18"
-    assert summary["tool_count"] == 11
+    assert summary["tool_count"] == 12
     assert summary["doctor_ok"] is True
     assert summary["qubo_ok"] is True
 
@@ -533,7 +536,7 @@ def test_tool_plan_se3_and_errors():
     t_list = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert isinstance(t_list, dict)
     tools = t_list["result"]["tools"]
-    assert len(tools) == 11
+    assert len(tools) == 12
     by_name = {t["name"]: t for t in tools}
     assert "xl_mind_plan_se3" in by_name
     schema = by_name["xl_mind_plan_se3"]["inputSchema"]

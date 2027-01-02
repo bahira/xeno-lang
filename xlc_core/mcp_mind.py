@@ -14,6 +14,8 @@ import base64
 import hashlib
 import json
 import math
+from pathlib import Path
+import re
 import sys
 from typing import Any, BinaryIO, Callable, Sequence
 
@@ -35,7 +37,7 @@ __all__ = [
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "xl-mind-mcp"
-SERVER_VERSION = "2.6.1"
+SERVER_VERSION = "2.7.0"
 
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
@@ -408,6 +410,19 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "xl_mind_check_xl",
+        "description": "Lex, parse, and type/effect-check XL source code in memory (zero NumPy), returning diagnostics, exports, structs, and @no_alloc/@no_io/@pure summaries.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string"},
+                "filename": {"type": "string"},
+            },
+            "required": ["source"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _TOOL_KEYS: dict[str, frozenset[str]] = {
@@ -431,6 +446,12 @@ RESOURCES: list[dict[str, Any]] = [
         "uri": "xl-mind://headers",
         "name": "XENO-MIND Runtime Headers",
         "description": "Installed share/xl/runtime/*.h headers with byte sizes and SHA-256 digests.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "xl-mind://lean-proofs",
+        "name": "XENO-MIND Lean 4 Proofs",
+        "description": "Static summary of proofs/XenoMind.lean theorem counts, toolchain pin, imports, and forbidden-keyword status.",
         "mimeType": "application/json",
     },
 ]
@@ -464,6 +485,22 @@ PROMPTS: list[dict[str, Any]] = [
             {
                 "name": "domain",
                 "description": "Optional vertical domain (portfolio, placement, or scheduling).",
+                "required": False,
+            },
+        ],
+    },
+    {
+        "name": "se3_motion_audit",
+        "description": "Audit a certified hybrid SE(3)+QUBO contact plan with signed receipt verification and Lie drift checks.",
+        "arguments": [
+            {
+                "name": "scenario",
+                "description": "SE(3) scenario (quadruped_gait, drone_6dof_dock, or arm_grasp).",
+                "required": False,
+            },
+            {
+                "name": "horizon",
+                "description": "Planning horizon integer in [1, 24].",
                 "required": False,
             },
         ],
@@ -686,6 +723,90 @@ def _tool_plan_se3(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _fmt_typeref(tr: Any) -> str:
+    prefix = "&" if getattr(tr, "ptr", False) else ""
+    dims = "".join(f"[{d}]" for d in getattr(tr, "dims", ()))
+    return f"{prefix}{tr.base}{dims}"
+
+
+def _tool_check_xl(args: dict[str, Any]) -> dict[str, Any]:
+    if "source" not in args:
+        raise ValueError("source is required")
+    source = _require_str(args["source"], "source")
+    filename = _require_str(args["filename"], "filename") if "filename" in args else "<mcp>"
+
+    from xlc_core.ast_nodes import Fn, StructDecl, XLError
+    from xlc_core.checker import Checker
+    from xlc_core.lexer import lex
+    from xlc_core.parser import parse_all
+
+    errors: list[dict[str, Any]] = []
+    exports: list[dict[str, Any]] = []
+    structs: list[dict[str, Any]] = []
+
+    try:
+        toks = lex(source)
+    except XLError as ex:
+        return {
+            "ok": False,
+            "error_count": 1,
+            "errors": [{"line": ex.line, "col": ex.col, "message": ex.msg}],
+            "exports": [],
+            "structs": [],
+        }
+
+    prog, parse_errs = parse_all(toks, file=filename)
+    for ex in parse_errs:
+        errors.append({"line": ex.line, "col": ex.col, "message": ex.msg})
+
+    checker = Checker(prog)
+    if not parse_errs:
+        for ex in checker.check_all():
+            errors.append({"line": ex.line, "col": ex.col, "message": ex.msg})
+
+    for decl in prog.decls:
+        if isinstance(decl, StructDecl):
+            structs.append(
+                {
+                    "name": decl.name,
+                    "fields": [
+                        {"name": fname, "type": _fmt_typeref(ftype)}
+                        for fname, ftype in decl.fields
+                    ],
+                    "packed": bool(decl.packed),
+                    "soa": bool(decl.soa),
+                    "align": int(decl.align),
+                }
+            )
+        elif isinstance(decl, Fn) and "export" in decl.attrs:
+            eff = checker.fn_effects.get(decl.name, {})
+            exports.append(
+                {
+                    "name": decl.name,
+                    "params": [
+                        {"name": p.name, "type": _fmt_typeref(p.type_ref)}
+                        for p in decl.params
+                    ],
+                    "ret": _fmt_typeref(decl.ret) if decl.ret is not None else "void",
+                    "attrs": sorted(decl.attrs.keys()),
+                    "no_alloc": "no_alloc" in decl.attrs,
+                    "no_io": "no_io" in decl.attrs,
+                    "pure": "pure" in decl.attrs,
+                    "inferred_zero_alloc": eff.get("inferred_zero_alloc"),
+                    "inferred_zero_io": eff.get("inferred_zero_io"),
+                    "inferred_pure": eff.get("inferred_pure"),
+                }
+            )
+
+    return {
+        "ok": len(errors) == 0,
+        "error_count": len(errors),
+        "errors": errors,
+        "exports": exports,
+        "structs": structs,
+    }
+
+
 _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "xl_mind_info": _tool_info,
     "xl_mind_doctor": _tool_doctor,
@@ -698,12 +819,17 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "xl_mind_lie_rollout": _tool_lie_rollout,
     "xl_mind_pot_verify": _tool_pot_verify,
     "xl_mind_plan_se3": _tool_plan_se3,
+    "xl_mind_check_xl": _tool_check_xl,
 }
 
 
 # ---------------------------------------------------------------------------
 # Resource & Prompt builders
 # ---------------------------------------------------------------------------
+
+_LEAN_FORBIDDEN_RE = re.compile(r"\b(sorry|axiom|admit|unsafe|implemented_by|extern)\b")
+_LEAN_PUB_THM_RE = re.compile(r"^(?!\s*private\b)\s*(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)", re.M)
+_LEAN_PRIV_THM_RE = re.compile(r"^\s*private\s+(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)", re.M)
 
 
 def _list_runtime_headers() -> dict[str, Any]:
@@ -726,6 +852,49 @@ def _list_runtime_headers() -> dict[str, Any]:
     }
 
 
+def _inspect_lean_proofs() -> dict[str, Any]:
+    proofs_dir = Path(__file__).resolve().parent.parent / "proofs"
+    proof_path = proofs_dir / "XenoMind.lean"
+    tc_path = proofs_dir / "lean-toolchain"
+    toolchain = tc_path.read_text(encoding="utf-8").strip() if tc_path.is_file() else None
+    if not proof_path.is_file():
+        return {
+            "available": False,
+            "path": str(proof_path),
+            "toolchain": toolchain,
+            "theorems": {"public": 0, "private": 0, "total": 0},
+            "imports_count": 0,
+            "forbidden_keywords_clean": None,
+            "forbidden_keyword_hits": [],
+        }
+
+    raw = proof_path.read_bytes()
+    text = raw.decode("utf-8")
+    pub_count = len(_LEAN_PUB_THM_RE.findall(text))
+    priv_count = len(_LEAN_PRIV_THM_RE.findall(text))
+    imports = [ln.strip() for ln in text.splitlines() if re.match(r"^\s*import\s+", ln)]
+    hits = [
+        {"line": lineno, "keyword": match.group(1)}
+        for lineno, line in enumerate(text.splitlines(), start=1)
+        for match in _LEAN_FORBIDDEN_RE.finditer(line)
+    ]
+    return {
+        "available": True,
+        "path": str(proof_path),
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "toolchain": toolchain,
+        "theorems": {
+            "public": pub_count,
+            "private": priv_count,
+            "total": pub_count + priv_count,
+        },
+        "imports_count": len(imports),
+        "forbidden_keywords_clean": len(hits) == 0,
+        "forbidden_keyword_hits": hits,
+    }
+
+
 def _read_resource(uri: str) -> dict[str, Any]:
     if uri == "xl-mind://info":
         payload = mind.get_info()
@@ -733,6 +902,8 @@ def _read_resource(uri: str) -> dict[str, Any]:
         payload = mind.run_doctor()
     elif uri == "xl-mind://headers":
         payload = _list_runtime_headers()
+    elif uri == "xl-mind://lean-proofs":
+        payload = _inspect_lean_proofs()
     else:
         raise KeyError(uri)
     return {
@@ -780,6 +951,23 @@ def _get_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         )
         return {
             "description": "Verify 0-import WASM Proof-of-Thought, Lie RevNet stability, and signed receipts.",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+    if name == "se3_motion_audit":
+        scenario = str(arguments.get("scenario", "quadruped_gait"))
+        horizon = str(arguments.get("horizon", "12"))
+        text = (
+            "Run the certified SE(3)+QUBO motion audit workflow:\n"
+            f"- Scenario: {scenario}\n"
+            f"- Horizon: {horizon}\n\n"
+            "Workflow:\n"
+            "1. Call `xl_mind_doctor` to verify runtime headers and compiler health.\n"
+            f"2. Call `xl_mind_plan_se3` with `scenario=\"{scenario}\"`, `horizon={horizon}`, and `emit_receipt=true`.\n"
+            "3. Call `xl_mind_verify_receipt` on the emitted `xl.mind.se3.receipt.v1` receipt and confirm `ok=true` and `digest_ok=true`.\n"
+            "4. Inspect `audit.max_ortho_err`, `audit.latent_norm_drift`, `audit.goal_geodesic_dist`, `audit.best_obj`, and `certified`."
+        )
+        return {
+            "description": "Audit a certified SE(3)+QUBO contact plan with signed receipt verification and Lie drift checks.",
             "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
         }
     raise KeyError(name)
@@ -1023,7 +1211,7 @@ def run_self_test() -> dict[str, Any]:
     list_resp = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert isinstance(list_resp, dict)
     tool_names = [t["name"] for t in list_resp.get("result", {}).get("tools", [])]
-    tools_ok = len(tool_names) == 11
+    tools_ok = len(tool_names) == 12
 
     doc_resp = srv.handle_message(
         {

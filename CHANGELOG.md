@@ -6,10 +6,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+## [2.7.0] - 2027-01-02
+
 ### Added
 - **2027-01-02 — Clean-room `dice_bole` & `anchorkv_dp` stdlib kernels (`ba3f1f7`)**:
   - [`lib/dice_bole.xl`](lib/dice_bole.xl) (6 `@export @no_alloc @no_io @pure` kernels: SplitMix64 counter-based DICE PRNG `dice_hash64`/`dice_u01_f64`/`dice_gumbel_f64`/`dice_score_tokens_f32` + Bole DeltaNet tree verify/commit `bole_deltanet_tree_verify_f32`/`bole_deltanet_tree_commit_f32`) and [`lib/anchorkv_dp.xl`](lib/anchorkv_dp.xl) (4 `@export @no_alloc @no_io` kernels: Proposition 1 break-even `anchorkv_breakeven_rho_f64`/`anchorkv_min_saving_spacing_i32` + exact `O(k·L²)` DP planner `anchorkv_plan_dp_i32` with `O(L)` `prev_dem` and `u8[128][128]` successor table).
   - Tests: [`tests/test_dice_bole.py`](tests/test_dice_bole.py), [`tests/test_anchorkv_dp.py`](tests/test_anchorkv_dp.py) (`21 passed, 3 skipped, 17 subtests passed`); verified across C99 `-Wall -Wextra -Werror`, `wasm32-simd128`, `arm64-neon`, `sanitizers`, and `Shift-Left Gate` (CI [`53285697005`](https://github.com/bahira/xeno-lang/actions/runs/53285697005)).
+- **CLI DX & TypeScript/C++17 bindings** ([`xlc_core/bindings.py`](xlc_core/bindings.py), [`xlc_core/cli.py`](xlc_core/cli.py), [`tests/test_v27_cli_ts_bindings.py`](tests/test_v27_cli_ts_bindings.py)): `emit_ts_declarations()` auto-emitting `<stem>.d.ts` with `LoadOptions`/`XlModule`/`loadModule` alongside `--target js`; zero-dep C++17 `--target cpp` header wrapper (`std::span` under C++20); `xlc init <dir>`; `xlc doctor [--json]`; and `xlc check --json`.
+- **Zero-malloc `tANS-11` scratch APIs, `max_per_sector > 1` slack-bit encoding & MCP v2.7** ([`runtime/xl_tans11.h`](runtime/xl_tans11.h), [`xlc_core/verticals.py`](xlc_core/verticals.py), [`xlc_core/mcp_mind.py`](xlc_core/mcp_mind.py), [`mcp-server.json`](mcp-server.json), [`tests/test_v27_verticals_mcp_tans.py`](tests/test_v27_verticals_mcp_tans.py)): caller-scratch `xl_tans11_{compress,decompress}_with_scratch` (0 heap calls verified via `-Wl,--wrap`), exact binary slack-bit cardinality encoding for `max_per_sector >= 2`, 12th MCP tool `xl_mind_check_xl` (zero-NumPy), 4th resource `xl-mind://lean-proofs`, and 3rd prompt `se3_motion_audit`.
+- **Lean 4.16.0 Section 6 (`XPv4 AABB` + `Q8H Walsh-Hadamard`)** ([`proofs/XenoMind.lean`](proofs/XenoMind.lean), [`tests/test_lean4_proofs.py`](tests/test_lean4_proofs.py)): **111 total theorems** (`95` public, `16` private; +13 public / +1 private; `0 import`, `0 sorry`, `0 axiom`, `0 Mathlib`, `0` warnings; `#print axioms ⊆ {propext, Quot.sound}`).
+- **LSP v3.1 & VS Code snippets/commands** ([`xl_lsp.py`](xl_lsp.py), [`editors/vscode/snippets/xl.json`](editors/vscode/snippets/xl.json), [`editors/vscode/package.json`](editors/vscode/package.json), [`tests/test_v27_lsp_vscode.py`](tests/test_v27_lsp_vscode.py)): `textDocument/documentHighlight`, `textDocument/selectionRange`, `textDocument/codeLens`, 12 XL snippets, and `xl.init`/`xl.doctor` commands.
+- **Docs, security & SEO hygiene** ([`SECURITY.md`](SECURITY.md), [`CITATION.cff`](CITATION.cff), [`docs/site.py`](docs/site.py), [`docs/CLI.md`](docs/CLI.md), [`docs/INFERENCE.md`](docs/INFERENCE.md), [`tests/test_v27_docs_hygiene.py`](tests/test_v27_docs_hygiene.py)): updated support line to `2.7.x`, `CITATION.cff` to `2.7.0`, registered `MCP.md`/`XENO_MIND.md` + `sitemap.xml`/`robots.txt` in `docs/site.py`, and refreshed `docs/INFERENCE.md` with measured `Qwen2.5-0.5B-Instruct` VNNI/AVX2 results.
 
 ## [2.6.1] - 2026-12-31
 

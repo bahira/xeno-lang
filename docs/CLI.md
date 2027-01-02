@@ -1,22 +1,34 @@
-# XL CLI Reference (`v2.0.0`)
+# XL CLI Reference
 
-`xlc` ships both the single-command legacy interface and structured v2.0+ subcommands (`build`, `run`, `check`, `test`, `fmt`, `bench`, `cert`, `info`), plus `xlc-gpu` and `xl-lsp`.
+`xlc` ships both the single-command legacy interface and structured subcommands (`build`, `run`, `check`, `test`, `fmt`, `bench`, `cert`, `info`, plus `init` and `doctor`), alongside `xlc-gpu`, `xl-lsp`, `xl-mind`, and `xl-mind-mcp`.
+
+Current release: `2.7.0`.
 
 ## Environment & toolchain check
 
 ```bash
 xlc info
+xlc doctor [--json]
 ```
 
-Prints JSON with detected `version`, `runtime_dir`, `lib_dir`, `simd_flags`, `default_cflags`, `clang`, `gcc`, `wasm_ld`, `wasm_toolchain`, `nvcc`, and `node`.
+- `xlc info` prints JSON with detected `version`, `runtime_dir`, `lib_dir`, `simd_flags`, `default_cflags`, `clang`, `gcc`, `wasm_ld`, `wasm_toolchain`, `nvcc`, and `node`.
+- `xlc doctor [--json]` runs environment and toolchain health checks (C compiler, WASM toolchain, runtime headers, optional `node`) with human-readable or JSON output.
+
+## Project scaffolding (`xlc init`)
+
+```bash
+xlc init <dir>
+```
+
+Scaffolds a minimal XL project directory under `<dir>` ready for `xlc check`, `xlc test`, and `xlc build`.
 
 ## Multi-error syntax & type checking (`xlc check`)
 
 ```bash
-xlc check module.xl [-I dir ...] [--facts report.json] [--cert-json cert.json ...] [--cert-pubkey hex_or_path] [--require-cert-sig]
+xlc check module.xl [-I dir ...] [--json] [--facts report.json] [--cert-json cert.json ...] [--cert-pubkey hex_or_path] [--require-cert-sig]
 ```
 
-Runs `Parser.parse_all()` + `Checker.check_all()` and reports **all** syntax, type, purity, `@no_alloc`/`@no_io` capability, alias, dynamic-shape, and use-after-free diagnostics in one pass. Missing imports list every searched path (`cannot import '<mod>': not found (searched: ...)`). Passing `--facts report.json` emits a signed `xlc.facts.v1` JSON receipt (`receipt_sha256`). Imports resolve in order:
+Runs `Parser.parse_all()` + `Checker.check_all()` and reports **all** syntax, type, purity, `@no_alloc`/`@no_io` capability, alias, dynamic-shape, and use-after-free diagnostics in one pass. `--json` emits structured machine-readable diagnostics on `stdout`. Missing imports list every searched path (`cannot import '<mod>': not found (searched: ...)`). Passing `--facts report.json` emits a signed `xlc.facts.v1` JSON receipt (`receipt_sha256`). Imports resolve in order:
 1. Importing file's directory
 2. Each `-I` / `--include-dir` directory
 3. Bundled XL stdlib directory (`xlc.find_lib_dir()`)
@@ -56,15 +68,17 @@ Compiles `module.xl` inside a temporary directory with `-O3` + host `default_sim
 ## One-command builds (`xlc build`)
 
 ```bash
-xlc build kernel.xl --target python -o dist_py/ [--bounds-check] [--line-directives] [--facts report.json] [--cc clang|gcc] [--cflags "..."]
-xlc build kernel.xl --target js     -o dist_js/ [--bounds-check] [--facts report.json]
-xlc build kernel.xl --target c      -o dist_c/  [--bounds-check] [--line-directives] [--facts report.json]
+xlc build kernel.xl --target python -o dist_py/  [--bounds-check] [--line-directives] [--facts report.json] [--cc clang|gcc] [--cflags "..."]
+xlc build kernel.xl --target js     -o dist_js/  [--bounds-check] [--facts report.json]
+xlc build kernel.xl --target c      -o dist_c/   [--bounds-check] [--line-directives] [--facts report.json]
+xlc build kernel.xl --target cpp    -o dist_cpp/ [--bounds-check] [--line-directives] [--facts report.json] 
 ```
 
 Outputs:
 - `--target c`: `<stem>.c`, `<stem>.h`, `<stem>_manifest.json` (`--line-directives` emits `#line` mappings back to `.xl`).
+- `--target cpp`: emits a C++17 `.hpp` header wrapper alongside the generated C99 output and manifest for typed C++ integration.
 - `--target python`: `<stem>.c`, `<stem>.h`, `lib<stem>.so` (`.dylib`/`.dll`), zero-dep `<stem>.py` (`ctypes` wrapper accepting `list`, `array.array`, `memoryview`, `ctypes`, `numpy.ndarray`, inferring dynamic dimensions and allocating `None` outputs), `<stem>_manifest.json`.
-- `--target js`: `<stem>.wasm.c`, 0-import `<stem>.wasm` (verified via opcode-level scanner), browser-safe `<stem>.mjs` ES module (`loadModule()` using dynamic `await import('node:fs/promises')` under Node and `fetch()` in browsers, snapshotting live `memory.buffer` views before `xl_wasm_reset()`, exposing `alloc`/`reset`/`view`, 2D nested/flat shape inference, read-only no-writeback, `BigInt` coercion, and typed `bool` returns), `<stem>.d.ts` TypeScript declarations, `<stem>_manifest.json`.
+- `--target js`: `<stem>.wasm.c`, 0-import `<stem>.wasm` (verified via opcode-level scanner), browser-safe `<stem>.mjs` ES module (`loadModule()` using dynamic `await import('node:fs/promises')` under Node and `fetch()` in browsers, snapshotting live `memory.buffer` views before `xl_wasm_reset()`, exposing `alloc`/`reset`/`view`, 2D nested/flat shape inference, read-only no-writeback, `BigInt` coercion, and typed `bool` returns), `<stem>.d.ts` TypeScript declarations (emitted automatically alongside `<stem>.mjs`), and `<stem>_manifest.json`.
 - Unwrapped `@export` functions (e.g., by-value `struct` or `view1d`/`view2d` params) are reported in JSON `skipped_exports` and trigger a concise warning on `stderr` (keeping `stdout` pure JSON).
 
 ## Compile & run (`xlc run`)
@@ -99,6 +113,43 @@ xlc cert keygen --out-priv key.priv --out-pub key.pub
 xlc cert sign   cert.json --key key.priv -o cert_signed.json
 xlc cert verify cert_signed.json --pubkey key.pub --require-signature
 ```
+
+## XENO-MIND CLI (`xl-mind`)
+
+Zero-dependency Python 3.10+ stdlib CLI (no NumPy required; `.so` cache under `<tempdir>/xl_mind_cache`):
+
+```bash
+xl-mind info [--json]
+xl-mind doctor [--json]
+xl-mind qubo --input problem.json [--decomp] [--block-size 20] [--max-sweeps 6] [--max-nodes 50000000] [--json]
+xl-mind tans (--compress IN | --decompress IN) -o OUT [--json]
+xl-mind tans --check-trace trace.json [--threshold 0.35] [--json]
+xl-mind lie [--dim 64] [--steps 100] [--scale 0.08] [--no-backtrack] [--json]
+xl-mind se3 [--scenario quadruped_gait|drone_6dof_dock|arm_grasp] [--horizon 12] [--switch-penalty F] \
+    [--max-nodes 0] [--latent-dim 24] [--receipt] [--sign-seed-hex HEX64] [--json]
+xl-mind pot [--wasm path.wasm] [--tamper none|logit|weight|state|nonce] [--json]
+xl-mind vertical (portfolio|placement|scheduling) (--input file.json | --csv file.csv) \
+    [--target-k K] [--max-per-sector M] [--verify] [--sign-seed-hex HEX64] \
+    [--decomp] [--block-size 20] [--max-sweeps 6] [--max-nodes 50000000] [--json]
+xl-mind mcp
+xl-mind mcp-config
+```
+
+Notes:
+- Passing `--receipt` or `--sign-seed-hex` to `xl-mind se3` emits a canonical sorted-JSON SHA-256 `xl.mind.se3.receipt.v1` receipt (optionally Ed25519-signed when `--sign-seed-hex` is supplied; never use demo seeds like `"01" * 32` in production).
+- `xl-mind vertical portfolio` supports `max_per_sector=1` and exact binary slack-bit cardinality encoding for `max_per_sector > 1`.
+
+## MCP server (`xl-mind-mcp`)
+
+Zero-dependency stdio MCP `2025-06-18` JSON-RPC 2.0 server (also launched via `xl-mind mcp`). Auto-detects and echoes NDJSON or `Content-Length` framing; diagnostics go strictly to `stderr`:
+
+```bash
+xl-mind-mcp --self-test      # initialize handshake, tools/list, doctor, NQ=4 QUBO check
+xl-mind-mcp --print-config   # print copy-pasteable mcpServers JSON
+xl-mind-mcp                  # run stdio server
+```
+
+See [`docs/MCP.md`](MCP.md) for tools (12 tools incl. `xl_mind_check_xl`), resources, prompts, client configs, and security notes.
 
 ## Legacy compilation flags
 

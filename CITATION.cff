@@ -1,10 +1,10 @@
 cff-version: 1.2.0
 message: "If you use this language or its benchmarks, please cite it."
 title: "XL - Xeno-AI Language"
-abstract: "A small, statically shaped, AI-native language that compiles to C99, with tensor shapes in the type system, AI primitives as builtins, and 77 parity-verified benchmark kernels."
+abstract: "A statically shaped, AI-native language compiling to C99 (AVX-512, AVX2, NEON), freestanding zero-import WASM32 SIMD128, CUDA, and WGSL, with tensor shapes in the type system, Lean 4.16.0 core proofs (0 sorry, 0 axiom), exact QUBO/Ising branch-and-bound and hybrid SE(3) Lie contact planning, RFC 8032 Ed25519 verifiable receipts, and the zero-dependency xl-mind-mcp server."
 type: software
-version: 1.4.2
-date-released: 2026-12-15
+version: 2.7.0
+date-released: 2027-01-02
 license: MIT
 repository-code: "https://github.com/bahira/xeno-lang"
 url: "https://bahira.github.io/xeno-lang/"
@@ -13,7 +13,18 @@ keywords:
   - compiler
   - programming-language
   - C99
-  - SIMD
+  - AVX-512
+  - AVX2
+  - WASM32
+  - SIMD128
+  - CUDA
+  - WGSL
+  - Lean 4
+  - QUBO
+  - SE(3)
+  - Ed25519
+  - MCP
+  - xl-mind-mcp
   - AI kernels
 authors:
   - family-names: Abdel-Aal
