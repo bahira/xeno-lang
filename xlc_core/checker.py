@@ -1,7 +1,11 @@
 """Shape / type / purity / UAF checker for XL v2.0 (with dynamic shapes and multi-diagnostics)."""
 from __future__ import annotations
 
+import hashlib
+import math
 import os
+import re
+import struct
 from typing import Any, Optional
 
 from .ast_nodes import (
@@ -48,6 +52,7 @@ from .ast_nodes import (
     Program,
     Return,
     Slice,
+    StaticAssert,
     StrLit,
     StructDecl,
     Ternary,
@@ -68,7 +73,54 @@ from .ast_nodes import (
     slice_span,
 )
 from .certs import safe_cert_symbol
+from .paths import find_proofs_dir
 from .propcheck import PROP_SCALAR_CTYPES
+
+_LEAN_THM_RE = re.compile(r"^theorem\s+([A-Za-z_][A-Za-z0-9_.']*)\b")
+_LEAN_DECL_RE = re.compile(
+    r"^(?:(?:private|protected|noncomputable)\s+)?"
+    r"(?:theorem|lemma|def|abbrev|structure|inductive|class|instance|axiom|section|namespace|end)\b"
+    r"|^/-!|^/--"
+)
+_LEAN_PROOF_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
+
+
+def resolve_lean_theorem(name: str) -> Optional[dict[str, str]]:
+    """Resolve a public ``theorem <name>`` in ``proofs/XenoMind.lean`` and SHA-256 its block."""
+    lean_path = find_proofs_dir() / "XenoMind.lean"
+    try:
+        st = lean_path.stat()
+    except OSError:
+        return None
+    key = (str(lean_path), st.st_mtime_ns, st.st_size)
+    table = _LEAN_PROOF_CACHE.get(key)
+    if table is None:
+        text = lean_path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        parsed: dict[str, str] = {}
+        for i, line in enumerate(lines):
+            m = _LEAN_THM_RE.match(line)
+            if not m:
+                continue
+            tname = m.group(1)
+            j = i + 1
+            while j < len(lines) and not _LEAN_DECL_RE.match(lines[j]):
+                j += 1
+            while j > i + 1 and not lines[j - 1].strip():
+                j -= 1
+            block = "\n".join(lines[i:j]) + "\n"
+            parsed[tname] = hashlib.sha256(block.encode("utf-8")).hexdigest()
+        _LEAN_PROOF_CACHE.clear()
+        _LEAN_PROOF_CACHE[key] = parsed
+        table = parsed
+    digest = table.get(name)
+    if digest is None:
+        return None
+    return {
+        "theorem": name,
+        "file": "proofs/XenoMind.lean",
+        "lean_sha256": digest,
+    }
 
 
 def _fits_int_type(val: int, target: Type) -> bool:
@@ -255,6 +307,7 @@ class Checker:
         self.origin: dict[str, Optional[str]] = {}
         self.used_certs: set[str] = set()
         self.fn_cert_names: dict[str, Optional[str]] = {}
+        self.fn_proofs: dict[str, list[dict[str, str]]] = {}
         self.diagnostics: list[XLError] = []
         self._collect_mode = False
 
@@ -297,6 +350,11 @@ class Checker:
             if e.name in self.const_exprs:
                 return self.const_value(e.name, stack)
             raise XLError(f"unknown constant {e.name!r}")
+        if isinstance(e, Ternary):
+            cond = self.eval_const(e.cond, stack)
+            if not isinstance(cond, (bool, int, float)):
+                raise XLError("ternary condition must be a scalar constant")
+            return self.eval_const(e.a if cond else e.b, stack)
         if isinstance(e, Un):
             v = self.eval_const(e.expr, stack)
             if e.op == "+":
@@ -312,18 +370,66 @@ class Checker:
                     raise XLError(f"operator {e.op!r} requires an integer constant operand")
                 return ~v
             if e.op == "!":
+                if not isinstance(v, (bool, int, float)):
+                    raise XLError(f"operator {e.op!r} requires a scalar constant operand")
                 return not v
             raise XLError(f"operator {e.op!r} is not supported in a constant expression")
         if isinstance(e, Bin):
+            if e.op == "&&":
+                a = self.eval_const(e.left, stack)
+                if not isinstance(a, (bool, int, float)):
+                    raise XLError("operator '&&' requires scalar constant operands")
+                if not a:
+                    return False
+                b = self.eval_const(e.right, stack)
+                if not isinstance(b, (bool, int, float)):
+                    raise XLError("operator '&&' requires scalar constant operands")
+                return bool(b)
+            if e.op == "||":
+                a = self.eval_const(e.left, stack)
+                if not isinstance(a, (bool, int, float)):
+                    raise XLError("operator '||' requires scalar constant operands")
+                if a:
+                    return True
+                b = self.eval_const(e.right, stack)
+                if not isinstance(b, (bool, int, float)):
+                    raise XLError("operator '||' requires scalar constant operands")
+                return bool(b)
             a, b = self.eval_const(e.left, stack), self.eval_const(e.right, stack)
             if e.op in ("/", "%") and b == 0:
                 raise XLError("division by zero in a constant expression")
             if e.op in ("<<", ">>"):
                 if isinstance(a, bool) or isinstance(b, bool) or not isinstance(a, int) or not isinstance(b, int):
                     raise XLError(f"operator {e.op!r} requires integer constant operands")
-                if b < 0 or b >= 64:
-                    raise XLError(f"shift count {b} out of range (must be in 0..63)")
+                width = 64
+                if (
+                    isinstance(e.left, Cast)
+                    and not e.left.type.dims
+                    and not e.left.type.ptr
+                    and e.left.type.base in _INT_RANK
+                ):
+                    width = _INT_RANK[e.left.type.base][0]
+                if b < 0 or b >= width:
+                    raise XLError(f"shift count {b} out of range (must be in 0..{width - 1})")
                 return a << b if e.op == "<<" else a >> b
+            if e.op in ("<", "<=", ">", ">="):
+                if (
+                    isinstance(a, bool) or isinstance(b, bool)
+                    or not isinstance(a, (int, float)) or not isinstance(b, (int, float))
+                ):
+                    raise XLError(f"operator {e.op!r} requires numeric constant operands")
+                return {
+                    "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b,
+                }[e.op]
+            if e.op in ("==", "!="):
+                both_bool = isinstance(a, bool) and isinstance(b, bool)
+                both_num = (
+                    not isinstance(a, bool) and not isinstance(b, bool)
+                    and isinstance(a, (int, float)) and isinstance(b, (int, float))
+                )
+                if not (both_bool or both_num):
+                    raise XLError(f"operator {e.op!r} does not apply to these constant operands")
+                return (a == b) if e.op == "==" else (a != b)
             if e.op in ("+", "-", "*", "/", "%", "&", "|", "^"):
                 if isinstance(a, bool) or isinstance(b, bool):
                     raise XLError(f"operator {e.op!r} does not apply to bool constant operands")
@@ -340,7 +446,43 @@ class Checker:
             except TypeError:
                 raise XLError(f"operator {e.op!r} does not apply to these constant operands") from None
         if isinstance(e, Cast):
-            return self.eval_const(e.expr, stack)
+            if e.type.dims or e.type.ptr:
+                raise XLError("non-scalar cast is not supported in a constant expression")
+            v = self.eval_const(e.expr, stack)
+            base = e.type.base
+            if base == "f64":
+                if not isinstance(v, (bool, int, float)):
+                    raise XLError(f"cannot cast {v!r} to f64 in a constant expression")
+                return float(v)
+            if base == "f32":
+                if not isinstance(v, (bool, int, float)):
+                    raise XLError(f"cannot cast {v!r} to f32 in a constant expression")
+                fv = float(v)
+                try:
+                    return struct.unpack("<f", struct.pack("<f", fv))[0]
+                except OverflowError:
+                    return math.copysign(math.inf, fv)
+            if base in _INT_RANK:
+                if isinstance(v, bool):
+                    iv = 1 if v else 0
+                elif isinstance(v, float):
+                    if math.isnan(v) or math.isinf(v):
+                        raise XLError(f"cannot cast non-finite float to {base} in a constant expression")
+                    iv = int(v)
+                elif isinstance(v, int):
+                    iv = v
+                else:
+                    raise XLError(f"cannot cast {v!r} to {base} in a constant expression")
+                bits, signed = _INT_RANK[base]
+                iv &= (1 << bits) - 1
+                if signed and iv >= (1 << (bits - 1)):
+                    iv -= 1 << bits
+                return iv
+            if base == "bool":
+                if not isinstance(v, (bool, int, float)):
+                    raise XLError(f"cannot cast {v!r} to bool in a constant expression")
+                return bool(v)
+            raise XLError(f"unsupported cast target {base!r} in a constant expression")
         raise XLError("constant expression required")
 
     def resolve(self, tr: TypeRef, *, allow_dynamic: bool = False) -> Type:
@@ -410,6 +552,19 @@ class Checker:
             raise ex
         self._record_error(ex, d)
 
+    def _check_static_assert(self, s: StaticAssert) -> None:
+        try:
+            val = self.eval_const(s.cond)
+        except XLError as ex:
+            msg = f"{s.msg} ({ex.msg})" if s.msg else f"non-constant condition ({ex.msg})"
+            raise XLError(f"static_assert failed: {msg}", s.line or None, s.col or None, s.file) from None
+        if not isinstance(val, (bool, int, float)):
+            msg = s.msg or "condition must be a scalar constant"
+            raise XLError(f"static_assert failed: {msg}", s.line or None, s.col or None, s.file)
+        if not val:
+            msg = s.msg or "condition evaluated to false"
+            raise XLError(f"static_assert failed: {msg}", s.line or None, s.col or None, s.file)
+
     def _check(self) -> None:
         for d in self.prog.decls:
             self.cur_decl = d
@@ -454,6 +609,14 @@ class Checker:
                         elif is_float(ct):
                             if isinstance(val, bool) or not isinstance(val, (int, float)):
                                 raise XLError(f"const {d.name}: expected numeric constant for {ct}, got {val!r}")
+                except XLError as ex:
+                    self._handle_decl_error(ex, d)
+
+        for d in self.prog.decls:
+            if isinstance(d, StaticAssert):
+                self.cur_decl = d
+                try:
+                    self._check_static_assert(d)
                 except XLError as ex:
                     self._handle_decl_error(ex, d)
 
@@ -530,7 +693,7 @@ class Checker:
                     )
             d.packed = True
             d.pack_fmt = fmt
-        for bad in ("warp_reduce", "kulisch", "certified", "pure", "no_alloc", "no_io", "prop"):
+        for bad in ("warp_reduce", "kulisch", "certified", "pure", "no_alloc", "no_io", "prop", "proof"):
             if bad in d.attrs:
                 raise XLError(f"@{bad} applies to functions, not structs", d.line, d.col)
         if "soa" in d.attrs:
@@ -619,6 +782,20 @@ class Checker:
                 self.used_certs.add(safe_cert_symbol(cname))
             else:
                 self.fn_cert_names[d.name] = None
+        if "proof" in d.attrs:
+            pr_args = d.attrs["proof"]
+            if len(pr_args) != 1 or not isinstance(pr_args[0], StrLit):
+                raise XLError("@proof takes exactly 1 string theorem-name argument", d.line, d.col)
+            tname = pr_args[0].value
+            if not tname:
+                raise XLError("@proof theorem name must be non-empty", d.line, d.col)
+            info = resolve_lean_theorem(tname)
+            if info is None:
+                lean_path = find_proofs_dir() / "XenoMind.lean"
+                if not lean_path.is_file():
+                    raise XLError(f"@proof: proofs/XenoMind.lean not found ({lean_path})", d.line, d.col)
+                raise XLError(f"@proof: theorem {tname!r} not found in proofs/XenoMind.lean", d.line, d.col)
+            self.fn_proofs[d.name] = [info]
         if d.generics:
             pnames = {p.name for p in d.params}
             for g in d.generics:
@@ -1360,6 +1537,9 @@ class Checker:
         if isinstance(s, (Break, Continue)):
             if self.loop_depth == 0:
                 raise XLError(f"{type(s).__name__.lower()} outside a loop")
+            return
+        if isinstance(s, StaticAssert):
+            self._check_static_assert(s)
             return
         if isinstance(s, ExprStmt):
             self.infer(s.expr, env)

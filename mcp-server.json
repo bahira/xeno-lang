@@ -1,6 +1,6 @@
 {
   "name": "xl-mind-mcp",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",
@@ -26,17 +26,27 @@
     "xl_mind_check_xl",
     "xl_mind_verify_wasm",
     "xl_mind_verify_chain",
-    "xl_mind_conformal_predict"
+    "xl_mind_conformal_predict",
+    "xl_mind_tropical_solve",
+    "xl_mind_symplectic_sim",
+    "xl_mind_compile_inequality",
+    "xl_mind_diff_receipts",
+    "xl_mind_fmt_xl",
+    "xl_mind_optimize_csv"
   ],
   "resources": [
     "xl-mind://info",
     "xl-mind://doctor",
     "xl-mind://headers",
-    "xl-mind://lean-proofs"
+    "xl-mind://lean-proofs",
+    "xl-mind://receipt-schemas"
   ],
   "prompts": [
     "neuro_symbolic_qubo_audit",
     "verifiable_edge_scorer",
-    "se3_motion_audit"
+    "se3_motion_audit",
+    "conformal_calibration_audit",
+    "tropical_path_proof",
+    "symplectic_drift_check"
   ]
 }

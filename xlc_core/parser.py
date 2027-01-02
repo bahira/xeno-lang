@@ -33,6 +33,7 @@ from .ast_nodes import (
     Program,
     Return,
     Slice,
+    StaticAssert,
     StrLit,
     StructDecl,
     Ternary,
@@ -45,12 +46,12 @@ from .ast_nodes import (
 )
 
 
-_TOPLEVEL_KEYWORDS = frozenset({"fn", "struct", "const", "extern", "import"})
-_BLOCK_BREAK_KEYWORDS = frozenset({"fn", "struct", "const", "extern"})
-_STMT_STARTERS = frozenset({"let", "for", "while", "if", "return", "break", "continue"})
+_TOPLEVEL_KEYWORDS = frozenset({"fn", "struct", "const", "extern", "import", "static_assert"})
+_BLOCK_BREAK_KEYWORDS = frozenset({"fn", "struct", "const", "extern", "static_assert"})
+_STMT_STARTERS = frozenset({"let", "for", "while", "if", "return", "break", "continue", "static_assert"})
 _EXPR_FORBIDDEN_KEYWORDS = frozenset({
     "fn", "let", "for", "if", "else", "while", "return", "break", "continue",
-    "const", "struct", "extern",
+    "const", "struct", "extern", "static_assert",
 })
 
 
@@ -192,6 +193,8 @@ class Parser:
             return self.parse_extern()
         if self.at("struct"):
             return self.parse_struct()
+        if self.at("static_assert"):
+            return self.parse_static_assert()
         return self.parse_fn()
 
     def parse(self) -> Program:
@@ -262,6 +265,26 @@ class Parser:
         d.line, d.col, d.file = tok.line, tok.col, self.file
         return d
 
+    def parse_static_assert(self) -> StaticAssert:
+        tok = self.expect("static_assert")
+        self.expect("(")
+        cond = self.parse_expr()
+        msg = ""
+        if self.eat(","):
+            mtok = self.peek()
+            if mtok.kind != "str":
+                raise XLError(
+                    f"static_assert message must be a string literal, got {mtok.val!r}",
+                    mtok.line, mtok.col, self.file,
+                )
+            self.i += 1
+            msg = unescape(mtok.val, mtok.line, mtok.col)
+        self.expect(")")
+        self.eat(";")
+        node = StaticAssert(cond, msg, line=tok.line, col=tok.col)
+        node.file = self.file
+        return node
+
     def parse_struct(self, attrs: Optional[dict[str, Any]] = None) -> StructDecl:
         tok = self.expect("struct")
         name_tok = self.peek()
@@ -329,6 +352,8 @@ class Parser:
             raise XLError("@kulisch takes at most 1 string mode argument ('exact')", tok.line, tok.col, self.file)
         if "certified" in attrs and len(attrs["certified"]) > 1:
             raise XLError("@certified takes at most 1 string cert-name argument", tok.line, tok.col, self.file)
+        if "proof" in attrs and len(attrs["proof"]) != 1:
+            raise XLError("@proof takes exactly 1 string theorem-name argument", tok.line, tok.col, self.file)
         if "soa" in attrs:
             raise XLError("@soa applies to struct declarations, not functions", tok.line, tok.col, self.file)
         if attrs.get("pure"):
@@ -496,6 +521,8 @@ class Parser:
         if self.at("continue"):
             self.expect("continue")
             return Continue()
+        if self.at("static_assert"):
+            return self.parse_static_assert()
         expr = self.parse_expr()
         if self.peek().kind == "punct" and self.peek().val in (
             "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="

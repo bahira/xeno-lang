@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>XL v2.8.0 Live WASM32 SIMD128 Playground &amp; Studio</title>
+  <title>XL v2.9.0 Live WASM32 SIMD128 Playground &amp; Studio</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
     :root {
@@ -191,7 +191,7 @@
           <path d="M13.6 7.2V16.8H18.2" stroke="var(--accent)" stroke-width="1.9" stroke-linecap="square"></path>
         </svg>
         <span>XL Studio</span>
-        <span class="brand-ver">v2.8.0</span>
+        <span class="brand-ver">v2.9.0</span>
       </a>
       <nav aria-label="Primary navigation">
         <a href="index.html">Overview</a>
@@ -219,7 +219,7 @@
     <h1>Run real XL kernels &amp; preview multi-target lowering live.</h1>
     <p class="sub">
       The 5 runner cards execute the real freestanding binary <code>docs/assets/xl_unified.wasm</code>
-      compiled by <code>xlc v2.8.0</code> with an empty import object <code>{}</code>.
+      compiled by <code>xlc v2.9.0</code> with an empty import object <code>{}</code>.
       Below, the interactive Studio runs a zero-dependency in-browser XL lexer, parser, type-check,
       and C99 / WASM32 / CUDA 2D / WGSL preview emitter.
     </p>
@@ -375,7 +375,7 @@ fn score_batch_dyn(
     const XL_ATTRS = new Set([
       "export","inline","align","stream","spear_fast","parallel_det",
       "verify_freivalds","persistent","packed","warp_reduce","kulisch",
-      "certified","pure","soa","no_alloc","no_io","prop"
+      "certified","pure","soa","no_alloc","no_io","prop","proof"
     ]);
     const XL_BASE = new Set([
       "f32","f64","i8","i16","i32","i64","u8","u16","u32","u64",

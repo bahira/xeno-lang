@@ -3,7 +3,7 @@ message: "If you use this language or its benchmarks, please cite it."
 title: "XL - Xeno-AI Language"
 abstract: "A statically shaped, AI-native language compiling to C99 (AVX-512, AVX2, NEON), freestanding zero-import WASM32 SIMD128, CUDA, and WGSL, with tensor shapes in the type system, Lean 4.16.0 core proofs (0 sorry, 0 axiom), exact QUBO/Ising branch-and-bound and hybrid SE(3) Lie contact planning, RFC 8032 Ed25519 verifiable receipts, and the zero-dependency xl-mind-mcp server."
 type: software
-version: 2.8.0
+version: 2.9.0
 date-released: 2027-01-02
 license: MIT
 repository-code: "https://github.com/bahira/xeno-lang"

@@ -28,7 +28,8 @@ with TextMate highlighting (`syntaxes/xl.tmLanguage.json` synced to `xlc.ATTRS`
 and `xlc.RESERVED_FNS`), `vscode-languageclient` lifecycle management, and
 packaging ignore rules (`.vscodeignore`).
 
-- **Commands**: `xl.check`, `xl.build`, `xl.run`, `xl.test`, `xl.facts`.
+- **Commands**: `xl.check`, `xl.build`, `xl.run`, `xl.test`, `xl.facts`, `xl.init`, `xl.doctor`, `xl.fmt`, `xl.bench`.
+- **LSP v3.2 features**: `textDocument/typeDefinition`, `textDocument/documentLink` (`import`/`@certified`/`@proof`), and `textDocument/prepareCallHierarchy` (`incomingCalls`/`outgoingCalls`).
 - **Settings**: `xl.lsp.enabled`, `xl.compiler.command`, `xl.lsp.trace.server`.
 - **Generic fallback**: install `pip install xl-lang` and point any generic
   LSP client at command `xl-lsp`, language id `xl`, extension `.xl`.

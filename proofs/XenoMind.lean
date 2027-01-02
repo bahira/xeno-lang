@@ -17,6 +17,9 @@ Sections:
   7. Binary Slack-Bit Cardinality Decomposition Completeness
      (mirroring `xlc_core/verticals.py::_bounded_slack_weights`)
   8. Tropical Semiring Laws & 2×2 Symplectic Shear Determinant-1 Area Conservation
+  9. Mersenne-61 Canonical Reduction, QUBO Tie-Breaking Invariance & FWHT-`2^k`
+     Inductive Orthogonality (`IN010`, `IM010`, `N082`)
+  10. AnchorKV DP Bellman Optimality (`IN001`)
 -/
 
 namespace XenoMind
@@ -1723,6 +1726,484 @@ theorem symplectic_composition_det_one :
       symplectic_composition_det_one Ms (fun N hN => h N (List.mem_cons.mpr (Or.inr hN)))
     rw [hM, hMs]
     rfl
+
+/-! ## Section 9: Mersenne-61 Canonical Reduction, QUBO Tie-Breaking Invariance & FWHT-`2^k` Orthogonality -/
+
+/-! ### 9A. Mersenne-61 Canonical Bit-Fold Reduction (`IN010`) -/
+
+/-- Natural-number Mersenne prime modulus `2^61 - 1 = 2305843009213693951`. -/
+def M61 : Nat := 2 ^ 61 - 1
+
+theorem M61_pos : 0 < M61 := by
+  decide
+
+/-- Single-fold Mersenne-61 canonical reduction matching C99 `xeno_mod61`. -/
+def mod61Reduce (x : Nat) : Nat :=
+  let s := (x &&& M61) + (x >>> 61)
+  if s ≥ M61 then s - M61 else s
+
+private theorem M61_two_pow_eq : 2 ^ 61 = M61 + 1 := by
+  have h : 1 ≤ 2 ^ 61 := Nat.one_le_two_pow
+  unfold M61
+  omega
+
+private theorem testBit_two_pow_sub_one_pure :
+    ∀ (n i : Nat), (2 ^ n - 1).testBit i = decide (i < n)
+  | 0, i => by
+    simp [Nat.zero_testBit]
+  | n + 1, 0 => by
+    have hpow : 1 ≤ 2 ^ n := Nat.one_le_two_pow
+    have hdecomp : 2 ^ (n + 1) - 1 = 2 * (2 ^ n - 1) + 1 := by
+      rw [Nat.pow_succ, Nat.mul_comm (2 ^ n) 2]
+      omega
+    rw [hdecomp, Nat.testBit_zero]
+    have hmod : (2 * (2 ^ n - 1) + 1) % 2 = 1 := by omega
+    rw [hmod]
+    simp
+  | n + 1, i + 1 => by
+    have hpow : 1 ≤ 2 ^ n := Nat.one_le_two_pow
+    have hdecomp : 2 ^ (n + 1) - 1 = 2 * (2 ^ n - 1) + 1 := by
+      rw [Nat.pow_succ, Nat.mul_comm (2 ^ n) 2]
+      omega
+    rw [hdecomp, Nat.testBit_succ]
+    have hdiv : (2 * (2 ^ n - 1) + 1) / 2 = 2 ^ n - 1 := by omega
+    rw [hdiv, testBit_two_pow_sub_one_pure n i]
+    by_cases h : i < n
+    · rw [decide_eq_true h, decide_eq_true (Nat.succ_lt_succ h)]
+    · rw [decide_eq_false h, decide_eq_false (fun h' => h (Nat.lt_of_succ_lt_succ h'))]
+
+private theorem and_two_pow_sub_one_eq_mod (x n : Nat) :
+    x &&& (2 ^ n - 1) = x % 2 ^ n := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_and, testBit_two_pow_sub_one_pure, Nat.testBit_mod_two_pow, Bool.and_comm]
+
+private theorem two_pow_64_eq : 2 ^ 64 = 2 ^ 61 * 8 := by
+  have h : (64 : Nat) = 61 + 3 := by decide
+  rw [h, Nat.pow_add]
+
+/-- Canonical range bound: for every `x < 2^64`, `mod61Reduce x < M61`. -/
+theorem mod61Reduce_lt (x : Nat) (hx : x < 2 ^ 64) : mod61Reduce x < M61 := by
+  unfold mod61Reduce
+  have hlo : x &&& M61 = x % 2 ^ 61 := and_two_pow_sub_one_eq_mod x 61
+  have hhi : x >>> 61 = x / 2 ^ 61 := Nat.shiftRight_eq_div_pow x 61
+  rw [hlo, hhi]
+  dsimp only
+  have hpow_pos : 0 < 2 ^ 61 :=
+    Nat.lt_of_lt_of_le (by decide : 0 < 1) Nat.one_le_two_pow
+  have hlo_lt : x % 2 ^ 61 < 2 ^ 61 := Nat.mod_lt x hpow_pos
+  have hlo_le : x % 2 ^ 61 ≤ M61 := by
+    rw [M61_two_pow_eq] at hlo_lt
+    exact Nat.le_of_lt_succ hlo_lt
+  have hhi_lt : x / 2 ^ 61 < 8 := by
+    rw [two_pow_64_eq] at hx
+    rcases Nat.lt_or_ge (x / 2 ^ 61) 8 with hlt | hge
+    · exact hlt
+    · exfalso
+      have hmul : 2 ^ 61 * 8 ≤ 2 ^ 61 * (x / 2 ^ 61) := Nat.mul_le_mul_left (2 ^ 61) hge
+      have hdm : 2 ^ 61 * (x / 2 ^ 61) ≤ x := Nat.mul_div_le x (2 ^ 61)
+      exact Nat.not_lt_of_ge (Nat.le_trans hmul hdm) hx
+  have hm_gt : 8 < M61 := by decide
+  have hhi_lt_m : x / 2 ^ 61 < M61 := Nat.lt_trans hhi_lt hm_gt
+  by_cases hge : x % 2 ^ 61 + x / 2 ^ 61 ≥ M61
+  · rw [if_pos hge]
+    exact Nat.sub_lt_left_of_lt_add hge (Nat.add_lt_add_of_le_of_lt hlo_le hhi_lt_m)
+  · rw [if_neg hge]
+    exact Nat.lt_of_not_ge hge
+
+/-- Congruence preservation: `mod61Reduce x % M61 = x % M61` for all `x : Nat`. -/
+theorem mod61Reduce_mod_eq (x : Nat) : mod61Reduce x % M61 = x % M61 := by
+  unfold mod61Reduce
+  have hlo : x &&& M61 = x % 2 ^ 61 := and_two_pow_sub_one_eq_mod x 61
+  have hhi : x >>> 61 = x / 2 ^ 61 := Nat.shiftRight_eq_div_pow x 61
+  rw [hlo, hhi]
+  dsimp only
+  have hs_mod : (x % 2 ^ 61 + x / 2 ^ 61) % M61 = x % M61 := by
+    have hdecomp : x = (x % 2 ^ 61 + x / 2 ^ 61) + M61 * (x / 2 ^ 61) := by
+      have hdm : 2 ^ 61 * (x / 2 ^ 61) + x % 2 ^ 61 = x := Nat.div_add_mod x (2 ^ 61)
+      have hmul : 2 ^ 61 * (x / 2 ^ 61) = M61 * (x / 2 ^ 61) + x / 2 ^ 61 := by
+        rw [M61_two_pow_eq, Nat.add_mul, Nat.one_mul]
+      rw [hmul] at hdm
+      omega
+    have hstep : ((x % 2 ^ 61 + x / 2 ^ 61) + M61 * (x / 2 ^ 61)) % M61 =
+        (x % 2 ^ 61 + x / 2 ^ 61) % M61 :=
+      Nat.add_mul_mod_self_left (x % 2 ^ 61 + x / 2 ^ 61) M61 (x / 2 ^ 61)
+    rw [← hdecomp] at hstep
+    exact hstep.symm
+  split
+  · rename_i hge
+    rw [← Nat.mod_eq_sub_mod hge, hs_mod]
+  · exact hs_mod
+
+/-- Exact equality corollary for 64-bit inputs: `mod61Reduce x = x % M61`. -/
+theorem mod61Reduce_eq_mod (x : Nat) (hx : x < 2 ^ 64) : mod61Reduce x = x % M61 := by
+  have hlt := mod61Reduce_lt x hx
+  have hmod := mod61Reduce_mod_eq x
+  rw [Nat.mod_eq_of_lt hlt] at hmod
+  exact hmod
+
+/-! ### 9B. Canonical QUBO Tie-Breaking Invariance (`IM010`) -/
+
+/-- Canonical QUBO candidate selector over `(score, bitmask)`.
+Higher score wins; exact score ties break by smaller bitmask. -/
+def pickBest (a b : Int × Nat) : Int × Nat :=
+  if b.1 > a.1 then b
+  else if b.1 < a.1 then a
+  else if b.2 < a.2 then b
+  else a
+
+/-- Total order underlying `pickBest`: higher score first, smaller bitmask on ties. -/
+private abbrev betterLe (a b : Int × Nat) : Prop :=
+  b.1 < a.1 ∨ (b.1 = a.1 ∧ a.2 ≤ b.2)
+
+private theorem pickBest_eq_betterLe (a b : Int × Nat) :
+    pickBest a b = if betterLe a b then a else b := by
+  unfold pickBest betterLe
+  rcases a with ⟨sa, ma⟩
+  rcases b with ⟨sb, mb⟩
+  dsimp only
+  by_cases h1 : sb > sa
+  · rw [if_pos h1, if_neg (by omega)]
+  · rw [if_neg h1]
+    by_cases h2 : sb < sa
+    · rw [if_pos h2, if_pos (Or.inl h2)]
+    · rw [if_neg h2]
+      have hEq : sb = sa := by omega
+      by_cases h3 : mb < ma
+      · rw [if_pos h3, if_neg (by omega)]
+      · rw [if_neg h3, if_pos (Or.inr ⟨hEq, by omega⟩)]
+
+private theorem betterLe_refl (a : Int × Nat) : betterLe a a :=
+  Or.inr ⟨rfl, Nat.le_refl a.2⟩
+
+private theorem betterLe_antisymm {a b : Int × Nat}
+    (hab : betterLe a b) (hba : betterLe b a) : a = b := by
+  rcases a with ⟨sa, ma⟩
+  rcases b with ⟨sb, mb⟩
+  unfold betterLe at hab hba
+  dsimp only at hab hba
+  have hs : sa = sb := by omega
+  have hm : ma = mb := by omega
+  rw [hs, hm]
+
+private theorem betterLe_trans {a b c : Int × Nat}
+    (hab : betterLe a b) (hbc : betterLe b c) : betterLe a c := by
+  rcases a with ⟨sa, ma⟩
+  rcases b with ⟨sb, mb⟩
+  rcases c with ⟨sc, mc⟩
+  dsimp only [betterLe] at hab hbc ⊢
+  rcases hab with hab1 | ⟨habEq, hab2⟩
+  · rcases hbc with hbc1 | ⟨hbcEq, _⟩
+    · exact Or.inl (Int.lt_trans hbc1 hab1)
+    · rw [hbcEq]; exact Or.inl hab1
+  · rcases hbc with hbc1 | ⟨hbcEq, hbc2⟩
+    · rw [← habEq]; exact Or.inl hbc1
+    · exact Or.inr ⟨hbcEq.trans habEq, Nat.le_trans hab2 hbc2⟩
+
+private theorem betterLe_total (a b : Int × Nat) : betterLe a b ∨ betterLe b a := by
+  rcases a with ⟨sa, ma⟩
+  rcases b with ⟨sb, mb⟩
+  dsimp only [betterLe]
+  rcases Int.lt_trichotomy sb sa with hlt | heq | hgt
+  · exact Or.inl (Or.inl hlt)
+  · rcases Nat.lt_or_ge ma mb with hm | hm
+    · exact Or.inl (Or.inr ⟨heq, Nat.le_of_lt hm⟩)
+    · exact Or.inr (Or.inr ⟨heq.symm, hm⟩)
+  · exact Or.inr (Or.inl hgt)
+
+/-- Commutativity of canonical QUBO tie-breaking. -/
+theorem pickBest_comm (a b : Int × Nat) : pickBest a b = pickBest b a := by
+  rw [pickBest_eq_betterLe a b, pickBest_eq_betterLe b a]
+  by_cases hab : betterLe a b <;> by_cases hba : betterLe b a
+  · rw [if_pos hab, if_pos hba]; exact betterLe_antisymm hab hba
+  · rw [if_pos hab, if_neg hba]
+  · rw [if_neg hab, if_pos hba]
+  · exact False.elim ((betterLe_total a b).elim hab hba)
+
+/-- Associativity of canonical QUBO tie-breaking. -/
+theorem pickBest_assoc (a b c : Int × Nat) :
+    pickBest (pickBest a b) c = pickBest a (pickBest b c) := by
+  rw [pickBest_eq_betterLe a b, pickBest_eq_betterLe b c]
+  by_cases hab : betterLe a b <;> by_cases hbc : betterLe b c
+  · rw [if_pos hab, if_pos hbc, pickBest_eq_betterLe a c, pickBest_eq_betterLe a b,
+        if_pos (betterLe_trans hab hbc), if_pos hab]
+  · rw [if_pos hab, if_neg hbc]
+  · have hba : betterLe b a := (betterLe_total a b).resolve_left hab
+    rw [if_neg hab, if_pos hbc, pickBest_eq_betterLe b c, pickBest_eq_betterLe a b,
+        if_pos hbc, if_neg hab]
+  · have hba : betterLe b a := (betterLe_total a b).resolve_left hab
+    have hcb : betterLe c b := (betterLe_total b c).resolve_left hbc
+    have hca : betterLe c a := betterLe_trans hcb hba
+    rw [if_neg hab, if_neg hbc, pickBest_eq_betterLe b c, pickBest_eq_betterLe a c,
+        if_neg hbc]
+    by_cases hac : betterLe a c
+    · rw [if_pos hac]; exact (betterLe_antisymm hac hca).symm
+    · rw [if_neg hac]
+
+/-- Idempotence of canonical QUBO tie-breaking. -/
+theorem pickBest_idem (a : Int × Nat) : pickBest a a = a := by
+  rw [pickBest_eq_betterLe a a, if_pos (betterLe_refl a)]
+
+/-- Canonical `pickBest` never lowers the score compared to either operand. -/
+theorem pickBest_score_ge_left (a b : Int × Nat) : a.1 ≤ (pickBest a b).1 := by
+  rw [pickBest_eq_betterLe a b]
+  by_cases hab : betterLe a b
+  · rw [if_pos hab]; exact Int.le_refl a.1
+  · rw [if_neg hab]
+    have hba : betterLe b a := (betterLe_total a b).resolve_left hab
+    unfold betterLe at hba
+    omega
+
+theorem pickBest_score_ge_right (a b : Int × Nat) : b.1 ≤ (pickBest a b).1 := by
+  rw [pickBest_comm]
+  exact pickBest_score_ge_left b a
+
+/-- Order-independence of folding `pickBest` over any permutation of candidates:
+the optimal score and canonical winning bitmask are invariant to branch traversal order. -/
+theorem fold_pickBest_perm_invariant {xs ys : List (Int × Nat)}
+    (hp : xs.Perm ys) (init : Int × Nat) :
+    xs.foldl pickBest init = ys.foldl pickBest init := by
+  induction hp generalizing init with
+  | nil => rfl
+  | cons x _ ih =>
+    simp only [List.foldl_cons]
+    exact ih (pickBest init x)
+  | swap x y l =>
+    simp only [List.foldl_cons]
+    have hstep : pickBest (pickBest init y) x = pickBest (pickBest init x) y := by
+      rw [pickBest_assoc, pickBest_comm y x, ← pickBest_assoc]
+    rw [hstep]
+  | trans _ _ ih1 ih2 =>
+    exact (ih1 init).trans (ih2 init)
+
+/-! ### 9C. Inductive FWHT-`2^k` Orthogonality (`N082`) -/
+
+/-- Sum of squared entries of an integer vector. -/
+def sumSq : List Int → Int
+  | [] => 0
+  | x :: xs => x * x + sumSq xs
+
+theorem sumSq_append : ∀ (a b : List Int), sumSq (a ++ b) = sumSq a + sumSq b
+  | [], b => by simp [sumSq]
+  | x :: xs, b => by
+    simp only [List.cons_append, sumSq, sumSq_append xs b]
+    omega
+
+private theorem sumSq_take_drop (m : Nat) (v : List Int) :
+    sumSq (v.take m) + sumSq (v.drop m) = sumSq v := by
+  rw [← sumSq_append, List.take_append_drop]
+
+private theorem butterfly_energy_pair (x y : Int) :
+    (x + y) * (x + y) + (x - y) * (x - y) = 2 * (x * x + y * y) := by
+  simp only [Int.add_mul, Int.mul_add, Int.sub_mul, Int.mul_sub]
+  have hcomm : y * x = x * y := Int.mul_comm y x
+  have h2a : 2 * (x * x) = x * x + x * x := by
+    rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul, Int.one_mul]
+  have h2b : 2 * (y * y) = y * y + y * y := by
+    rw [show (2 : Int) = 1 + 1 from rfl, Int.add_mul, Int.one_mul]
+  rw [hcomm, h2a, h2b]
+  omega
+
+private theorem sumSq_zipWith_add_sub :
+    ∀ (a b : List Int), a.length = b.length →
+      sumSq (List.zipWith (· + ·) a b) + sumSq (List.zipWith (· - ·) a b) =
+        2 * (sumSq a + sumSq b)
+  | [], [], _ => by simp [sumSq]
+  | x :: xs, y :: ys, hlen => by
+    have htail_len : xs.length = ys.length := by simp at hlen; omega
+    have hih := sumSq_zipWith_add_sub xs ys htail_len
+    have hpair := butterfly_energy_pair x y
+    simp only [List.zipWith_cons_cons, sumSq]
+    simp only [Int.mul_add] at hpair hih ⊢
+    omega
+
+/-- Unnormalized inductive `2^k`-point Fast Walsh-Hadamard transform `H_{2^k} = H_2 ⊗ H_{2^{k-1}}`. -/
+def fwhtPow2 : Nat → List Int → List Int
+  | 0, v => v
+  | k + 1, v =>
+    let half := 2 ^ k
+    let fu := fwhtPow2 k (v.take half)
+    let fw := fwhtPow2 k (v.drop half)
+    List.zipWith (· + ·) fu fw ++ List.zipWith (· - ·) fu fw
+
+private theorem two_pow_succ_add (k : Nat) : 2 ^ (k + 1) = 2 ^ k + 2 ^ k := by
+  rw [Nat.pow_succ, Nat.mul_two]
+
+/-- Length preservation for `fwhtPow2`: maps length `2^k` vectors to length `2^k`. -/
+theorem fwhtPow2_length : ∀ (k : Nat) (v : List Int),
+    v.length = 2 ^ k → (fwhtPow2 k v).length = 2 ^ k
+  | 0, v, hv => hv
+  | k + 1, v, hv => by
+    unfold fwhtPow2
+    have hsucc : 2 ^ (k + 1) = 2 ^ k + 2 ^ k := two_pow_succ_add k
+    have htake : (v.take (2 ^ k)).length = 2 ^ k := by
+      rw [List.length_take, hv, hsucc]; omega
+    have hdrop : (v.drop (2 ^ k)).length = 2 ^ k := by
+      rw [List.length_drop, hv, hsucc]; omega
+    have hfu : (fwhtPow2 k (v.take (2 ^ k))).length = 2 ^ k := fwhtPow2_length k _ htake
+    have hfw : (fwhtPow2 k (v.drop (2 ^ k))).length = 2 ^ k := fwhtPow2_length k _ hdrop
+    simp only [List.length_append, List.length_zipWith, hfu, hfw, Nat.min_self, ← hsucc]
+
+/-- Inductive `FWHT-2^k` scaled Parseval energy conservation for all `k : Nat`:
+`sumSq (fwhtPow2 k v) = 2^k * sumSq v`. -/
+theorem fwhtPow2_energy_scale : ∀ (k : Nat) (v : List Int),
+    v.length = 2 ^ k →
+    sumSq (fwhtPow2 k v) = ((2 ^ k : Nat) : Int) * sumSq v
+  | 0, v, _ => by
+    simp [fwhtPow2]
+  | k + 1, v, hv => by
+    unfold fwhtPow2
+    have hsucc : 2 ^ (k + 1) = 2 ^ k + 2 ^ k := two_pow_succ_add k
+    have htake : (v.take (2 ^ k)).length = 2 ^ k := by
+      rw [List.length_take, hv, hsucc]; omega
+    have hdrop : (v.drop (2 ^ k)).length = 2 ^ k := by
+      rw [List.length_drop, hv, hsucc]; omega
+    have hfu_len : (fwhtPow2 k (v.take (2 ^ k))).length = 2 ^ k := fwhtPow2_length k _ htake
+    have hfw_len : (fwhtPow2 k (v.drop (2 ^ k))).length = 2 ^ k := fwhtPow2_length k _ hdrop
+    rw [sumSq_append,
+        sumSq_zipWith_add_sub _ _ (hfu_len.trans hfw_len.symm),
+        fwhtPow2_energy_scale k (v.take (2 ^ k)) htake,
+        fwhtPow2_energy_scale k (v.drop (2 ^ k)) hdrop,
+        ← Int.mul_add,
+        sumSq_take_drop (2 ^ k) v,
+        ← Int.mul_assoc]
+    have hpow_cast : (2 : Int) * ((2 ^ k : Nat) : Int) = ((2 ^ (k + 1) : Nat) : Int) := by
+      rw [Nat.pow_succ, Nat.mul_comm (2 ^ k) 2]
+      push_cast
+      rfl
+    rw [hpow_cast]
+
+/-- Instantiation certifying `group=64` (`k = 6`, `2^6 = 64`). -/
+theorem fwht64_energy_scale (v : List Int) (hv : v.length = 64) :
+    sumSq (fwhtPow2 6 v) = 64 * sumSq v := by
+  exact fwhtPow2_energy_scale 6 v hv
+
+/-! ## Section 10: AnchorKV DP Bellman Optimality (`IN001`) -/
+
+/-- Minimum of `f t` over all `t` with `0 ≤ t ≤ m`. -/
+def minOver : Nat → (Nat → Nat) → Nat
+  | 0, f => f 0
+  | m + 1, f => Nat.min (minOver m f) (f (m + 1))
+
+theorem minOver_le : ∀ (m t : Nat) (f : Nat → Nat), t ≤ m → minOver m f ≤ f t
+  | 0, t, f, ht => by
+    have : t = 0 := by omega
+    subst this
+    exact Nat.le_refl (f 0)
+  | m + 1, t, f, ht => by
+    unfold minOver
+    by_cases heq : t = m + 1
+    · subst heq
+      exact Nat.min_le_right _ _
+    · exact Nat.le_trans (Nat.min_le_left _ _) (minOver_le m t f (by omega))
+
+/-- Total cost of an ordered sequence of partition boundaries `[p₀, p₁, ..., pₘ]`. -/
+def partCost (segCost : Nat → Nat → Nat) : List Nat → Nat
+  | [] => 0
+  | [_] => 0
+  | a :: b :: rest => segCost a b + partCost segCost (b :: rest)
+
+/-- Predicate asserting a list of partition boundaries is non-decreasing. -/
+def isNonDecreasing : List Nat → Prop
+  | [] => True
+  | [_] => True
+  | a :: b :: rest => a ≤ b ∧ isNonDecreasing (b :: rest)
+
+/-- Validity predicate for `inner` cut points partitioning `[lo, hi]`. -/
+def ValidPartition (lo hi : Nat) (inner : List Nat) : Prop :=
+  isNonDecreasing (lo :: inner ++ [hi])
+
+/-- Bellman optimal DP cost for partitioning `[0, len]` using `k` cut points. -/
+def dpOpt (segCost : Nat → Nat → Nat) : Nat → Nat → Nat
+  | 0, len => segCost 0 len
+  | k + 1, len => minOver len (fun t => dpOpt segCost k t + segCost t len)
+
+private theorem partCost_append_two (segCost : Nat → Nat → Nat) :
+    ∀ (xs : List Nat) (t n : Nat),
+      partCost segCost (xs ++ [t, n]) = partCost segCost (xs ++ [t]) + segCost t n
+  | [], t, n => by
+    simp [partCost]
+  | [a], t, n => by
+    simp [partCost]
+  | a :: b :: rest, t, n => by
+    have hih := partCost_append_two segCost (b :: rest) t n
+    simp only [List.cons_append, partCost] at hih ⊢
+    rw [hih, Nat.add_assoc]
+
+private theorem validPartition_snoc_inv :
+    ∀ (xs : List Nat) (t n : Nat),
+      isNonDecreasing (xs ++ [t, n]) → isNonDecreasing (xs ++ [t]) ∧ t ≤ n
+  | [], t, n, h => by
+    simp only [List.nil_append, isNonDecreasing] at h ⊢
+    exact ⟨trivial, h.1⟩
+  | [a], t, n, h => by
+    simp only [List.cons_append, List.nil_append, isNonDecreasing] at h ⊢
+    exact ⟨⟨h.1, trivial⟩, h.2.1⟩
+  | a :: b :: rest, t, n, h => by
+    simp only [List.cons_append, isNonDecreasing] at h ⊢
+    have hih := validPartition_snoc_inv (b :: rest) t n h.2
+    exact ⟨⟨h.1, hih.1⟩, hih.2⟩
+
+private theorem anchorkv_dp_le_partition_rev (segCost : Nat → Nat → Nat) :
+    ∀ (k n : Nat) (inner : List Nat),
+      inner.length = k →
+      ValidPartition 0 n inner →
+      dpOpt segCost k n ≤ partCost segCost (0 :: inner ++ [n])
+  | 0, _, [], _, _ => Nat.le_refl _
+  | 0, _, _ :: _, hlen, _ => nomatch hlen
+  | k + 1, n, inner, hlen, hvalid => by
+    cases hr : inner.reverse with
+    | nil =>
+      have h0 : inner.length = 0 := by
+        rw [← List.length_reverse, hr]
+        rfl
+      rw [h0] at hlen
+      exact nomatch hlen
+    | cons t revPrefix =>
+      have hinner : inner = revPrefix.reverse ++ [t] := by
+        have hrev := List.reverse_reverse inner
+        rw [hr, List.reverse_cons] at hrev
+        exact hrev.symm
+      have hpre_len : revPrefix.reverse.length = k := by
+        rw [hinner, List.length_append] at hlen
+        exact Nat.succ.inj hlen
+      have hform : (0 :: inner ++ [n]) = ((0 :: revPrefix.reverse) ++ [t, n]) := by
+        rw [hinner, List.cons_append, List.cons_append, List.append_assoc]
+        rfl
+      have hvalid_split : isNonDecreasing ((0 :: revPrefix.reverse) ++ [t]) ∧ t ≤ n := by
+        unfold ValidPartition at hvalid
+        rw [hform] at hvalid
+        exact validPartition_snoc_inv (0 :: revPrefix.reverse) t n hvalid
+      have hpre_valid : ValidPartition 0 t revPrefix.reverse := hvalid_split.1
+      have hih : dpOpt segCost k t ≤ partCost segCost (0 :: revPrefix.reverse ++ [t]) :=
+        anchorkv_dp_le_partition_rev segCost k t revPrefix.reverse hpre_len hpre_valid
+      have hbell : dpOpt segCost (k + 1) n ≤ dpOpt segCost k t + segCost t n :=
+        minOver_le n t (fun s => dpOpt segCost k s + segCost s n) hvalid_split.2
+      have hcost : partCost segCost (0 :: inner ++ [n]) =
+          partCost segCost (0 :: revPrefix.reverse ++ [t]) + segCost t n := by
+        rw [hform, partCost_append_two]
+      rw [hcost]
+      exact Nat.le_trans hbell (Nat.add_le_add_right hih (segCost t n))
+
+/-- AnchorKV DP Bellman optimality (`IN001`): `dpOpt` is at most the cost of EVERY
+valid `k`-cut partition of `[0, n]`. -/
+theorem anchorkv_dp_le_partition (segCost : Nat → Nat → Nat)
+    (k n : Nat) (inner : List Nat)
+    (hlen : inner.length = k)
+    (hvalid : ValidPartition 0 n inner) :
+    dpOpt segCost k n ≤ partCost segCost (0 :: inner ++ [n]) :=
+  anchorkv_dp_le_partition_rev segCost k n inner hlen hvalid
+
+/-- Monotonicity in the cut budget `k`: adding one extra cut never increases the
+optimal cost when zero-length trailing segments have zero cost (`segCost n n = 0`). -/
+theorem anchorkv_dp_monotone_k (segCost : Nat → Nat → Nat)
+    (k n : Nat) (hzero : segCost n n = 0) :
+    dpOpt segCost (k + 1) n ≤ dpOpt segCost k n := by
+  have h := minOver_le n n (fun t => dpOpt segCost k t + segCost t n) (Nat.le_refl n)
+  dsimp only at h
+  simp only [dpOpt]
+  rw [hzero, Nat.add_zero] at h
+  exact h
 
 end XenoMind
 

@@ -1,0 +1,285 @@
+// lib/gorilla.xl — Clean-room compressed-domain base-243 ternary dot product
+// (IM044) and lossless Gorilla XOR leading/trailing-zero codec for IEEE-754
+// u32/f32 bitstreams (IM048).
+//
+// SPDX-License-Identifier: MIT
+//
+// Preserves -0.0, subnormals, infinities, and exact NaN payloads bit-for-bit.
+// Zero heap allocation, zero I/O; compiles to strict ISO C99 and freestanding
+// 0-import WASM32 SIMD128. Only read-only b243_ternary_dot_f32 carries @pure.
+
+// Compressed-domain dot product of 5-trits/byte base-243 packed weights (each
+// byte in [0, 242], digits 0/1/2 mapping to trits -1/0/+1 matching xl_b243_pack5)
+// against FP32 activations x[n]. Uses zero unpack buffer.
+@export
+@pure
+@no_alloc
+@no_io
+fn b243_ternary_dot_f32(
+  packed: u8[n_bytes],
+  x: f32[n],
+  n_bytes: usize,
+  n: usize
+) -> f32 {
+  if n == 0 || n_bytes == 0 {
+    return 0.0
+  }
+  let acc: f32 = 0.0
+  for bi in 0..n_bytes {
+    let base: usize = bi * 5
+    if base >= n { break }
+    let c: u32 = u32(packed[bi])
+    if c > 242 { c = c % 243 }
+    let d0: u32 = c % 3
+    c = c / 3
+    let d1: u32 = c % 3
+    c = c / 3
+    let d2: u32 = c % 3
+    c = c / 3
+    let d3: u32 = c % 3
+    let d4: u32 = c / 3
+
+    if base + 5 <= n {
+      acc += f32(i32(d0) - 1) * x[base]
+      acc += f32(i32(d1) - 1) * x[base + 1]
+      acc += f32(i32(d2) - 1) * x[base + 2]
+      acc += f32(i32(d3) - 1) * x[base + 3]
+      acc += f32(i32(d4) - 1) * x[base + 4]
+    } else {
+      if base < n { acc += f32(i32(d0) - 1) * x[base] }
+      if base + 1 < n { acc += f32(i32(d1) - 1) * x[base + 1] }
+      if base + 2 < n { acc += f32(i32(d2) - 1) * x[base + 2] }
+      if base + 3 < n { acc += f32(i32(d3) - 1) * x[base + 3] }
+      if base + 4 < n { acc += f32(i32(d4) - 1) * x[base + 4] }
+    }
+  }
+  return acc
+}
+
+fn gorilla_clz_u32(x: u32) -> u32 {
+  if x == 0 { return 32 }
+  let cnt: u32 = 0
+  let v: u32 = x
+  if (v & 0xFFFF0000) == 0 { cnt += 16; v = v << 16 }
+  if (v & 0xFF000000) == 0 { cnt += 8; v = v << 8 }
+  if (v & 0xF0000000) == 0 { cnt += 4; v = v << 4 }
+  if (v & 0xC0000000) == 0 { cnt += 2; v = v << 2 }
+  if (v & 0x80000000) == 0 { cnt += 1 }
+  return cnt
+}
+
+fn gorilla_ctz_u32(x: u32) -> u32 {
+  if x == 0 { return 32 }
+  let cnt: u32 = 0
+  let v: u32 = x
+  if (v & 0x0000FFFF) == 0 { cnt += 16; v = v >> 16 }
+  if (v & 0x000000FF) == 0 { cnt += 8; v = v >> 8 }
+  if (v & 0x0000000F) == 0 { cnt += 4; v = v >> 4 }
+  if (v & 0x00000003) == 0 { cnt += 2; v = v >> 2 }
+  if (v & 0x00000001) == 0 { cnt += 1 }
+  return cnt
+}
+
+fn gorilla_mask_u32(nbits: u32) -> u32 {
+  if nbits >= 32 { return 0xFFFFFFFF }
+  if nbits == 0 { return 0 }
+  return (u32(1) << nbits) - 1
+}
+
+// Writes nbits (1..32) LSB-first at bit_pos into zero-initialized out_words.
+fn gorilla_write_bits(
+  out_words: u32[cap],
+  cap: usize,
+  bit_pos: usize,
+  val: u32,
+  nbits: u32
+) -> void {
+  let widx: usize = bit_pos >> 5
+  let boff: u32 = u32(bit_pos & 31)
+  let lo_bits: u32 = 32 - boff
+  let masked: u32 = val & gorilla_mask_u32(nbits)
+  out_words[widx] = out_words[widx] | (masked << boff)
+  if nbits > lo_bits && widx + 1 < cap {
+    out_words[widx + 1] = out_words[widx + 1] | (masked >> lo_bits)
+  }
+}
+
+// Reads nbits (1..32) LSB-first from in_words starting at bit_pos.
+fn gorilla_read_bits(
+  in_words: u32[cap],
+  cap: usize,
+  bit_pos: usize,
+  nbits: u32
+) -> u32 {
+  let widx: usize = bit_pos >> 5
+  let boff: u32 = u32(bit_pos & 31)
+  let lo_bits: u32 = 32 - boff
+  let raw: u32 = in_words[widx] >> boff
+  if nbits > lo_bits && widx + 1 < cap {
+    raw = raw | (in_words[widx + 1] << lo_bits)
+  }
+  return raw & gorilla_mask_u32(nbits)
+}
+
+// Lossless Gorilla XOR encoder for u32 (or bitcast IEEE-754 f32) streams.
+// Stream format (LSB-first in u32 words):
+//   - raw 32-bit value data[0]
+//   - for each subsequent value, xor_val = data[i] ^ prev:
+//       * xor_val == 0: 1-bit tag `0`
+//       * reuse previous window (lead >= prev_lead && trail >= prev_trail):
+//         2-bit tag `10`, then (32 - prev_lead - prev_trail) significant bits
+//       * new window:
+//         2-bit tag `11`, 5-bit lead (0..31), 5-bit (sig_bits - 1) (0..31),
+//         then sig_bits significant bits
+// Returns total encoded bit count (>= 0), or -1 if out_words capacity is insufficient.
+@export
+@no_alloc
+@no_io
+fn gorilla_xor_encode_u32(
+  data: u32[n],
+  n: usize,
+  out_words: u32[out_cap],
+  out_cap: usize
+) -> i64 {
+  for i in 0..out_cap {
+    out_words[i] = 0
+  }
+  if n == 0 {
+    return 0
+  }
+  let cap_bits: usize = out_cap * 32
+  if cap_bits < 32 {
+    return -1
+  }
+
+  let bit_pos: usize = 0
+  let prev: u32 = data[0]
+  gorilla_write_bits(out_words, out_cap, bit_pos, prev, 32)
+  bit_pos += 32
+
+  let prev_lead: u32 = 32
+  let prev_trail: u32 = 0
+  let has_window: i32 = 0
+
+  for i in 1..n {
+    let cur: u32 = data[i]
+    let xv: u32 = cur ^ prev
+    if xv == 0 {
+      if bit_pos + 1 > cap_bits { return -1 }
+      gorilla_write_bits(out_words, out_cap, bit_pos, 0, 1)
+      bit_pos += 1
+    } else {
+      let lead: u32 = gorilla_clz_u32(xv)
+      let trail: u32 = gorilla_ctz_u32(xv)
+      let sig_bits: u32 = 32 - lead - trail
+      if has_window != 0 && lead >= prev_lead && trail >= prev_trail {
+        let prev_sig: u32 = 32 - prev_lead - prev_trail
+        if bit_pos + 2 + usize(prev_sig) > cap_bits { return -1 }
+        // Tag `1` then `0` (LSB-first: bit 0 = 1, bit 1 = 0 -> value 1).
+        gorilla_write_bits(out_words, out_cap, bit_pos, 1, 2)
+        bit_pos += 2
+        gorilla_write_bits(out_words, out_cap, bit_pos, xv >> prev_trail, prev_sig)
+        bit_pos += usize(prev_sig)
+      } else {
+        if bit_pos + 12 + usize(sig_bits) > cap_bits { return -1 }
+        // Tag 11b (value 3), 5-bit lead, 5-bit (sig_bits - 1).
+        gorilla_write_bits(out_words, out_cap, bit_pos, 3, 2)
+        bit_pos += 2
+        gorilla_write_bits(out_words, out_cap, bit_pos, lead, 5)
+        bit_pos += 5
+        gorilla_write_bits(out_words, out_cap, bit_pos, sig_bits - 1, 5)
+        bit_pos += 5
+        gorilla_write_bits(out_words, out_cap, bit_pos, xv >> trail, sig_bits)
+        bit_pos += usize(sig_bits)
+        prev_lead = lead
+        prev_trail = trail
+        has_window = 1
+      }
+    }
+    prev = cur
+  }
+  return i64(bit_pos)
+}
+
+// Lossless Gorilla XOR decoder matching gorilla_xor_encode_u32.
+// Reads at most in_cap * 32 bits (and <= bit_len when bit_len > 0) and writes
+// exactly n u32 words into out_data. Returns number of decoded elements (n),
+// or -1 on truncated/corrupt input stream.
+@export
+@no_alloc
+@no_io
+fn gorilla_xor_decode_u32(
+  in_words: u32[in_cap],
+  in_cap: usize,
+  bit_len: i64,
+  out_data: u32[n],
+  n: usize
+) -> i64 {
+  if n == 0 {
+    return 0
+  }
+  let cap_bits: usize = in_cap * 32
+  let limit_bits: usize = cap_bits
+  if bit_len < 0 {
+    return -1
+  }
+  if bit_len > 0 {
+    let bl: usize = usize(bit_len)
+    if bl > cap_bits { return -1 }
+    limit_bits = bl
+  }
+  if limit_bits < 32 {
+    return -1
+  }
+
+  let bit_pos: usize = 0
+  let prev: u32 = gorilla_read_bits(in_words, in_cap, bit_pos, 32)
+  bit_pos += 32
+  out_data[0] = prev
+
+  let prev_lead: u32 = 32
+  let prev_trail: u32 = 0
+  let has_window: i32 = 0
+
+  for i in 1..n {
+    if bit_pos + 1 > limit_bits { return -1 }
+    let tag0: u32 = gorilla_read_bits(in_words, in_cap, bit_pos, 1)
+    bit_pos += 1
+    if tag0 == 0 {
+      out_data[i] = prev
+    } else {
+      if bit_pos + 1 > limit_bits { return -1 }
+      let tag1: u32 = gorilla_read_bits(in_words, in_cap, bit_pos, 1)
+      bit_pos += 1
+      if tag1 == 0 {
+        if has_window == 0 { return -1 }
+        let prev_sig: u32 = 32 - prev_lead - prev_trail
+        if bit_pos + usize(prev_sig) > limit_bits { return -1 }
+        let sig: u32 = gorilla_read_bits(in_words, in_cap, bit_pos, prev_sig)
+        bit_pos += usize(prev_sig)
+        let cur: u32 = prev ^ (sig << prev_trail)
+        out_data[i] = cur
+        prev = cur
+      } else {
+        if bit_pos + 10 > limit_bits { return -1 }
+        let lead: u32 = gorilla_read_bits(in_words, in_cap, bit_pos, 5)
+        bit_pos += 5
+        let sig_m1: u32 = gorilla_read_bits(in_words, in_cap, bit_pos, 5)
+        bit_pos += 5
+        let sig_bits: u32 = sig_m1 + 1
+        if lead + sig_bits > 32 { return -1 }
+        let trail: u32 = 32 - lead - sig_bits
+        if bit_pos + usize(sig_bits) > limit_bits { return -1 }
+        let sig: u32 = gorilla_read_bits(in_words, in_cap, bit_pos, sig_bits)
+        bit_pos += usize(sig_bits)
+        let cur: u32 = prev ^ (sig << trail)
+        out_data[i] = cur
+        prev = cur
+        prev_lead = lead
+        prev_trail = trail
+        has_window = 1
+      }
+    }
+  }
+  return i64(n)
+}

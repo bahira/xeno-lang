@@ -3,20 +3,20 @@
 
 Zero-dependency stdio MCP `2025-06-18` JSON-RPC 2.0 server bundled with `xl-lang`. Auto-detects and echoes NDJSON (`\n`-delimited) or `Content-Length` framing; diagnostics go strictly to stderr.
 
-- **Package:** `xl-lang==2.8.0` (Python `>=3.10`, `dependencies = []`)
-- **Server:** `xl-mind-mcp` v`2.8.0` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
+- **Package:** `xl-lang==2.9.0` (Python `>=3.10`, `dependencies = []`)
+- **Server:** `xl-mind-mcp` v`2.9.0` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
 - **Source:** [`xlc_core/mcp_mind.py`](../xlc_core/mcp_mind.py), [`xl_mind_mcp.py`](../xl_mind_mcp.py), [`xlc_core/verticals.py`](../xlc_core/verticals.py)
 - **Manifest:** [`mcp-server.json`](../mcp-server.json), [`smithery.yaml`](../smithery.yaml)
 
 ## Install & Verify
 
 ```bash
-pip install xl-lang==2.8.0
+pip install xl-lang==2.9.0
 xl-mind-mcp --self-test
 xl-mind-mcp --print-config
 ```
 
-`--self-test` executes an in-process `initialize` handshake, checks `tools/list` (15 tools with `outputSchema`), `resources/templates/list`, depth DoS guard (`-32602`), `structuredContent`, runs `xl_mind_doctor`, and solves an `NQ=4` Ising instance verified against brute force.
+`--self-test` executes an in-process `initialize` handshake, checks `tools/list` (21 tools with `outputSchema`), `resources/templates/list`, depth DoS guard (`-32602`), `structuredContent`, sandbox policy flags (`--allow-tools`, `--read-only`, `--no-exec`), runs `xl_mind_doctor`, and solves an `NQ=4` Ising instance verified against brute force.
 
 ## Client Configurations
 
@@ -77,7 +77,7 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 
 ## Capabilities
 
-### Tools (15)
+### Tools (21)
 
 | Tool | Purpose | Key Arguments |
 | --- | --- | --- |
@@ -96,10 +96,20 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 | `xl_mind_verify_wasm` | Adversarial WASM zero-import, `0xFD` SIMD128, start-section, duplicate-export, memory-limit & SHA-256 auditor | `path` or `wasm_base64` (`<= 4 MiB`) |
 | `xl_mind_verify_chain` | Verify Merkle-linked decision receipt chains (`prev_receipt_sha256`, monotonic `chain.index`, Ed25519 signatures) | `receipts` |
 | `xl_mind_conformal_predict` | Pure-stdlib exact `Fraction` finite-sample split-conformal prediction quantile & optional signed `xl.mind.conformal.receipt.v1` | `calibration_scores`, `alpha`, optional `candidate_scores`, `point_prediction`, `sign`, `sign_seed_hex` |
+| `xl_mind_tropical_solve` | Pure-Python tropical semiring (`min_plus_mm`, `max_plus_mm`, `floyd_warshall`, `viterbi`); rejects NaN and negative cycles | `op`, `a`/`b` or `dist` or `initial`/`trans`/`emit` |
+| `xl_mind_symplectic_sim` | FP64 Hamiltonian/symplectic integrator (`verlet`, `yoshida4`, `kepler`) matching `lib/symplectic.xl` with drift tracking | `method`, `dt`, `steps`, `q0`, `p0`, optional `omega2`, `mu` |
+| `xl_mind_compile_inequality` | Compile signed linear inequality `sum_i coeffs[i]*x_i <= rhs` (`x_i in {0,1}`) into a symmetric QUBO penalty matrix with minimal binary slack | `coeffs`, `rhs`, optional `penalty` |
+| `xl_mind_diff_receipts` | Semantic diff between two XENO-MIND receipts (schema, objective delta, flipped bits, added/removed IDs, chain gap, changed fields) | `receipt_a`, `receipt_b` |
+| `xl_mind_fmt_xl` | Canonical, idempotent, comment- and string-safe XL formatter (`xlc_core.fmt`) | `source`, optional `indent_size`, `insert_spaces` |
+| `xl_mind_optimize_csv` | Optimize inline CSV vertical (`portfolio`, `placement`, `scheduling`) with optional sparse `edge_list_csv` and Ed25519 signing | `domain`, `csv_text`, optional `edge_list_csv`, `target_k`, `max_per_sector`, `risk_weight`, `fatigue_weight`, `penalty`, `decomp`, `block_size`, `max_sweeps`, `max_nodes`, `sign_seed_hex` |
 
-All 15 tools expose MCP `2025-06-18` `outputSchema` definitions and return both `content` (text JSON) and `structuredContent` on success. Incoming JSON-RPC requests enforce an iterative nesting-depth DoS guard (`<= 64`, returning `-32602`).
+All 21 tools expose MCP `2025-06-18` `outputSchema` definitions and return both `content` (text JSON) and `structuredContent` on success. Incoming JSON-RPC requests enforce an iterative nesting-depth DoS guard (`<= 64`, returning `-32602`), and sandbox flags restrict execution surface:
 
-### Resources (4) & Resource Templates (2)
+```bash
+xl-mind-mcp --allow-tools xl_mind_info,xl_mind_verify_receipt --read-only --no-exec
+```
+
+### Resources (5) & Resource Templates (2)
 
 | URI | MIME Type | Contents |
 | --- | --- | --- |
@@ -107,16 +117,20 @@ All 15 tools expose MCP `2025-06-18` `outputSchema` definitions and return both 
 | `xl-mind://doctor` | `application/json` | Live self-test diagnostics across core C headers and optional WASM assets |
 | `xl-mind://headers` | `application/json` | Installed `share/xl/runtime/*.h` headers with byte sizes and SHA-256 digests |
 | `xl-mind://lean-proofs` | `application/json` | Machine-checked Lean 4 proof manifest/status from `proofs/XenoMind.lean` |
+| `xl-mind://receipt-schemas` | `application/json` | Strict JSON Schemas for vertical, score, SE(3), and conformal Ed25519 receipt envelopes |
 | `xl-mind://header/{name}` | `text/plain` | Individual bundled `runtime/*.h` header via `resources/templates/list` (path-traversal blocked) |
 | `xl-mind://stdlib/{mod}` | `text/plain` | Individual bundled `lib/*.xl` stdlib module via `resources/templates/list` (path-traversal blocked) |
 
-### Prompts (3)
+### Prompts (6)
 
 | Name | Arguments | Workflow |
 | --- | --- | --- |
 | `neuro_symbolic_qubo_audit` | `problem_summary?`, `variables?` | Doctor check -> encode QUBO/Ising -> `xl_mind_solve_qubo` -> inspect certification -> `xl_mind_tans_cycle_check` |
 | `verifiable_edge_scorer` | `wasm_path?`, `domain?` | `xl_mind_pot_verify` (`none` & `logit`) -> `xl_mind_lie_rollout` -> optional `xl_mind_optimize_vertical` + `xl_mind_verify_receipt` |
 | `se3_motion_audit` | `scenario?`, `horizon?` | Hybrid SE(3) contact planning (`xl_mind_plan_se3`), `xl.mind.se3.receipt.v1` emission, and `xl_mind_verify_receipt` audit |
+| `conformal_calibration_audit` | `alpha?`, `n_cal?` | Audit finite-sample split-conformal calibration set, exact rational rank, and signed conformal receipt |
+| `tropical_path_proof` | `op?`, `nodes?` | Verify tropical semiring (`min_plus_mm`, `max_plus_mm`, `floyd_warshall`, `viterbi`) shortest paths or decoding |
+| `symplectic_drift_check` | `method?`, `dt?`, `steps?` | Verify Hamiltonian energy and angular-momentum drift across Verlet, Yoshida-4, or Kepler integrators |
 
 ## Quickstart Walkthrough
 
@@ -175,7 +189,7 @@ For listing on **Smithery**, **PulseMCP**, or **`modelcontextprotocol/servers`**
 ```json
 {
   "name": "xl-mind-mcp",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",

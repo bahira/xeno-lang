@@ -70,7 +70,7 @@ def test_output_schema_and_structured_content() -> None:
     t_list = srv.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
     assert isinstance(t_list, dict)
     tools = t_list["result"]["tools"]
-    assert len(tools) == 15
+    assert len(tools) == 21
     for tool in tools:
         assert "outputSchema" in tool, f"Missing outputSchema on {tool['name']}"
         assert tool["outputSchema"].get("type") == "object"

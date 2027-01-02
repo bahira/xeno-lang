@@ -1,4 +1,4 @@
-"""Host bindings generators (.h, C++17 .hpp, zero-dep Python ctypes, zero-dep JS/TS WASM) and `xlc build`."""
+"""Host bindings generators (.h, C++17 .hpp, zero-dep Python ctypes, zero-dep JS/TS WASM, zero-dep Rust FFI, CMake/pkg-config) and `xlc build`."""
 from __future__ import annotations
 
 import ctypes
@@ -42,7 +42,7 @@ from .codegen_c import (
     validate_program_certs,
 )
 from .paths import default_c_flags, find_runtime_dir
-from .wasm import verify_wasm_zero_imports
+from .wasm import has_wasm_toolchain, verify_wasm_zero_imports
 
 _PY_CTYPE = {
     "f32": "ctypes.c_float",
@@ -953,21 +953,35 @@ def emit_js_wrapper(
         "  if (source != null && typeof source === 'object' && !(source instanceof Uint8Array) && !(source instanceof ArrayBuffer) && !(source instanceof URL)) {",
         "    source = source.source ?? DEFAULT_WASM;",
         "  }",
-        "  let bytes;",
+        "  let instance;",
         "  if (source instanceof Uint8Array || source instanceof ArrayBuffer) {",
-        "    bytes = source;",
+        "    ({ instance } = await WebAssembly.instantiate(source, {}));",
         "  } else if (typeof process !== 'undefined' && process.versions?.node && ((source instanceof URL && source.protocol === 'file:') || (typeof source === 'string' && !/^https?:\\/\\//i.test(source)))) {",
         "    const { readFile } = await import('node:fs/promises');",
         "    const pathOrUrl = (typeof source === 'string' && source.startsWith('file://'))",
         "      ? (await import('node:url')).fileURLToPath(source)",
         "      : source;",
-        "    bytes = await readFile(pathOrUrl);",
+        "    const bytes = await readFile(pathOrUrl);",
+        "    ({ instance } = await WebAssembly.instantiate(bytes, {}));",
         "  } else {",
         "    const resp = await fetch(source);",
         "    if (!resp.ok) throw new Error(`Failed to fetch WASM: ${resp.status}`);",
-        "    bytes = await resp.arrayBuffer();",
+        "    if (typeof WebAssembly.instantiateStreaming === 'function') {",
+        "      const fallbackResp = typeof resp.clone === 'function' ? resp.clone() : null;",
+        "      try {",
+        "        ({ instance } = await WebAssembly.instantiateStreaming(resp, {}));",
+        "        if (fallbackResp && fallbackResp.body && typeof fallbackResp.body.cancel === 'function') {",
+        "          fallbackResp.body.cancel().catch(() => {});",
+        "        }",
+        "      } catch (_streamErr) {",
+        "        const bytes = await (fallbackResp || resp).arrayBuffer();",
+        "        ({ instance } = await WebAssembly.instantiate(bytes, {}));",
+        "      }",
+        "    } else {",
+        "      const bytes = await resp.arrayBuffer();",
+        "      ({ instance } = await WebAssembly.instantiate(bytes, {}));",
+        "    }",
         "  }",
-        "  const { instance } = await WebAssembly.instantiate(bytes, {});",
         "  _checkZeroImports(instance);",
         "  const exp = instance.exports;",
         "  const hasArena = typeof exp.xl_wasm_reset === 'function' && typeof exp.xl_wasm_alloc === 'function';",
@@ -1174,6 +1188,351 @@ def _compile_shared_lib(
         raise XLError(f"failed to build shared library:\n{r.stderr}")
 
 
+_RUST_SCALAR = {
+    "f32": "f32",
+    "f64": "f64",
+    "i8": "i8",
+    "i16": "i16",
+    "i32": "i32",
+    "i64": "i64",
+    "u8": "u8",
+    "u16": "u16",
+    "u32": "u32",
+    "u64": "u64",
+    "usize": "usize",
+    "bool": "bool",
+    "void": "()",
+}
+
+_RUST_KEYWORDS = {
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+    "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct",
+    "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+    "async", "await", "dyn", "abstract", "become", "box", "do", "final",
+    "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+    "union",
+}
+
+
+def _safe_rust_ident(name: str) -> str:
+    ident = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not ident or ident[0].isdigit():
+        ident = "xl_" + ident
+    if ident in _RUST_KEYWORDS:
+        ident += "_"
+    return ident
+
+
+def _safe_rust_crate_name(stem: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9_]", "_", stem).lower()
+    if not name or name[0].isdigit():
+        name = "xl_" + name
+    if name in _RUST_KEYWORDS:
+        name += "_"
+    return name
+
+
+def _rust_manifest_skip_reason(entry: dict[str, Any]) -> Optional[str]:
+    ret_base = entry.get("ret_base") or "void"
+    if ret_base not in _RUST_SCALAR:
+        return f"unsupported return type: {entry.get('ret', ret_base)}"
+    for arg in entry.get("args", []):
+        base = arg.get("base", "")
+        if base == "str" or base.startswith("view") or base not in _RUST_SCALAR or base == "void":
+            return f"unsupported parameter {arg.get('name', '?')}: {arg.get('type', base)}"
+        if arg.get("ptr") and not arg.get("array"):
+            return f"unsupported raw pointer parameter {arg.get('name', '?')}: {arg.get('type', base)}"
+    return None
+
+
+def emit_cmake_config(
+    stem: str,
+    *,
+    target: str = "c",
+    lib_name: Optional[str] = None,
+    header_name: Optional[str] = None,
+    cpp_header_name: Optional[str] = None,
+) -> str:
+    """Emit a CMake package config (<stem>Config.cmake) for a built C or C++ kernel artifact."""
+    safe = re.sub(r"[^A-Za-z0-9_]", "_", stem) or "xl_module"
+    hdr = header_name or f"{safe}.h"
+    c_src = f"{safe}.c"
+    lines = [
+        f"# SPDX-License-Identifier: MIT",
+        f"# Generated by xlc for target={target}",
+        f'set({safe}_FOUND TRUE)',
+        f'set({safe}_INCLUDE_DIRS "${{CMAKE_CURRENT_LIST_DIR}}")',
+        f'set({safe}_C_HEADER "${{CMAKE_CURRENT_LIST_DIR}}/{hdr}")',
+    ]
+    if target == "cpp" and lib_name:
+        hpp = cpp_header_name or f"{safe}.hpp"
+        lines.extend([
+            f'set({safe}_CPP_HEADER "${{CMAKE_CURRENT_LIST_DIR}}/{hpp}")',
+            f'set({safe}_LIBRARIES "${{CMAKE_CURRENT_LIST_DIR}}/{lib_name}")',
+            f"if(NOT TARGET xl::{safe})",
+            f"  add_library(xl::{safe} SHARED IMPORTED)",
+            f"  set_target_properties(xl::{safe} PROPERTIES",
+            f'    IMPORTED_LOCATION "${{CMAKE_CURRENT_LIST_DIR}}/{lib_name}"',
+            f'    INTERFACE_INCLUDE_DIRECTORIES "${{CMAKE_CURRENT_LIST_DIR}}"',
+            f"  )",
+            f"endif()",
+        ])
+    else:
+        lines.extend([
+            f'set({safe}_SOURCES "${{CMAKE_CURRENT_LIST_DIR}}/{c_src}")',
+            f"if(NOT TARGET xl::{safe})",
+            f"  add_library(xl::{safe} INTERFACE)",
+            f'  target_sources(xl::{safe} INTERFACE "${{CMAKE_CURRENT_LIST_DIR}}/{c_src}")',
+            f'  target_include_directories(xl::{safe} INTERFACE "${{CMAKE_CURRENT_LIST_DIR}}")',
+            f"  if(UNIX)",
+            f"    target_link_libraries(xl::{safe} INTERFACE m)",
+            f"  endif()",
+            f"endif()",
+        ])
+    lines.append("")
+    return "\n".join(lines)
+
+
+def emit_pkg_config(
+    stem: str,
+    *,
+    version: str = "2.9.0",
+    target: str = "c",
+) -> str:
+    """Emit a pkg-config metadata file (<stem>.pc) for a built C or C++ kernel artifact."""
+    safe = re.sub(r"[^A-Za-z0-9_]", "_", stem) or "xl_module"
+    lines = [
+        "prefix=${pcfiledir}",
+        "exec_prefix=${prefix}",
+        "libdir=${exec_prefix}",
+        "includedir=${prefix}",
+        "",
+        f"Name: {safe}",
+        f"Description: XL compiled kernel package ({safe}, target={target})",
+        f"Version: {version}",
+        "Cflags: -I${includedir}",
+    ]
+    if target == "cpp":
+        lines.append(f"Libs: -L${{libdir}} -l{safe}")
+        lines.append("Libs.private: -lm")
+    else:
+        lines.append("Libs.private: -lm")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def emit_rust_bindings(
+    manifest: list[dict[str, Any]],
+    stem: str,
+    c_header_name: str,
+    *,
+    written_map: Optional[dict[str, set[str]]] = None,
+) -> dict[str, str]:
+    """Emit a zero-dependency Rust FFI crate (Cargo.toml, build.rs, src/lib.rs) wrapping C exports."""
+    crate_name = _safe_rust_crate_name(stem)
+    safe_link = re.sub(r"[^A-Za-z0-9_]", "_", stem) or "xl_module"
+    c_file = f"{stem}.c"
+
+    cargo_toml = "\n".join([
+        "# SPDX-License-Identifier: MIT",
+        "[package]",
+        f'name = "{crate_name}"',
+        'version = "0.1.0"',
+        'edition = "2021"',
+        'build = "build.rs"',
+        "",
+        "[lib]",
+        f'name = "{crate_name}"',
+        'crate-type = ["rlib"]',
+        "",
+    ])
+
+    build_rs = "\n".join([
+        "// SPDX-License-Identifier: MIT",
+        "use std::env;",
+        "use std::path::PathBuf;",
+        "use std::process::{Command, Stdio};",
+        "",
+        "fn pick_cc() -> String {",
+        '    if let Ok(cc) = env::var("CC") {',
+        "        if !cc.trim().is_empty() {",
+        "            return cc;",
+        "        }",
+        "    }",
+        '    for cand in ["cc", "clang", "gcc"] {',
+        '        if let Ok(status) = Command::new(cand)',
+        '            .arg("--version")',
+        "            .stdout(Stdio::null())",
+        "            .stderr(Stdio::null())",
+        "            .status()",
+        "        {",
+        "            if status.success() {",
+        "                return cand.to_string();",
+        "            }",
+        "        }",
+        "    }",
+        '    "cc".to_string()',
+        "}",
+        "",
+        "fn main() {",
+        '    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));',
+        '    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));',
+        f"    let c_src = manifest_dir.join({json.dumps(c_file)});",
+        f"    let hdr = manifest_dir.join({json.dumps(c_header_name)});",
+        '    let rt_dir = manifest_dir.join("runtime");',
+        f"    let obj_path = out_dir.join({json.dumps(safe_link + '.o')});",
+        f"    let lib_path = out_dir.join({json.dumps('lib' + safe_link + '.a')});",
+        "",
+        '    println!("cargo:rerun-if-changed={}", c_src.display());',
+        '    println!("cargo:rerun-if-changed={}", hdr.display());',
+        "",
+        "    let cc = pick_cc();",
+        "    let mut cmd = Command::new(&cc);",
+        '    cmd.args(["-std=c99", "-O3", "-c"]);',
+        '    #[cfg(not(target_os = "windows"))]',
+        '    cmd.arg("-fPIC");',
+        "    if rt_dir.is_dir() {",
+        '        let rt_hdr = rt_dir.join("xl_runtime.h");',
+        "        if rt_hdr.is_file() {",
+        '            println!("cargo:rerun-if-changed={}", rt_hdr.display());',
+        "        }",
+        '        cmd.arg(format!("-I{}", rt_dir.display()));',
+        '    } else if let Ok(env_rt) = env::var("XL_RUNTIME_DIR") {',
+        "        if !env_rt.trim().is_empty() {",
+        '            cmd.arg(format!("-I{}", env_rt));',
+        "        }",
+        "    } else {",
+        '        cmd.arg(format!("-I{}", manifest_dir.display()));',
+        "    }",
+        '    cmd.arg(&c_src).arg("-o").arg(&obj_path);',
+        '    let status = cmd.status().unwrap_or_else(|e| panic!("failed to run {}: {}", cc, e));',
+        '    assert!(status.success(), "{} failed to compile {}", cc, c_src.display());',
+        "",
+        '    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());',
+        "    let ar_status = Command::new(&ar)",
+        '        .args(["rcs"])',
+        "        .arg(&lib_path)",
+        "        .arg(&obj_path)",
+        "        .status()",
+        '        .unwrap_or_else(|e| panic!("failed to run {}: {}", ar, e));',
+        '    assert!(ar_status.success(), "{} failed to archive {}", ar, lib_path.display());',
+        "",
+        '    println!("cargo:rustc-link-search=native={}", out_dir.display());',
+        f'    println!("cargo:rustc-link-lib=static={safe_link}");',
+        '    #[cfg(not(target_os = "windows"))]',
+        '    println!("cargo:rustc-link-lib=m");',
+        "}",
+        "",
+    ])
+
+    extern_lines: list[str] = []
+    wrapper_lines: list[str] = []
+    for entry in manifest:
+        name = entry.get("name", "")
+        reason = _rust_manifest_skip_reason(entry)
+        if reason is not None:
+            extern_lines.append(f"    // skipped export: {name} ({reason})")
+            wrapper_lines.append(f"// skipped export: {name} ({reason})")
+            continue
+        args = entry.get("args", [])
+        ret_base = entry.get("ret_base") or "void"
+        ret_rs = _RUST_SCALAR[ret_base]
+        fn_written = written_map.get(name) if written_map is not None else None
+        dim_names = {
+            str(a["name"]): str(a["base"])
+            for a in args
+            if not a.get("array") and a.get("base") in ("usize", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
+        }
+
+        ffi_params: list[str] = []
+        wrap_params: list[str] = []
+        call_args: list[str] = []
+        asserts: list[str] = []
+        for a in args:
+            raw_an = str(a["name"])
+            an = _safe_rust_ident(raw_an)
+            base_rs = _RUST_SCALAR[str(a["base"])]
+            if a.get("array"):
+                is_mut = True if fn_written is None else (raw_an in fn_written)
+                if is_mut:
+                    ffi_params.append(f"{an}: *mut {base_rs}")
+                    wrap_params.append(f"{an}: &mut [{base_rs}]")
+                    call_args.append(f"{an}.as_mut_ptr()")
+                else:
+                    ffi_params.append(f"{an}: *const {base_rs}")
+                    wrap_params.append(f"{an}: &[{base_rs}]")
+                    call_args.append(f"{an}.as_ptr()")
+                dims = a.get("dims") or []
+                if isinstance(a.get("len"), int) and a["len"] >= 0:
+                    need = int(a["len"])
+                    asserts.append(
+                        f'    assert!({an}.len() >= {need}, "slice `{an}` too short: expected >= {need}, got {{}}", {an}.len());'
+                    )
+                elif dims and all(
+                    isinstance(d, int) or (isinstance(d, str) and d in dim_names) for d in dims
+                ):
+                    terms: list[str] = []
+                    for d in dims:
+                        if isinstance(d, int):
+                            terms.append(f"{d}usize")
+                        else:
+                            dn = _safe_rust_ident(d)
+                            db = dim_names[d]
+                            if db == "usize":
+                                terms.append(dn)
+                            else:
+                                terms.append(f'usize::try_from({dn}).expect("negative or overflowing dimension `{dn}`")')
+                    expr = terms[0]
+                    for t in terms[1:]:
+                        expr = f'({expr}).checked_mul({t}).expect("dimension overflow for `{an}`")'
+                    asserts.append(f"    let _min_{an}: usize = {expr};")
+                    asserts.append(
+                        f'    assert!({an}.len() >= _min_{an}, "slice `{an}` too short: expected >= {{}}, got {{}}", _min_{an}, {an}.len());'
+                    )
+            else:
+                ffi_params.append(f"{an}: {base_rs}")
+                wrap_params.append(f"{an}: {base_rs}")
+                call_args.append(an)
+
+        ffi_ret = "" if ret_base == "void" else f" -> {ret_rs}"
+        wrap_ret = "" if ret_base == "void" else f" -> {ret_rs}"
+        safe_fn = _safe_rust_ident(name)
+        extern_lines.append(f"    pub fn xl_{name}({', '.join(ffi_params)}){ffi_ret};")
+        wrapper_lines.append(f"/// Safe wrapper around `xl_{name}` (from `{c_header_name}`).")
+        wrapper_lines.append(f"pub fn {safe_fn}({', '.join(wrap_params)}){wrap_ret} {{")
+        wrapper_lines.extend(asserts)
+        wrapper_lines.append(f"    unsafe {{ xl_{name}({', '.join(call_args)}) }}")
+        wrapper_lines.append("}")
+        wrapper_lines.append("")
+
+    lib_rs = "\n".join([
+        "// SPDX-License-Identifier: MIT",
+        f"// Zero-dependency Rust FFI bindings for {stem} (header: {c_header_name}).",
+        "#![allow(dead_code, non_snake_case, non_camel_case_types, clippy::too_many_arguments, clippy::missing_safety_doc)]",
+        "",
+        'extern "C" {',
+        *extern_lines,
+        "}",
+        "",
+        *wrapper_lines,
+    ])
+    return {
+        "Cargo.toml": cargo_toml,
+        "build.rs": build_rs,
+        "src/lib.rs": lib_rs,
+    }
+
+
+def _skipped_rust_exports(manifest: list[dict[str, Any]]) -> list[dict[str, str]]:
+    skipped: list[dict[str, str]] = []
+    for entry in manifest:
+        reason = _rust_manifest_skip_reason(entry)
+        if reason is not None:
+            skipped.append({"name": str(entry.get("name", "")), "reason": reason})
+    return skipped
+
+
 def build_artifacts(
     prog: Program,
     input_path: str,
@@ -1189,7 +1548,15 @@ def build_artifacts(
     cc: Optional[str] = None,
     cflags: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    """Build C/header, C++17 header + shared lib, zero-dep Python ctypes, or zero-import JS/TS WASM."""
+    """Build C/header, C++17 header + shared lib, zero-dep Python ctypes, zero-import JS/TS WASM, or zero-dep Rust FFI."""
+    if target == "js":
+        ok_wasm, wasm_detail = has_wasm_toolchain(cc) if cc else has_wasm_toolchain()
+        if not ok_wasm:
+            raise XLError(
+                f"wasm32 toolchain unavailable for target='js': {wasm_detail} "
+                "(install clang + wasm-ld)"
+            )
+
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stem = Path(input_path).stem
@@ -1209,14 +1576,26 @@ def build_artifacts(
         cg.certs = verified
         c_code = cg.generate()
         h_code = emit_c_header(prog, ck, header_name=f"{safe_stem}.h", include_runtime=False)
+        cmake_code = emit_cmake_config(safe_stem, target="c", header_name=f"{safe_stem}.h")
+        pc_code = emit_pkg_config(safe_stem, target="c")
         man = manifest_entries(prog, ck, cg, target="c", certs=verified)
         c_path = out / f"{safe_stem}.c"
         h_path = out / f"{safe_stem}.h"
+        cmake_path = out / f"{safe_stem}Config.cmake"
+        pc_path = out / f"{safe_stem}.pc"
         m_path = out / f"{safe_stem}_manifest.json"
         c_path.write_text(c_code, encoding="utf-8")
         h_path.write_text(h_code, encoding="utf-8")
+        cmake_path.write_text(cmake_code, encoding="utf-8")
+        pc_path.write_text(pc_code, encoding="utf-8")
         m_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
-        return {"target": "c", "files": [str(c_path), str(h_path), str(m_path)], "manifest": man}
+        return {
+            "target": "c",
+            "files": [str(c_path), str(h_path), str(cmake_path), str(pc_path), str(m_path)],
+            "cmake": str(cmake_path),
+            "pkg_config": str(pc_path),
+            "manifest": man,
+        }
 
     if target == "cpp":
         cg = Codegen(prog, ck, bounds_check=bounds_check, line_directives=line_directives)
@@ -1229,24 +1608,41 @@ def build_artifacts(
         man = manifest_entries(prog, ck, cg, target="c", certs=verified)
         ext = _shared_lib_ext()
         lib_name = f"lib{safe_stem}{ext}"
+        cmake_code = emit_cmake_config(
+            safe_stem,
+            target="cpp",
+            lib_name=lib_name,
+            header_name=f"{safe_stem}.h",
+            cpp_header_name=f"{safe_stem}.hpp",
+        )
+        pc_code = emit_pkg_config(safe_stem, target="cpp")
         c_path = out / f"{safe_stem}.c"
         h_path = out / f"{safe_stem}.h"
         hpp_path = out / f"{safe_stem}.hpp"
         so_path = out / lib_name
+        cmake_path = out / f"{safe_stem}Config.cmake"
+        pc_path = out / f"{safe_stem}.pc"
         m_path = out / f"{safe_stem}_manifest.json"
         c_path.write_text(c_code, encoding="utf-8")
         h_path.write_text(h_code, encoding="utf-8")
         _compile_shared_lib(c_path, so_path, cc=cc, cflags=cflags)
         skipped = _skipped_exports(prog, ck, cg, "cpp")
         hpp_path.write_text(hpp_code, encoding="utf-8")
+        cmake_path.write_text(cmake_code, encoding="utf-8")
+        pc_path.write_text(pc_code, encoding="utf-8")
         m_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
         return {
             "target": "cpp",
-            "files": [str(c_path), str(h_path), str(so_path), str(hpp_path), str(m_path)],
+            "files": [
+                str(c_path), str(h_path), str(so_path), str(hpp_path),
+                str(cmake_path), str(pc_path), str(m_path),
+            ],
             "lib": str(so_path),
             "header": str(hpp_path),
             "c_header": str(h_path),
             "wrapper": str(hpp_path),
+            "cmake": str(cmake_path),
+            "pkg_config": str(pc_path),
             "skipped_exports": skipped,
             "manifest": man,
         }
@@ -1276,6 +1672,51 @@ def build_artifacts(
             "files": [str(c_path), str(h_path), str(so_path), str(py_path), str(m_path)],
             "lib": str(so_path),
             "wrapper": str(py_path),
+            "skipped_exports": skipped,
+            "manifest": man,
+        }
+
+    if target == "rust":
+        cg = Codegen(prog, ck, bounds_check=bounds_check, line_directives=line_directives)
+        cg.certs = verified
+        c_code = cg.generate()
+        h_name = f"{safe_stem}.h"
+        h_code = emit_c_header(prog, ck, header_name=h_name, include_runtime=False)
+        man = manifest_entries(prog, ck, cg, target="c", certs=verified)
+        written_map = {
+            name: _written_array_params(fn, params)
+            for name, params, _ret, fn in _exported_items(prog, ck, cg)
+        }
+        rust_files = emit_rust_bindings(man, safe_stem, h_name, written_map=written_map)
+        c_path = out / f"{safe_stem}.c"
+        h_path = out / h_name
+        m_path = out / f"{safe_stem}_manifest.json"
+        c_path.write_text(c_code, encoding="utf-8")
+        h_path.write_text(h_code, encoding="utf-8")
+        m_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
+        emitted: list[str] = [str(c_path), str(h_path)]
+        for rel_path, content in rust_files.items():
+            dst = out / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(content, encoding="utf-8")
+            emitted.append(str(dst))
+        rt_hdr_src = find_runtime_dir() / "xl_runtime.h"
+        if rt_hdr_src.is_file():
+            rt_hdr_dst = out / "runtime" / "xl_runtime.h"
+            rt_hdr_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(rt_hdr_src, rt_hdr_dst)
+            emitted.append(str(rt_hdr_dst))
+        emitted.append(str(m_path))
+        skipped = _skipped_rust_exports(man)
+        return {
+            "target": "rust",
+            "files": emitted,
+            "crate_dir": str(out),
+            "cargo_toml": str(out / "Cargo.toml"),
+            "build_rs": str(out / "build.rs"),
+            "lib_rs": str(out / "src" / "lib.rs"),
+            "c_header": str(h_path),
+            "wrapper": str(out / "src" / "lib.rs"),
             "skipped_exports": skipped,
             "manifest": man,
         }
@@ -1325,7 +1766,7 @@ def build_artifacts(
             "manifest": man,
         }
 
-    raise XLError(f"unsupported build target: {target!r} (expected c, cpp, python, or js)")
+    raise XLError(f"unsupported build target: {target!r} (expected c, cpp, python, js, or rust)")
 
 
 def run_xl_program(

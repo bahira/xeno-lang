@@ -11,12 +11,17 @@ Security guarantees:
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import ctypes
 import hashlib
 import json
 import math
 import re
 import struct
+import time
+from collections.abc import Iterable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -26,7 +31,12 @@ _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 ALLOWED_SCHEMAS = frozenset({"kernelforge.bernstein_cert/1.0"})
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 _SIG_DOMAIN = b"xl-cert-v1:"
+_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+_PEM_BEGIN = "-----BEGIN PUBLIC KEY-----"
+_PEM_END = "-----END PUBLIC KEY-----"
+_OPENSSH_ALG = b"ssh-ed25519"
 
 
 def safe_cert_symbol(name: str) -> str:
@@ -104,23 +114,188 @@ def _canonical_sha256(cert: dict[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _parse_pubkey_hex(pubkey_or_path: str, error_cls: type[Exception]) -> str:
-    s = pubkey_or_path.strip()
+def _decode_pem_pubkey_hex(text: str, error_cls: type[Exception]) -> str:
+    stripped = text.strip()
+    if not stripped.startswith(_PEM_BEGIN) or not stripped.endswith(_PEM_END):
+        raise error_cls("invalid PEM Ed25519 public key envelope")
+    body = stripped[len(_PEM_BEGIN) : -len(_PEM_END)]
+    b64 = "".join(body.split())
+    try:
+        der = base64.b64decode(b64.encode("ascii"), validate=True)
+    except (ValueError, binascii.Error, UnicodeEncodeError):
+        raise error_cls("invalid base64 in PEM Ed25519 public key") from None
+    if len(der) != len(_ED25519_SPKI_PREFIX) + 32 or not der.startswith(_ED25519_SPKI_PREFIX):
+        raise error_cls("invalid RFC 8410 Ed25519 SPKI DER payload")
+    return der[len(_ED25519_SPKI_PREFIX) :].hex()
+
+
+def _decode_openssh_pubkey_hex(text: str, error_cls: type[Exception]) -> str:
+    parts = text.strip().split(None, 2)
+    if len(parts) < 2 or parts[0] != "ssh-ed25519":
+        raise error_cls("invalid OpenSSH Ed25519 public key format")
+    try:
+        blob = base64.b64decode(parts[1].encode("ascii"), validate=True)
+    except (ValueError, binascii.Error, UnicodeEncodeError):
+        raise error_cls("invalid base64 in OpenSSH Ed25519 public key") from None
+    if len(blob) < 4:
+        raise error_cls("truncated OpenSSH Ed25519 public key blob")
+    alg_len = struct.unpack(">I", blob[:4])[0]
+    offset = 4
+    if offset + alg_len + 4 > len(blob):
+        raise error_cls("truncated OpenSSH Ed25519 algorithm field")
+    alg = blob[offset : offset + alg_len]
+    offset += alg_len
+    if alg != _OPENSSH_ALG:
+        raise error_cls(f"unsupported OpenSSH key type: {alg!r}")
+    key_len = struct.unpack(">I", blob[offset : offset + 4])[0]
+    offset += 4
+    if key_len != 32 or offset + key_len != len(blob):
+        raise error_cls("invalid OpenSSH Ed25519 key payload length")
+    return blob[offset : offset + 32].hex()
+
+
+def _parse_pubkey_text(text: str, error_cls: type[Exception]) -> Optional[str]:
+    s = text.strip()
     if _HEX64_RE.match(s):
         return s.lower()
-    p = Path(s)
-    if p.is_file():
+    if s.startswith(_PEM_BEGIN):
+        return _decode_pem_pubkey_hex(s, error_cls)
+    if s.startswith("ssh-ed25519 "):
+        return _decode_openssh_pubkey_hex(s, error_cls)
+    return None
+
+
+def export_pubkey_pem(pubkey_hex: str, error_cls: type[Exception] = ValueError) -> str:
+    """Export an Ed25519 public key as RFC 8410 SubjectPublicKeyInfo PEM."""
+    norm_hex = parse_pubkey_any(pubkey_hex, error_cls=error_cls)
+    der = _ED25519_SPKI_PREFIX + bytes.fromhex(norm_hex)
+    b64 = base64.b64encode(der).decode("ascii")
+    return f"{_PEM_BEGIN}\n{b64}\n{_PEM_END}\n"
+
+
+def export_pubkey_openssh(
+    pubkey_hex: str,
+    comment: str = "",
+    error_cls: type[Exception] = ValueError,
+) -> str:
+    """Export an Ed25519 public key in OpenSSH ``ssh-ed25519`` single-line format."""
+    norm_hex = parse_pubkey_any(pubkey_hex, error_cls=error_cls)
+    pk_bytes = bytes.fromhex(norm_hex)
+    blob = (
+        struct.pack(">I", len(_OPENSSH_ALG))
+        + _OPENSSH_ALG
+        + struct.pack(">I", len(pk_bytes))
+        + pk_bytes
+    )
+    b64 = base64.b64encode(blob).decode("ascii")
+    clean_comment = comment.strip()
+    if "\n" in clean_comment or "\r" in clean_comment:
+        raise error_cls("OpenSSH public key comment must not contain newlines")
+    if clean_comment:
+        return f"ssh-ed25519 {b64} {clean_comment}"
+    return f"ssh-ed25519 {b64}"
+
+
+def parse_pubkey_any(pubkey_or_path: str, error_cls: type[Exception] = ValueError) -> str:
+    """Parse an Ed25519 public key from 64-hex, RFC 8410 PEM, OpenSSH, or a key file."""
+    if not isinstance(pubkey_or_path, str):
+        raise error_cls(f"invalid Ed25519 public key (expected string): {pubkey_or_path!r}")
+    s = pubkey_or_path.strip()
+    parsed = _parse_pubkey_text(s, error_cls)
+    if parsed is not None:
+        return parsed
+    try:
+        p = Path(s)
+        is_file = p.is_file()
+    except OSError:
+        is_file = False
+    if is_file:
         txt = p.read_text(encoding="utf-8").strip()
-        if _HEX64_RE.match(txt):
-            return txt.lower()
+        parsed_file = _parse_pubkey_text(txt, error_cls)
+        if parsed_file is not None:
+            return parsed_file
         try:
             obj = json.loads(txt)
-            pk = obj.get("public_key") or obj.get("ed25519_pubkey")
-            if isinstance(pk, str) and _HEX64_RE.match(pk.strip()):
-                return pk.strip().lower()
+            if isinstance(obj, dict):
+                pk = obj.get("public_key") or obj.get("ed25519_pubkey")
+                if isinstance(pk, str):
+                    parsed_json = _parse_pubkey_text(pk, error_cls)
+                    if parsed_json is not None:
+                        return parsed_json
         except json.JSONDecodeError:
             pass
-    raise error_cls(f"invalid Ed25519 public key (expected 64-hex or key file): {pubkey_or_path!r}")
+    raise error_cls(
+        f"invalid Ed25519 public key (expected 64-hex, PEM, OpenSSH, or key file): {pubkey_or_path!r}"
+    )
+
+
+def _parse_pubkey_hex(pubkey_or_path: str, error_cls: type[Exception]) -> str:
+    return parse_pubkey_any(pubkey_or_path, error_cls=error_cls)
+
+
+def _parse_timestamp(value: Any, field: str, error_cls: type[Exception]) -> float:
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        if not math.isfinite(ts) or ts < 0.0:
+            raise error_cls(f"invalid {field} timestamp: {value!r}")
+        return ts
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or "\n" in s or "\r" in s:
+            raise error_cls(f"invalid {field} timestamp: {value!r}")
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            raise error_cls(f"invalid ISO-8601 {field} timestamp: {value!r}") from None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    raise error_cls(f"invalid {field} timestamp: {value!r}")
+
+
+def _validate_key_id(value: Any, error_cls: type[Exception], *, cert_name: str = "") -> str:
+    prefix = f"certificate {cert_name!r}: " if cert_name else ""
+    if not isinstance(value, str) or not value or not _KEY_ID_RE.match(value):
+        raise error_cls(f"{prefix}invalid key_id {value!r}")
+    return value
+
+
+def _validate_rotation_metadata(
+    cert: dict[str, Any],
+    name: str,
+    error_cls: type[Exception],
+    *,
+    revoked_key_ids: Optional[Iterable[str]] = None,
+    now: Optional[Union[int, float, str, datetime]] = None,
+) -> None:
+    if "key_id" in cert:
+        kid = _validate_key_id(cert["key_id"], error_cls, cert_name=name)
+        if revoked_key_ids is not None:
+            revoked = set(revoked_key_ids)
+            if kid in revoked:
+                raise error_cls(f"certificate {name!r}: key_id {kid!r} is revoked")
+
+    has_issued = "issued_at" in cert
+    has_expires = "expires_at" in cert
+    if not has_issued and not has_expires:
+        return
+
+    iss_ts = _parse_timestamp(cert["issued_at"], "issued_at", error_cls) if has_issued else None
+    exp_ts = _parse_timestamp(cert["expires_at"], "expires_at", error_cls) if has_expires else None
+    if iss_ts is not None and exp_ts is not None and exp_ts <= iss_ts:
+        raise error_cls(
+            f"certificate {name!r}: expires_at ({cert['expires_at']!r}) must be after issued_at ({cert['issued_at']!r})"
+        )
+    now_ts = _parse_timestamp(now, "now", error_cls) if now is not None else time.time()
+    if iss_ts is not None and now_ts < iss_ts:
+        raise error_cls(f"certificate {name!r}: not yet valid (issued_at={cert['issued_at']!r})")
+    if exp_ts is not None and now_ts >= exp_ts:
+        raise error_cls(f"certificate {name!r}: expired (expires_at={cert['expires_at']!r})")
 
 
 def verify_cert_payload(
@@ -129,8 +304,10 @@ def verify_cert_payload(
     *,
     expected_pubkey: Optional[str] = None,
     require_signature: bool = False,
+    revoked_key_ids: Optional[Iterable[str]] = None,
+    now: Optional[Union[int, float, str, datetime]] = None,
 ) -> dict[str, Any]:
-    """Validate schema, numeric bounds, SHA-256, and optional Ed25519 signature.
+    """Validate schema, numeric bounds, SHA-256, optional rotation metadata, and Ed25519 signature.
 
     Matches bahira/kernel-forge (kernelforge/bernstein.py:249-262):
         unsigned = {k: v for k, v in cert.items() if k not in ("sha256", "ed25519_pubkey", "ed25519_sig")}
@@ -183,6 +360,8 @@ def verify_cert_payload(
     ):
         raise error_cls(f"certificate {name!r}: sup_bound must be finite >= 0.0, got {sup_bound!r}")
 
+    _validate_rotation_metadata(cert, name, error_cls, revoked_key_ids=revoked_key_ids, now=now)
+
     expected = _canonical_sha256(cert)
     if expected.lower() != sha.lower():
         raise error_cls(
@@ -230,8 +409,18 @@ def sign_cert_payload(
     cert: dict[str, Any],
     private_seed_hex: str,
     error_cls: type[Exception] = ValueError,
+    *,
+    key_id: Optional[str] = None,
+    issued_at: Optional[Union[int, float, str]] = None,
+    expires_at: Optional[Union[int, float, str]] = None,
+    revoked_key_ids: Optional[Iterable[str]] = None,
+    now: Optional[Union[int, float, str, datetime]] = None,
 ) -> dict[str, Any]:
-    """Attach `ed25519_pubkey` and `ed25519_sig` while preserving content-addressed `sha256`."""
+    """Attach `ed25519_pubkey` and `ed25519_sig` while preserving content-addressed `sha256`.
+
+    Optional key-rotation metadata (`key_id`, `issued_at`, `expires_at`) is bound
+    into the canonical SHA-256 and signature only when provided.
+    """
     seed_s = private_seed_hex.strip()
     if not _HEX64_RE.match(seed_s):
         raise error_cls("Ed25519 private seed must be 64 hex characters (32 bytes)")
@@ -239,12 +428,27 @@ def sign_cert_payload(
     pub_bytes = ed25519.public_key_from_seed(seed)
     pub_hex = pub_bytes.hex()
     base = {k: v for k, v in cert.items() if k not in ("sha256", "ed25519_sig", "ed25519_pubkey")}
+    if key_id is not None:
+        base["key_id"] = _validate_key_id(key_id, error_cls)
+    if issued_at is not None:
+        _parse_timestamp(issued_at, "issued_at", error_cls)
+        base["issued_at"] = issued_at
+    if expires_at is not None:
+        _parse_timestamp(expires_at, "expires_at", error_cls)
+        base["expires_at"] = expires_at
     sha = _canonical_sha256(base)
     base["sha256"] = sha
     base["ed25519_pubkey"] = pub_hex
     msg = _SIG_DOMAIN + pub_bytes + bytes.fromhex(sha)
     base["ed25519_sig"] = ed25519.sign(seed, msg).hex()
-    return verify_cert_payload(base, error_cls=error_cls, expected_pubkey=pub_hex, require_signature=True)
+    return verify_cert_payload(
+        base,
+        error_cls=error_cls,
+        expected_pubkey=pub_hex,
+        require_signature=True,
+        revoked_key_ids=revoked_key_ids,
+        now=now,
+    )
 
 
 def cert_verification_mode(cert: dict[str, Any]) -> str:
@@ -260,6 +464,8 @@ def load_and_verify_cert(
     *,
     expected_pubkey: Optional[str] = None,
     require_signature: bool = False,
+    revoked_key_ids: Optional[Iterable[str]] = None,
+    now: Optional[Union[int, float, str, datetime]] = None,
 ) -> dict[str, Any]:
     """Load a cert JSON from path (or accept a dict) and verify integrity (+ optional Ed25519)."""
     if isinstance(path_or_dict, dict):
@@ -275,6 +481,8 @@ def load_and_verify_cert(
         error_cls=error_cls,
         expected_pubkey=expected_pubkey,
         require_signature=require_signature,
+        revoked_key_ids=revoked_key_ids,
+        now=now,
     )
 
 

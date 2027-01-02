@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="XL v2.8.0 — deterministic AI kernel compiler and certified runtime targeting C99, AVX-512 VNNI, zero-import WASM32 SIMD128, CUDA, WGSL, and Lean 4.16.0 proofs.">
-  <title>XL · xeno-lang v2.8.0 — Deterministic AI Kernel Compiler</title>
+  <meta name="description" content="XL v2.9.0 — deterministic AI kernel compiler and certified runtime targeting C99, AVX-512 VNNI, zero-import WASM32 SIMD128, CUDA, WGSL, and Lean 4.16.0 proofs.">
+  <title>XL · xeno-lang v2.9.0 — Deterministic AI Kernel Compiler</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <style>
     :root {
@@ -1107,7 +1107,7 @@
           <path d="M13.6 7.2V16.8H18.2" stroke="var(--signal)" stroke-width="1.9" stroke-linecap="square"/>
         </svg>
         <span>xeno-lang</span>
-        <span class="brand-ver">v2.8.0</span>
+        <span class="brand-ver">v2.9.0</span>
       </a>
 
       <nav class="primary-nav" aria-label="Primary navigation">
@@ -1132,7 +1132,7 @@
           <p class="kicker">Compiler &amp; Certified Runtime · C99 · AVX-512 · WASM32 · CUDA · Lean 4</p>
           <h1>Deterministic AI kernels, compiled to C99, WASM &amp; silicon.</h1>
           <p class="hero-lead">
-            One typed language targeting portable C99, AVX-512 VNNI, freestanding zero-import WASM32 SIMD128, CUDA, and WGSL — paired with exact branch-and-bound planning, constant-time Ed25519 Merkle chains, and 135 machine-checked Lean 4.16.0 theorems.
+            One typed language targeting portable C99, AVX-512 VNNI, freestanding zero-import WASM32 SIMD128, CUDA, and WGSL — paired with exact branch-and-bound planning, constant-time Ed25519 Merkle chains, and 168 machine-checked Lean 4.16.0 theorems.
           </p>
 
           <div class="cta-pair">
@@ -1146,7 +1146,7 @@
           </div>
 
           <p class="hero-meta">
-            <a href="https://pypi.org/project/xl-lang/">PyPI 2.8.0</a>
+            <a href="https://pypi.org/project/xl-lang/">PyPI 2.9.0</a>
             <span aria-hidden="true">·</span>
             <a href="https://doi.org/10.5281/zenodo.25120894">DOI 10.5281/zenodo.25120894</a>
             <span aria-hidden="true">·</span>
@@ -1247,7 +1247,7 @@
   <span class="ck">have</span> hadm := bnb_upper_bound_admissible c gamma lin quad hgamma hl hq
   omega</pre>
             <div class="spec-foot">
-              <span>135 theorems (114 public, 21 private) · 0 sorry · 0 axiom · #print axioms ⊆ {propext, Quot.sound}</span>
+              <span>168 theorems (131 public, 37 private) · 0 sorry · 0 axiom · #print axioms ⊆ {propext, Quot.sound}</span>
               <a href="https://github.com/bahira/xeno-lang/blob/main/proofs/XenoMind.lean">proofs ↗</a>
             </div>
           </div>
@@ -1269,7 +1269,7 @@
   <span class="cs">"elapsed_ms"</span>: <span class="cn">0.0588</span>, <span class="cs">"solver"</span>: <span class="cs">"xl_qubo_bnb"</span>
 }</pre>
             <div class="spec-foot">
-              <span>Zero deps · 15 tools · 4 res + 2 templates · 3 prompts · smithery.yaml</span>
+              <span>Zero deps · 21 tools · 5 res + 2 templates · 6 prompts · sandbox · smithery.yaml</span>
               <a href="https://github.com/bahira/xeno-lang/blob/main/docs/MCP.md">MCP guide ↗</a>
             </div>
           </div>
@@ -1281,17 +1281,17 @@
       <div class="container">
         <div class="ledger-grid">
           <div class="ledger-item">
-            <div class="ledger-num">764+</div>
+            <div class="ledger-num">761+</div>
             <div class="ledger-lbl">CI tests passed</div>
-            <div class="ledger-note">79 WASM · 239 Guardian · 0/0 Shift-Left</div>
+            <div class="ledger-note">81 WASM · 240 Guardian · 0/0 Shift-Left</div>
           </div>
           <div class="ledger-item">
             <div class="ledger-num">10,058 B</div>
             <div class="ledger-lbl">QUBO WASM32 binary</div>
-            <div class="ledger-note">0 imports · SIMD128 · 6 live .wasm</div>
+            <div class="ledger-note">0 imports · SIMD128 · 7 live .wasm</div>
           </div>
           <div class="ledger-item">
-            <div class="ledger-num">135</div>
+            <div class="ledger-num">168</div>
             <div class="ledger-lbl">Lean 4.16.0 theorems</div>
             <div class="ledger-note">0 sorry · 0 axiom · 0 Mathlib</div>
           </div>
@@ -1340,7 +1340,7 @@
             <div>
               <div class="demo-top">
                 <span class="demo-idx">02</span>
-                <span class="demo-spec">22,991 B · xeno_se3_planner.wasm · 0 imports</span>
+                <span class="demo-spec">23,562 B · xeno_se3_planner.wasm · 0 imports</span>
               </div>
               <h3>Certified SE(3) + QUBO 3D Planner</h3>
               <p>Couple norm-preserving Block-SO(3) latent transport and rigid-body SE(3) Lie integration with live <code>xeno_se3_planner.wasm</code> (plus <code>xeno_qubo_bnb.wasm</code> fallback) contact scheduling across quadruped, drone, and arm scenarios.</p>
@@ -1376,6 +1376,7 @@
             <div class="demo-links">
               <a href="xeno_mind_demo.html">PoT v2 Demo →</a>
               <a href="xeno_receipt_verifier.html">Receipt Verifier →</a>
+              <a href="xeno_frontier_lab.html">Frontier Lab →</a>
             </div>
           </article>
         </div>
@@ -1387,7 +1388,7 @@
         <div class="section-head">
           <div>
             <p class="sec-kicker">02 · System Architecture</p>
-            <h2>New in v2.8.0 &amp; core subsystems</h2>
+            <h2>New in v2.9.0 &amp; core subsystems</h2>
           </div>
           <p class="sec-desc">
             A compact compiler pipeline paired with self-contained C99 runtime headers, formal Lean 4 proofs, and zero-dependency agent tooling.
@@ -1402,7 +1403,7 @@
               <li><strong><code>xlc_core/</code> modular compiler</strong> with dynamic shapes (<code>f32[n]</code>, <code>f32[m][n]</code>) and unified <code>xlc init|doctor|build|run|check --json|test --json|fmt --json|bench|cert|info</code> CLI with <code>--target cpp</code> (C++17) &amp; <code>.d.ts</code>.</li>
               <li><strong>Capability &amp; proof gates:</strong> <code>@no_alloc</code>, <code>@no_io</code>, <code>@certified</code> Bernstein bounds, array <code>@prop</code> shrinking, and signed <code>xlc.facts.v1</code> receipts.</li>
               <li><strong>Multi-target silicon:</strong> C99, runtime-dispatched AVX-512/AVX2/NEON, freestanding 0-import WASM32 SIMD128, CUDA (<code>52/63</code> parallel void kernels), and WGSL.</li>
-              <li><strong>Developer tooling:</strong> <code>xl_lsp</code> v3.1 (<code>documentHighlight</code>, <code>selectionRange</code>, <code>codeLens</code>, semantic tokens, inlay hints) and VS Code snippets.</li>
+              <li><strong>Developer tooling:</strong> <code>xl_lsp</code> v3.2 (<code>typeDefinition</code>, <code>documentLink</code>, <code>callHierarchy</code>, <code>documentHighlight</code>, <code>codeLens</code>) and VS Code <code>xl.fmt</code>/<code>xl.bench</code>.</li>
             </ul>
           </div>
 
@@ -1410,10 +1411,10 @@
             <div class="arch-idx">02 · Certified Reasoning &amp; MCP</div>
             <h3>Exact search &amp; proofs</h3>
             <ul class="arch-list">
-              <li><strong>11 bundled C99 headers</strong> including <code>xl_qubo_bnb.h</code>, <code>xl_qubo_decomp.h</code>, <code>xl_lie_so3.h</code>, <code>xl_se3_planner.h</code>, <code>xl_tans11.h</code>, and <code>xl_mind_loop.h</code>.</li>
-              <li><strong><code>xl-mind</code> &amp; <code>xl-mind-mcp</code>:</strong> zero-dependency stdio MCP <code>2025-06-18</code> server exposing 15 tools (incl. <code>xl_mind_verify_wasm</code>, <code>xl_mind_verify_chain</code>, <code>xl_mind_conformal_predict</code>, <code>xl_mind_check_xl</code>), 4 resources + 2 URI templates, 3 prompts, and <code>smithery.yaml</code>.</li>
-              <li><strong>CT Ed25519 &amp; Merkle chains:</strong> branchless Ed25519, chained receipts, signed inequality QUBO, plus zero-malloc <code>xeno_tans11.wasm</code> (<code>9,711 B</code>) &amp; <code>xeno_lie_so3.wasm</code> (<code>9,315 B</code>).</li>
-              <li><strong>Lean 4.16.0 core:</strong> <code>proofs/XenoMind.lean</code> verifies 135 theorems (incl. slack-bit, tropical, symplectic det=1, SE(3), XPv4 &amp; FWHT) (<code>0 sorry</code>, <code>0 axiom</code>, <code>0 Mathlib</code>) in CI.</li>
+              <li><strong>15 bundled C99 headers</strong> including <code>xl_qubo_bnb.h</code>, <code>xl_qubo_decomp.h</code>, <code>xl_lie_so3.h</code>, <code>xl_se3_planner.h</code>, <code>xl_tans11.h</code>, <code>xl_gf2.h</code>, <code>xl_assignment.h</code>, <code>xl_siphash.h</code>, and <code>xl_se2_pga.h</code>.</li>
+              <li><strong><code>xl-mind</code> &amp; <code>xl-mind-mcp</code>:</strong> zero-dependency stdio MCP <code>2025-06-18</code> server exposing 21 tools (incl. <code>xl_mind_tropical_solve</code>, <code>xl_mind_symplectic_sim</code>, <code>xl_mind_compile_inequality</code>, <code>xl_mind_diff_receipts</code>, <code>xl_mind_fmt_xl</code>, <code>xl_mind_optimize_csv</code>), 5 resources + 2 URI templates, 6 prompts, sandbox flags, and <code>smithery.yaml</code>.</li>
+              <li><strong>CT Ed25519 &amp; Merkle chains:</strong> branchless Ed25519, chained receipts, signed inequality QUBO, plus zero-malloc <code>xeno_freivalds.wasm</code> (<code>8,173 B</code>), <code>xeno_tans11.wasm</code> (<code>9,751 B</code>) &amp; <code>xeno_lie_so3.wasm</code> (<code>9,315 B</code>).</li>
+              <li><strong>Lean 4.16.0 core:</strong> <code>proofs/XenoMind.lean</code> verifies 168 theorems (incl. Mersenne-61, pickBest, inductive FWHT, AnchorKV DP, slack-bit, tropical, symplectic det=1, SE(3) &amp; XPv4) (<code>0 sorry</code>, <code>0 axiom</code>, <code>0 Mathlib</code>) in CI.</li>
             </ul>
           </div>
 
@@ -1516,7 +1517,7 @@
               </tr>
               <tr>
                 <td><a href="https://github.com/bahira/xeno-lang/blob/main/proofs/XenoMind.lean">Lean 4 Proofs</a></td>
-                <td class="scope">135 core theorems (CertStop-K, B&amp;B, Block-SO(3), Freivalds, SE(3), XPv4, FWHT, Slack, Tropical, Symplectic)</td>
+                <td class="scope">168 core theorems (CertStop-K, B&amp;B, Block-SO(3), Freivalds, SE(3), XPv4, FWHT, Slack, Tropical, Symplectic, M61, AnchorKV DP)</td>
                 <td class="ref">proofs/XenoMind.lean</td>
               </tr>
               <tr>

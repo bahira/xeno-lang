@@ -73,9 +73,10 @@ xl-mind mcp-config          # print client JSON config
 }
 ```
 
-- **15 tools in `2.8.0`**: `xl_mind_info`, `xl_mind_doctor`, `xl_mind_solve_qubo`, `xl_mind_optimize_vertical`, `xl_mind_verify_receipt`, `xl_mind_tans_compress`, `xl_mind_tans_decompress`, `xl_mind_tans_cycle_check`, `xl_mind_lie_rollout`, `xl_mind_pot_verify`, `xl_mind_plan_se3`, `xl_mind_check_xl`, `xl_mind_verify_wasm`, `xl_mind_verify_chain`, `xl_mind_conformal_predict`.
-- **4 resources + 2 URI templates in `2.8.0`**: `xl-mind://info`, `xl-mind://doctor`, `xl-mind://headers`, `xl-mind://lean-proofs` (`xl-mind://header/{name}`, `xl-mind://stdlib/{mod}`).
-- **3 prompts in `2.8.0`**: `neuro_symbolic_qubo_audit`, `verifiable_edge_scorer`, `se3_motion_audit`.
+- **21 tools in `2.9.0`**: `xl_mind_info`, `xl_mind_doctor`, `xl_mind_solve_qubo`, `xl_mind_optimize_vertical`, `xl_mind_verify_receipt`, `xl_mind_tans_compress`, `xl_mind_tans_decompress`, `xl_mind_tans_cycle_check`, `xl_mind_lie_rollout`, `xl_mind_pot_verify`, `xl_mind_plan_se3`, `xl_mind_check_xl`, `xl_mind_verify_wasm`, `xl_mind_verify_chain`, `xl_mind_conformal_predict`, `xl_mind_tropical_solve`, `xl_mind_symplectic_sim`, `xl_mind_compile_inequality`, `xl_mind_diff_receipts`, `xl_mind_fmt_xl`, `xl_mind_optimize_csv`.
+- **5 resources + 2 URI templates in `2.9.0`**: `xl-mind://info`, `xl-mind://doctor`, `xl-mind://headers`, `xl-mind://lean-proofs`, `xl-mind://receipt-schemas` (`xl-mind://header/{name}`, `xl-mind://stdlib/{mod}`).
+- **6 prompts in `2.9.0`**: `neuro_symbolic_qubo_audit`, `verifiable_edge_scorer`, `se3_motion_audit`, `conformal_calibration_audit`, `tropical_path_proof`, `symplectic_drift_check`.
+- **Sandbox flags**: `--allow-tools`, `--read-only`, `--no-exec` restrict MCP execution surface.
 - **Registry manifests**: [`mcp-server.json`](../mcp-server.json), [`smithery.yaml`](../smithery.yaml) (stdio `xl-mind-mcp`).
 
 ## Auditable Verticals & SE(3) Receipts (`xlc_core/verticals.py`, `xl-mind vertical|se3`)

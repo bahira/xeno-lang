@@ -2,7 +2,7 @@
   "name": "xl-lang",
   "displayName": "XL (Xeno-AI Language)",
   "description": "Syntax highlighting and xl-lsp v3 language server integration for XL (.xl).",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "publisher": "bahira",
   "license": "MIT",
   "engines": {
@@ -72,6 +72,14 @@
       {
         "command": "xl.doctor",
         "title": "XL: Doctor"
+      },
+      {
+        "command": "xl.fmt",
+        "title": "XL: Format"
+      },
+      {
+        "command": "xl.bench",
+        "title": "XL: Bench"
       }
     ],
     "configuration": {

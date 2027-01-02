@@ -34,8 +34,263 @@ from .propcheck import check_xl_properties
 from .superspear import lower_superspear_to_xl
 from .wasm import has_wasm_toolchain, verify_wasm_zero_imports
 
-VERSION = "2.8.0"
-SUBCOMMANDS = {"build", "run", "check", "test", "cert", "info", "fmt", "bench", "init", "doctor"}
+VERSION = "2.9.0"
+SUBCOMMANDS = {"build", "run", "check", "test", "cert", "info", "fmt", "bench", "init", "doctor", "completions"}
+
+_BUILD_TARGETS = ("c", "cpp", "python", "js", "rust", "wgsl", "cuda")
+_COMPLETION_SHELLS = ("bash", "zsh", "fish")
+_CLI_SPEC: dict[str, dict[str, Any]] = {
+    "build": {
+        "flags": [
+            "--target", "-o", "--out-dir", "-I", "--include-dir",
+            "--bounds-check", "--line-directives", "--facts",
+            "--cert-json", "--cert-pubkey", "--require-cert-sig",
+            "--cc", "--cflags", "--dry-run", "--host", "--cuda-graph",
+        ],
+        "value_choices": {"--target": list(_BUILD_TARGETS)},
+    },
+    "run": {
+        "flags": [
+            "--fn", "-I", "--include-dir", "--bounds-check",
+            "--cert-json", "--cert-pubkey", "--require-cert-sig",
+            "--cc", "--cflags",
+        ],
+    },
+    "check": {
+        "flags": [
+            "-I", "--include-dir", "--bounds-check", "--facts",
+            "--cert-json", "--cert-pubkey", "--require-cert-sig", "--json",
+        ],
+    },
+    "test": {
+        "flags": [
+            "-I", "--include-dir", "--prop-runs", "--prop-seed",
+            "--prop-special-floats", "--prop-json", "--bounds-check",
+            "--cert-json", "--cert-pubkey", "--require-cert-sig",
+            "--cc", "--cflags", "--json",
+        ],
+    },
+    "cert": {
+        "subcommands": {
+            "keygen": ["--out-priv", "--out-pub"],
+            "sign": ["--key", "-o", "--output"],
+            "verify": ["--pubkey", "--require-signature"],
+        },
+        "flags": [],
+    },
+    "info": {"flags": []},
+    "fmt": {
+        "flags": [
+            "--check", "--diff", "-w", "--write",
+            "--indent", "--json", "--stdin-filename",
+        ],
+    },
+    "bench": {
+        "flags": [
+            "--fn", "--dim", "--warmup", "--iters", "--bounds-check",
+            "--cc", "--cflags", "-I", "--include-dir",
+            "--cert", "--cert-json", "--cert-pubkey", "--require-cert-sig", "--json",
+        ],
+    },
+    "init": {"flags": ["--name", "--force"]},
+    "doctor": {"flags": ["--json"]},
+    "completions": {"positional_choices": list(_COMPLETION_SHELLS), "flags": []},
+}
+
+
+def generate_completions(shell: str) -> str:
+    """Generate a shell completion script for bash, zsh, or fish."""
+    if shell not in _COMPLETION_SHELLS:
+        raise XLError(f"unsupported completion shell: {shell!r} (expected bash, zsh, or fish)")
+    subcmds = sorted(_CLI_SPEC.keys())
+    if shell == "bash":
+        cases: list[str] = []
+        for cmd in subcmds:
+            spec = _CLI_SPEC[cmd]
+            if cmd == "cert":
+                sub_names = " ".join(sorted(spec["subcommands"].keys()))
+                sub_cases = "\n".join(
+                    f'        {sc}) COMPREPLY=( $(compgen -W "{" ".join(flags)}" -- "$cur") ); return 0 ;;'
+                    for sc, flags in sorted(spec["subcommands"].items())
+                )
+                cases.append(
+                    f"    cert)\n"
+                    f"      case \"${{COMP_WORDS[2]}}\" in\n"
+                    f"{sub_cases}\n"
+                    f"        *) COMPREPLY=( $(compgen -W \"{sub_names}\" -- \"$cur\") ); return 0 ;;\n"
+                    f"      esac\n"
+                    f"      ;;"
+                )
+            elif cmd == "completions":
+                sh_list = " ".join(spec["positional_choices"])
+                cases.append(
+                    f"    completions)\n"
+                    f"      COMPREPLY=( $(compgen -W \"{sh_list}\" -- \"$cur\") )\n"
+                    f"      return 0\n"
+                    f"      ;;"
+                )
+            else:
+                flags_str = " ".join(spec["flags"])
+                value_block = ""
+                for fl, chs in spec.get("value_choices", {}).items():
+                    value_block += (
+                        f'      if [[ "$prev" == "{fl}" ]]; then\n'
+                        f'        COMPREPLY=( $(compgen -W "{" ".join(chs)}" -- "$cur") )\n'
+                        f'        return 0\n'
+                        f'      fi\n'
+                    )
+                cases.append(
+                    f"    {cmd})\n"
+                    f"{value_block}"
+                    f"      if [[ \"$cur\" == -* ]]; then\n"
+                    f"        COMPREPLY=( $(compgen -W \"{flags_str}\" -- \"$cur\") )\n"
+                    f"        return 0\n"
+                    f"      fi\n"
+                    f"      COMPREPLY=( $(compgen -f -- \"$cur\") )\n"
+                    f"      return 0\n"
+                    f"      ;;"
+                )
+        global_opts = "--version --help -h"
+        return "\n".join([
+            "# SPDX-License-Identifier: MIT",
+            "# bash completion for xlc",
+            "_xlc_completions() {",
+            "  local cur prev cmd",
+            "  COMPREPLY=()",
+            '  cur="${COMP_WORDS[COMP_CWORD]}"',
+            '  prev="${COMP_WORDS[COMP_CWORD-1]}"',
+            '  cmd="${COMP_WORDS[1]}"',
+            "  if [[ ${COMP_CWORD} -eq 1 ]]; then",
+            f'    COMPREPLY=( $(compgen -W "{" ".join(subcmds)} {global_opts}" -- "$cur") )',
+            "    return 0",
+            "  fi",
+            '  case "$cmd" in',
+            *cases,
+            "    *)",
+            '      COMPREPLY=( $(compgen -f -- "$cur") )',
+            "      ;;",
+            "  esac",
+            "}",
+            "complete -F _xlc_completions xlc xlc.py",
+            "",
+        ])
+
+    if shell == "zsh":
+        sub_desc = {
+            "build": "Build C/C++/Python/JS/Rust/WGSL/CUDA artifacts",
+            "run": "Compile and run a scalar XL function",
+            "check": "Type-check and verify an XL program",
+            "test": "Run deterministic @prop property checks",
+            "cert": "Manage Ed25519 Bernstein certificates",
+            "info": "Print compiler and toolchain JSON info",
+            "fmt": "Format XL source files",
+            "bench": "Benchmark an exported XL kernel",
+            "init": "Scaffold a new XL project",
+            "doctor": "Diagnose compiler, WASM, GPU, and Lean tooling",
+            "completions": "Print shell completion script",
+        }
+        cmd_lines = "\n".join(f"    '{c}:{sub_desc.get(c, c)}'" for c in subcmds)
+        case_blocks: list[str] = []
+        for cmd in subcmds:
+            spec = _CLI_SPEC[cmd]
+            if cmd == "cert":
+                sc_list = " ".join(f"'{sc}'" for sc in sorted(spec["subcommands"].keys()))
+                sc_cases = "\n".join(
+                    f"        {sc}) compadd -- {' '.join(flags)} ;;"
+                    for sc, flags in sorted(spec["subcommands"].items())
+                )
+                case_blocks.append(
+                    f"    cert)\n"
+                    f"      if (( CURRENT == 3 )); then\n"
+                    f"        local -a cert_cmds=({sc_list})\n"
+                    f"        _describe 'cert subcommand' cert_cmds\n"
+                    f"      else\n"
+                    f"        case ${{words[3]}} in\n"
+                    f"{sc_cases}\n"
+                    f"        esac\n"
+                    f"      fi\n"
+                    f"      ;;"
+                )
+            elif cmd == "completions":
+                sh_str = " ".join(spec["positional_choices"])
+                case_blocks.append(
+                    f"    completions)\n"
+                    f"      compadd -- {sh_str}\n"
+                    f"      ;;"
+                )
+            else:
+                vchoices = spec.get("value_choices", {})
+                vc_block = ""
+                for fl, chs in vchoices.items():
+                    vc_block += (
+                        f"      if [[ ${{words[CURRENT-1]}} == '{fl}' ]]; then\n"
+                        f"        compadd -- {' '.join(chs)}\n"
+                        f"        return\n"
+                        f"      fi\n"
+                    )
+                fl_str = " ".join(spec["flags"])
+                if fl_str:
+                    body = f"{vc_block}      if [[ ${{words[CURRENT]}} == -* ]]; then compadd -- {fl_str}; else _files; fi"
+                else:
+                    body = "      _files"
+                case_blocks.append(f"    {cmd})\n{body}\n      ;;")
+        return "\n".join([
+            "#compdef xlc",
+            "# SPDX-License-Identifier: MIT",
+            "_xlc() {",
+            "  local -a subcmds=(",
+            cmd_lines,
+            "  )",
+            "  if (( CURRENT == 2 )); then",
+            "    _describe 'xlc subcommand' subcmds",
+            "    return",
+            "  fi",
+            "  case ${words[2]} in",
+            *case_blocks,
+            "  esac",
+            "}",
+            '_xlc "$@"',
+            "",
+        ])
+
+    # fish
+    fish_lines = [
+        "# SPDX-License-Identifier: MIT",
+        "# fish completion for xlc",
+        f"set -l __xlc_subcmds {' '.join(subcmds)}",
+        "complete -c xlc -f -n 'not __fish_seen_subcommand_from $__xlc_subcmds' -a \"$__xlc_subcmds\"",
+    ]
+    for cmd in subcmds:
+        spec = _CLI_SPEC[cmd]
+        if cmd == "cert":
+            for sc, flags in sorted(spec["subcommands"].items()):
+                fish_lines.append(f"complete -c xlc -f -n '__fish_seen_subcommand_from cert; and not __fish_seen_subcommand_from keygen sign verify' -a '{sc}'")
+                for fl in flags:
+                    if fl.startswith("--"):
+                        fish_lines.append(f"complete -c xlc -n '__fish_seen_subcommand_from cert; and __fish_seen_subcommand_from {sc}' -l {fl[2:]}")
+                    elif fl.startswith("-"):
+                        fish_lines.append(f"complete -c xlc -n '__fish_seen_subcommand_from cert; and __fish_seen_subcommand_from {sc}' -s {fl[1:]}")
+        elif cmd == "completions":
+            fish_lines.append(f"complete -c xlc -f -n '__fish_seen_subcommand_from completions' -a '{' '.join(spec['positional_choices'])}'")
+        else:
+            vchoices = spec.get("value_choices", {})
+            for fl in spec["flags"]:
+                opt_flag = f"-l {fl[2:]}" if fl.startswith("--") else f"-s {fl[1:]}"
+                if fl in vchoices:
+                    fish_lines.append(
+                        f"complete -c xlc -f -n '__fish_seen_subcommand_from {cmd}' {opt_flag} -a '{' '.join(vchoices[fl])}'"
+                    )
+                else:
+                    fish_lines.append(
+                        f"complete -c xlc -n '__fish_seen_subcommand_from {cmd}' {opt_flag}"
+                    )
+    fish_lines.append("")
+    return "\n".join(fish_lines)
+
+
+def _cmd_completions(args: argparse.Namespace) -> int:
+    sys.stdout.write(generate_completions(args.shell))
+    return 0
 
 
 def render_error(ex: XLError, src: Optional[str], name: Optional[str] = None) -> str:
@@ -434,6 +689,7 @@ def _cmd_fmt(args: argparse.Namespace) -> int:
             else:
                 expanded.append(t)
 
+        stdin_label = getattr(args, "stdin_filename", None) or "<stdin>"
         any_diff = False
         file_reports: list[dict[str, Any]] = []
         for target in expanded:
@@ -444,15 +700,15 @@ def _cmd_fmt(args: argparse.Namespace) -> int:
                 if changed:
                     any_diff = True
                 if json_mode:
-                    file_reports.append({"path": "<stdin>", "changed": changed})
+                    file_reports.append({"path": stdin_label, "changed": changed})
                     continue
                 if args.diff:
-                    d = diff_document(orig, formatted, path="<stdin>")
+                    d = diff_document(orig, formatted, path=stdin_label)
                     if d:
                         sys.stdout.write(d)
                 if args.check:
                     if changed:
-                        print("xlc fmt: <stdin>: needs formatting", file=sys.stderr)
+                        print(f"xlc fmt: {stdin_label}: needs formatting", file=sys.stderr)
                 elif not args.diff:
                     sys.stdout.write(formatted)
                 continue
@@ -663,11 +919,49 @@ def _read_pubkey_arg(val: Optional[str]) -> Optional[str]:
     return val.strip()
 
 
+def _planned_build_outputs(input_path: str, target: str, out_dir: str) -> list[str]:
+    from .bindings import _shared_lib_ext
+
+    out = Path(out_dir)
+    stem = Path(input_path).stem
+    safe_stem = re.sub(r"[^A-Za-z0-9_]", "_", stem) or "xl_module"
+    ext = _shared_lib_ext()
+    if target == "c":
+        names = [f"{safe_stem}.c", f"{safe_stem}.h", f"{safe_stem}Config.cmake", f"{safe_stem}.pc", f"{safe_stem}_manifest.json"]
+    elif target == "cpp":
+        names = [
+            f"{safe_stem}.c", f"{safe_stem}.h", f"lib{safe_stem}{ext}", f"{safe_stem}.hpp",
+            f"{safe_stem}Config.cmake", f"{safe_stem}.pc", f"{safe_stem}_manifest.json",
+        ]
+    elif target == "python":
+        names = [f"{safe_stem}.c", f"{safe_stem}.h", f"lib{safe_stem}{ext}", f"{safe_stem}.py", f"{safe_stem}_manifest.json"]
+    elif target == "js":
+        names = [f"{safe_stem}.wasm.c", f"{safe_stem}.wasm", f"{safe_stem}.mjs", f"{safe_stem}.d.ts", f"{safe_stem}_manifest.json"]
+    elif target == "rust":
+        names = [
+            f"{safe_stem}.c", f"{safe_stem}.h", "Cargo.toml", "build.rs",
+            str(Path("src") / "lib.rs"), str(Path("runtime") / "xl_runtime.h"),
+            f"{safe_stem}_manifest.json",
+        ]
+    elif target == "wgsl":
+        names = [f"{safe_stem}.wgsl", f"{safe_stem}_manifest.json"]
+    elif target == "cuda":
+        names = [f"{safe_stem}.cu", f"{safe_stem}_manifest.json"]
+    else:
+        raise XLError(f"unsupported build target: {target!r}")
+    return [str(out / n) for n in names]
+
+
 def _cmd_build(
     args: argparse.Namespace,
     load_modules: Callable[..., Program],
     sources: dict[str, str],
 ) -> int:
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not dry_run and not args.out_dir:
+        raise XLError("xlc build: -o/--out-dir is required unless --dry-run is specified")
+    out_dir = args.out_dir or "dist"
+
     inc = _resolve_include_dirs(args.include_dir)
     prog = load_modules(args.input, sources, include_dirs=inc)
     pub = _read_pubkey_arg(args.cert_pubkey)
@@ -677,11 +971,87 @@ def _cmd_build(
         require_signature=args.require_cert_sig,
     )
     cflags = shlex.split(args.cflags) if args.cflags else None
+
+    if dry_run:
+        ck_tmp = Checker(prog)
+        ck_tmp.check()
+        validate_program_certs(
+            ck_tmp,
+            vcerts or None,
+            require_if_used=True,
+            expected_pubkey=pub,
+            require_signature=args.require_cert_sig,
+        )
+        exports = [d.name for d in prog.decls if isinstance(d, Fn) and "export" in d.attrs]
+        plan = {
+            "schema": "xl.build_plan.v1",
+            "target": args.target,
+            "source": args.input,
+            "out_dir": out_dir,
+            "outputs": _planned_build_outputs(args.input, args.target, out_dir),
+            "exports": exports,
+        }
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    if args.target in ("wgsl", "cuda"):
+        import xlc_gpu
+
+        ck_tmp = Checker(prog)
+        ck_tmp.check()
+        validate_program_certs(
+            ck_tmp,
+            vcerts or None,
+            require_if_used=True,
+            expected_pubkey=pub,
+            require_signature=args.require_cert_sig,
+        )
+        code, man = _compile_gpu_source_compat(
+            xlc_gpu,
+            include_dirs=inc,
+            target=args.target,
+            host=bool(getattr(args, "host", False)),
+            cuda_graph=bool(getattr(args, "cuda_graph", False)),
+            path=args.input,
+            certs=vcerts or None,
+        )
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^A-Za-z0-9_]", "_", Path(args.input).stem) or "xl_module"
+        gpu_ext = ".wgsl" if args.target == "wgsl" else ".cu"
+        gpu_path = out / f"{safe_stem}{gpu_ext}"
+        m_path = out / f"{safe_stem}_manifest.json"
+        gpu_path.write_text(code, encoding="utf-8")
+        m_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
+        res: dict[str, Any] = {
+            "target": args.target,
+            "files": [str(gpu_path), str(m_path)],
+            "output": str(gpu_path),
+            "manifest": man,
+        }
+        if args.facts:
+            facts_report = _checker_only_facts(
+                prog, ck_tmp, target=args.target, source_name=os.path.basename(args.input),
+                compiler_version=VERSION,
+            )
+            facts_report = _enrich_facts(
+                facts_report,
+                input_path=args.input,
+                sources=sources,
+                bounds_check=args.bounds_check,
+                cflags=list(cflags) if cflags is not None else default_c_flags(),
+                certs=vcerts or None,
+            )
+            with open(args.facts, "w", encoding="utf-8") as ff:
+                json.dump(facts_report, ff, indent=2)
+        print(json.dumps(res, indent=2))
+        return 0
+
     res = build_artifacts(
         prog,
         args.input,
         args.target,
-        args.out_dir,
+        out_dir,
         certs=vcerts or None,
         require_certs=True,
         expected_pubkey=pub,
@@ -1175,10 +1545,14 @@ def main(
                 ap.add_argument("--json", action="store_true", help="emit structured JSON test result")
                 parsed = ap.parse_args(args_list[1:])
                 return _cmd_test(parsed, sources)
+            if sub == "completions":
+                ap.add_argument("shell", choices=list(_COMPLETION_SHELLS), help="target shell (bash, zsh, or fish)")
+                parsed = ap.parse_args(args_list[1:])
+                return _cmd_completions(parsed)
             if sub == "build":
                 ap.add_argument("input")
-                ap.add_argument("--target", choices=["c", "cpp", "python", "js"], default="python")
-                ap.add_argument("-o", "--out-dir", required=True)
+                ap.add_argument("--target", choices=list(_BUILD_TARGETS), default="python")
+                ap.add_argument("-o", "--out-dir", required=False)
                 ap.add_argument("-I", "--include-dir", action="append", default=[])
                 ap.add_argument("--bounds-check", action="store_true")
                 ap.add_argument("--line-directives", action="store_true")
@@ -1188,6 +1562,9 @@ def main(
                 ap.add_argument("--require-cert-sig", action="store_true")
                 ap.add_argument("--cc")
                 ap.add_argument("--cflags")
+                ap.add_argument("--dry-run", action="store_true", help="emit xl.build_plan.v1 JSON without compiling or writing files")
+                ap.add_argument("--host", action="store_true", help="cuda: emit host launchers")
+                ap.add_argument("--cuda-graph", action="store_true", help="cuda: emit CUDA Graphs capture/replay wrappers")
                 parsed = ap.parse_args(args_list[1:])
                 return _cmd_build(parsed, load_modules, sources)
             if sub == "run":
@@ -1216,6 +1593,7 @@ def main(
                 ap.add_argument("-w", "--write", action="store_true", help="write formatted output back in place")
                 ap.add_argument("--indent", type=int, default=4, help="indentation width in spaces (default: 4)")
                 ap.add_argument("--json", action="store_true", help="emit structured JSON formatting report")
+                ap.add_argument("--stdin-filename", default=None, help="virtual filename to report for stdin in --json/--diff/--check")
                 parsed = ap.parse_args(args_list[1:])
                 return _cmd_fmt(parsed)
             if sub == "bench":

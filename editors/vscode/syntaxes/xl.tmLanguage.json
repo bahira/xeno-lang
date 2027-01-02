@@ -9,6 +9,7 @@
     { "include": "#keywords" },
     { "include": "#types" },
     { "include": "#builtins" },
+    { "include": "#view_helpers" },
     { "include": "#numbers" }
   ],
   "repository": {
@@ -28,11 +29,11 @@
     },
     "attributes": {
       "name": "meta.attribute.xl",
-      "match": "@(verify_freivalds|parallel_det|warp_reduce|persistent|spear_fast|certified|no_alloc|kulisch|export|inline|packed|stream|align|no_io|prop|pure|soa)\\b"
+      "match": "@(verify_freivalds|parallel_det|warp_reduce|persistent|spear_fast|certified|no_alloc|kulisch|export|inline|packed|stream|align|no_io|proof|prop|pure|soa)\\b"
     },
     "keywords": {
       "name": "keyword.control.xl",
-      "match": "\\b(fn|let|for|in|if|else|while|return|break|continue|const|struct|import|extern|true|false)\\b"
+      "match": "\\b(fn|let|for|in|if|else|while|return|break|continue|const|struct|import|extern|static_assert|true|false)\\b"
     },
     "types": {
       "name": "storage.type.xl",
@@ -42,9 +43,13 @@
       "name": "support.function.builtin.xl",
       "match": "\\b(freivalds_bf16_matvec_m61|valuation_rbf_keep_f32|freivalds_conv1d_m61|freivalds_matmul_m61|freivalds_matvec_m61|freivalds_dist2_m61|spear_fast_softplus|warp_reduce_max_f32|warp_reduce_sum_f32|warp_reduce_sum_f64|spear_fast_normcdf|spear_fast_sigmoid|valuation_rbf_ucut|hist_logsumexp_u8|kulisch32_dot_f32|kulisch92_dot_f64|spear_fast_swiglu|view2d_transpose|welford_mean_f32|spear_fast_gelu|spear_fast_mish|spear_fast_silu|spear_fast_tanh|welford_var_f32|fitq2_hash_u32|view2d_subview|down_signsafe|from_bits_f32|softplus_fast|normcdf_fast|sigmoid_fast|smootherstep|view1d_slice|b243_unpack|bf16_to_f32|f32_to_bf16|swiglu_fast|ternlog_u32|up_signsafe|view1d_make|view2d_make|b243_pack5|box_abs_lb|box_dot_ub|int4_pack2|smoothstep|str_concat|view1d_get|view1d_set|view2d_get|view2d_set|cert_eval|dp4a_u8s8|gelu_fast|mish_fast|silu_fast|tanh_fast|bits_f32|copysign|erf_fast|exp_fast|lcg_next|log_fast|popcount|softplus|str_free|add_m61|dp4a_s8|int4_hi|int4_lo|lorentz|mul_m61|newline|normcdf|sigmoid|str_cmp|str_len|sub_m61|select|str_eq|swiglu|alloc|atan2|clamp|expm1|floor|huber|log1p|print|round|rsqrt|trunc|acos|asin|atan|ceil|cosh|erfc|exp2|fabs|fmax|fmin|free|log2|mish|sinh|sqrt|tanh|abs|cos|erf|exp|fma|log|max|min|pow|sin|tan)\\b"
     },
+    "view_helpers": {
+      "name": "support.function.view.xl",
+      "match": "\\bview(?:1d|2d)_[A-Za-z0-9_]+\\b"
+    },
     "numbers": {
       "name": "constant.numeric.xl",
-      "match": "\\b(0x[0-9a-fA-F]+|[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?[fF]?)\\b"
+      "match": "\\b(0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*(\\.[0-9][0-9_]*)?([eE][+-]?[0-9][0-9_]*)?[fF]?)\\b"
     }
   }
 }

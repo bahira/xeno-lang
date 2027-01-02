@@ -1,0 +1,1283 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XENO Frontier Lab &mdash; Offline tANS-11, Symplectic, Tropical &amp; Lie SO(3)</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0d0f;
+      --surface: #131519;
+      --surface-2: #191c22;
+      --paper-bg: #111317;
+      --border: #232730;
+      --border-strong: #323846;
+      --text: #f1f3f5;
+      --muted: #9aa3b2;
+      --dim: #6e7787;
+      --accent: #e59a3c;
+      --accent-ink: #120d06;
+      --accent-soft: rgba(229, 154, 60, 0.12);
+      --accent2: #3fb97a;
+      --accent2-soft: rgba(63, 185, 122, 0.12);
+      --info: #5aa9e6;
+      --warn: #e59a3c;
+      --err: #e06c64;
+      --err-soft: rgba(224, 108, 100, 0.12);
+      --header-bg: rgba(12, 13, 15, 0.88);
+      --inset-top: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+      --font-sans: "Inter", "SF Pro Display", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #f6f5f1;
+      --surface: #ffffff;
+      --surface-2: #eeece6;
+      --paper-bg: #fbfaf7;
+      --border: #dedbd2;
+      --border-strong: #c4bfb3;
+      --text: #141518;
+      --muted: #4b505a;
+      --dim: #686e79;
+      --accent: #b86214;
+      --accent-ink: #ffffff;
+      --accent-soft: rgba(184, 98, 20, 0.10);
+      --accent2: #1b7f4b;
+      --accent2-soft: rgba(27, 127, 75, 0.10);
+      --info: #1d6fa5;
+      --warn: #b86214;
+      --err: #c0392b;
+      --err-soft: rgba(192, 57, 43, 0.10);
+      --header-bg: rgba(246, 245, 241, 0.90);
+      --inset-top: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: var(--font-sans); font-size: 15px;
+      color: var(--text); background: var(--bg); line-height: 1.56;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--text); text-decoration: none; transition: color 0.14s ease; }
+    a:hover { color: var(--accent); }
+    a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }
+    code {
+      font-family: var(--font-mono); font-size: 0.86em; color: var(--text);
+      padding: 0.08em 0.32em; background: var(--surface-2);
+      border: 1px solid var(--border); border-radius: 3px;
+    }
+    header.topbar {
+      position: sticky; top: 0; z-index: 50; height: 58px;
+      background: var(--header-bg);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      display: flex; justify-content: space-between; align-items: center; gap: 18px;
+      max-width: 1220px; height: 100%; margin: 0 auto; padding: 0 24px;
+    }
+    .brand {
+      display: inline-flex; align-items: center; gap: 10px;
+      font-weight: 700; font-size: 0.92rem; letter-spacing: -0.02em;
+      color: var(--text); white-space: nowrap;
+    }
+    .brand:hover { color: var(--text); }
+    .brand-mark { width: 24px; height: 24px; display: block; flex-shrink: 0; }
+    .brand-ver { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 500; color: var(--dim); }
+    header.topbar nav {
+      display: flex; gap: 20px; align-items: center;
+      font-family: var(--font-mono); font-size: 0.76rem;
+      overflow-x: auto; scrollbar-width: none;
+    }
+    header.topbar nav::-webkit-scrollbar { display: none; }
+    header.topbar nav a { color: var(--muted); white-space: nowrap; }
+    header.topbar nav a:hover { color: var(--text); }
+    header.topbar nav a.active { color: var(--accent); font-weight: 600; }
+    .theme-btn {
+      font-family: var(--font-mono); font-size: 0.73rem; font-weight: 500;
+      color: var(--muted); background: var(--surface);
+      border: 1px solid var(--border-strong); border-radius: 4px;
+      padding: 5px 10px; cursor: pointer; white-space: nowrap;
+    }
+    .theme-btn:hover { color: var(--text); border-color: var(--accent); }
+    main { max-width: 1220px; margin: 0 auto; padding: 44px 24px 56px; }
+    h1 { margin: 0 0 10px; font-size: clamp(1.8rem, 3.3vw, 2.5rem); font-weight: 700; letter-spacing: -0.03em; line-height: 1.09; }
+    h2 { margin: 0 0 10px; font-size: 1.15rem; font-weight: 650; letter-spacing: -0.015em; }
+    h3 { margin: 14px 0 6px; font-size: 0.92rem; font-weight: 650; color: var(--muted); font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.04em; }
+    .sub { color: var(--muted); margin: 0 0 22px; max-width: 82ch; font-size: 0.96rem; line-height: 1.6; }
+    .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+    .badge {
+      display: inline-block; font-family: var(--font-mono); font-size: 0.71rem;
+      padding: 3px 8px; border-radius: 3px;
+      border: 1px solid var(--border-strong); color: var(--accent2);
+      background: var(--accent2-soft); letter-spacing: 0.02em;
+    }
+    .badge.amber { color: var(--accent); background: var(--accent-soft); }
+    .studio-tabs {
+      display: flex; flex-wrap: wrap; gap: 6px; margin: 18px 0 10px;
+      border-bottom: 1px solid var(--border); padding-bottom: 10px;
+    }
+    .studio-tab {
+      background: var(--surface); color: var(--muted);
+      border: 1px solid var(--border-strong); border-radius: 4px;
+      padding: 8px 14px; font-family: var(--font-mono); font-size: 0.76rem;
+      font-weight: 500; cursor: pointer;
+    }
+    .studio-tab:hover { color: var(--text); border-color: var(--accent); }
+    .studio-tab.active {
+      background: var(--accent); color: var(--accent-ink);
+      border-color: var(--accent); font-weight: 600;
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .panel {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 6px; padding: 20px 22px; margin: 16px 0;
+      box-shadow: var(--inset-top);
+    }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+    button {
+      background: var(--accent); color: var(--accent-ink);
+      border: 1px solid var(--accent); border-radius: 4px;
+      padding: 8px 14px; font-weight: 600; cursor: pointer;
+      font-family: var(--font-mono); font-size: 0.77rem;
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    button:hover:not(:disabled) { filter: brightness(1.06); }
+    button.secondary {
+      background: var(--surface-2); color: var(--text);
+      border: 1px solid var(--border-strong); font-weight: 500;
+    }
+    button.secondary:hover { border-color: var(--accent); color: var(--accent); filter: none; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 1px; background: var(--border); border: 1px solid var(--border);
+      border-radius: 4px; overflow: hidden; margin: 14px 0 16px;
+    }
+    .stat-card { background: var(--paper-bg); padding: 12px 14px; }
+    .stat-card.pass { background: var(--accent2-soft); }
+    .stat-card.fail { background: var(--err-soft); }
+    .stat-card.warn { background: var(--accent-soft); }
+    .stat-card .label { color: var(--dim); font-size: 0.69rem; text-transform: uppercase; font-family: var(--font-mono); letter-spacing: 0.06em; }
+    .stat-card .val { font-size: 1.05rem; font-weight: 700; font-family: var(--font-mono); margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .stat-card.pass .val { color: var(--accent2); }
+    .stat-card.fail .val { color: var(--err); }
+    .stat-card.warn .val { color: var(--warn); }
+    .two-col {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px; margin-top: 10px;
+    }
+    .field label {
+      display: block; font-family: var(--font-mono); font-size: 0.72rem;
+      color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.04em;
+    }
+    textarea, input[type="text"], input[type="number"], select {
+      width: 100%; background: var(--paper-bg); color: var(--text);
+      border: 1px solid var(--border-strong); border-radius: 4px;
+      padding: 10px 12px; font-family: var(--font-mono); font-size: 0.77rem; line-height: 1.45;
+    }
+    textarea { min-height: 120px; resize: vertical; }
+    .kv {
+      display: grid; grid-template-columns: max-content 1fr;
+      gap: 6px 14px; font-family: var(--font-mono); font-size: 0.76rem; margin-top: 10px;
+    }
+    .kv .k { color: var(--dim); }
+    .kv .v { word-break: break-all; }
+    .out {
+      margin-top: 10px; padding: 11px 13px; border-radius: 4px;
+      background: var(--paper-bg); border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 0.76rem;
+      white-space: pre-wrap; word-break: break-word; color: var(--text);
+    }
+    .out.ok { border-color: rgba(63, 185, 122, 0.45); background: var(--accent2-soft); color: var(--accent2); }
+    .out.err { border-color: rgba(224, 108, 100, 0.55); background: var(--err-soft); color: var(--err); }
+    canvas.lab-canvas {
+      width: 100%; max-width: 100%; height: 260px; display: block;
+      background: var(--paper-bg); border: 1px solid var(--border); border-radius: 4px;
+    }
+    table.mat {
+      border-collapse: collapse; font-family: var(--font-mono); font-size: 0.75rem; margin-top: 8px; width: 100%;
+    }
+    table.mat th, table.mat td {
+      border: 1px solid var(--border); padding: 6px 9px; text-align: center; font-variant-numeric: tabular-nums;
+    }
+    table.mat th { background: var(--paper-bg); color: var(--dim); }
+    table.mat td.hi { background: var(--accent2-soft); color: var(--accent2); font-weight: 700; }
+    table.mat td.inf { color: var(--dim); }
+    footer {
+      max-width: 1220px; margin: 0 auto; padding: 20px 24px 40px;
+      color: var(--dim); font-family: var(--font-mono); font-size: 0.74rem;
+      border-top: 1px solid var(--border);
+    }
+    @media (max-width: 780px) {
+      header.topbar nav { display: none; }
+      .topbar-inner { padding: 0 18px; }
+      main { padding: 32px 18px 44px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./index.html" aria-label="XL xeno-lang home">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="22" height="22" rx="4" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.2"></rect>
+          <path d="M6.2 7.2L10.9 16.8M10.9 7.2L6.2 16.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="square"></path>
+          <path d="M13.6 7.2V16.8H18.2" stroke="var(--accent)" stroke-width="1.9" stroke-linecap="square"></path>
+        </svg>
+        <span>XENO</span>
+        <span class="brand-ver">Frontier Lab</span>
+      </a>
+      <nav aria-label="Primary navigation">
+        <a href="./index.html">Overview</a>
+        <a href="./playground.html">Studio</a>
+        <a href="./xeno_qubo_solver.html">QUBO Solver</a>
+        <a href="./xeno_se3_planner.html">SE(3) Planner</a>
+        <a class="active" href="./xeno_frontier_lab.html">Frontier Lab</a>
+        <a href="./xeno_mind_demo.html">PoT v2</a>
+        <a href="./xeno_receipt_verifier.html">Verifier</a>
+      </nav>
+      <button class="theme-btn" id="themeToggle" type="button" aria-label="Toggle color theme">Light</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="badges">
+      <span class="badge">100% offline Swiss studio</span>
+      <span class="badge">zero external assets</span>
+      <span class="badge amber">zero-import WASM32</span>
+      <span class="badge amber">FIPS 180-4 SHA-256 (pure JS)</span>
+      <span class="badge">SPDX MIT</span>
+    </div>
+
+    <h1>Interactive labs for tANS-11, symplectic integrators, tropical DP &amp; Lie SO(3)</h1>
+    <p class="sub">
+      Browser-native offline studio exercising XENO-lang v2.8 zero-import WebAssembly kernels
+      (<code>./assets/xeno_tans11.wasm</code>, <code>./assets/xeno_lie_so3.wasm</code>) alongside
+      high-precision Canvas-2D symplectic phase-space plots and exact tropical <code>(min, +)</code>
+      dynamic programming. Zero network dependencies and zero host imports.
+    </p>
+
+    <div class="studio-tabs" role="tablist" aria-label="Frontier lab modules">
+      <button class="studio-tab active" id="lab-tab-tans" type="button" role="tab" aria-selected="true" data-tab="tans">1. tANS-11 Codec (IM072)</button>
+      <button class="studio-tab" id="lab-tab-symp" type="button" role="tab" aria-selected="false" data-tab="symp">2. Symplectic Lab (IM073)</button>
+      <button class="studio-tab" id="lab-tab-trop" type="button" role="tab" aria-selected="false" data-tab="trop">3. Tropical DP (IM074)</button>
+      <button class="studio-tab" id="lab-tab-lie" type="button" role="tab" aria-selected="false" data-tab="lie">4. Lie SO(3) + RevNet</button>
+    </div>
+
+    <!-- Tab 1: IM072 tANS-11 live WASM codec -->
+    <div class="tab-panel active" id="lab-panel-tans" role="tabpanel">
+      <section class="panel">
+        <h2>IM072 &middot; Live <code>tANS-11</code> Codec (<code>./assets/xeno_tans11.wasm</code>, 0 imports)</h2>
+        <p class="sub" style="margin-bottom:12px;">
+          Compresses and decompresses arbitrary UTF-8 text directly inside the freestanding zero-import
+          WASM32 module <code>xeno_tans11.wasm</code> and verifies bit-exact round-trip equality with
+          pure-JS FIPS 180-4 SHA-256.
+        </p>
+        <div class="controls">
+          <button id="btn-tans-run" type="button">Compress &amp; Verify Round-Trip</button>
+          <button class="secondary" id="btn-tans-preset-rep" type="button">Preset: Repetitive Telemetry</button>
+          <button class="secondary" id="btn-tans-preset-code" type="button">Preset: XL Kernel Source</button>
+          <button class="secondary" id="btn-tans-preset-utf8" type="button">Preset: Unicode</button>
+        </div>
+        <div class="field">
+          <label for="tans-input">Input text</label>
+          <textarea id="tans-input" spellcheck="false">XENO-LANG tANS-11 ZERO-IMPORT WASM32 LOSSLESS ENTROPY CODEC.
+AAAAABBBBBCCCCCDDDDDEEEEEFFFFFGGGGHHHHHIIIIIJJJJJ
+AAAAABBBBBCCCCCDDDDDEEEEEFFFFFGGGGHHHHHIIIIIJJJJJ
+{"schema":"xl.mind.vertical.receipt.v1","certified":true,"imports":0}</textarea>
+        </div>
+        <div class="grid">
+          <div class="stat-card" id="tans-card-wasm">
+            <div class="label">WASM MODULE</div>
+            <div class="val" id="tans-val-wasm">pending</div>
+          </div>
+          <div class="stat-card" id="tans-card-raw">
+            <div class="label">RAW BYTES</div>
+            <div class="val" id="tans-val-raw">&mdash;</div>
+          </div>
+          <div class="stat-card" id="tans-card-comp">
+            <div class="label">COMPRESSED BYTES</div>
+            <div class="val" id="tans-val-comp">&mdash;</div>
+          </div>
+          <div class="stat-card" id="tans-card-ratio">
+            <div class="label">RATIO</div>
+            <div class="val" id="tans-val-ratio">&mdash;</div>
+          </div>
+          <div class="stat-card" id="tans-card-sha">
+            <div class="label">SHA-256 MATCH</div>
+            <div class="val" id="tans-val-sha">&mdash;</div>
+          </div>
+        </div>
+        <div class="kv">
+          <div class="k">input sha256</div><div class="v" id="tans-meta-sha-in">&mdash;</div>
+          <div class="k">decoded sha256</div><div class="v" id="tans-meta-sha-out">&mdash;</div>
+          <div class="k">frame preview (hex)</div><div class="v" id="tans-meta-hex">&mdash;</div>
+        </div>
+        <pre class="out" id="tans-status">Loading ./assets/xeno_tans11.wasm...</pre>
+      </section>
+    </div>
+
+    <!-- Tab 2: IM073 Symplectic phase-space & energy drift -->
+    <div class="tab-panel" id="lab-panel-symp" role="tabpanel">
+      <section class="panel">
+        <h2>IM073 &middot; Symplectic Integrator Lab: Euler vs Verlet vs Yoshida-4 + Kepler Orbit</h2>
+        <p class="sub" style="margin-bottom:12px;">
+          Compares explicit Euler (non-symplectic energy blow-up), Velocity-Verlet (2nd-order symplectic),
+          and Yoshida-4 (4th-order symplectic, <code>|dH| &lt; 1e-10</code> at <code>dt=0.005</code>) on
+          the harmonic oscillator and Kepler two-body problem.
+        </p>
+        <div class="controls">
+          <label style="font-family:var(--font-mono);font-size:0.75rem;color:var(--muted);">dt
+            <input id="symp-dt" type="number" step="0.001" min="0.001" max="0.2" value="0.005" style="width:92px;display:inline-block;padding:6px 8px;margin-left:4px;">
+          </label>
+          <label style="font-family:var(--font-mono);font-size:0.75rem;color:var(--muted);">steps
+            <input id="symp-steps" type="number" step="100" min="50" max="10000" value="4000" style="width:96px;display:inline-block;padding:6px 8px;margin-left:4px;">
+          </label>
+          <label style="font-family:var(--font-mono);font-size:0.75rem;color:var(--muted);">kepler e
+            <input id="symp-ecc" type="number" step="0.05" min="0" max="0.85" value="0.5" style="width:82px;display:inline-block;padding:6px 8px;margin-left:4px;">
+          </label>
+          <button id="btn-symp-run" type="button">Run Simulation</button>
+          <button class="secondary" id="btn-symp-coarse" type="button">Coarse dt=0.08</button>
+        </div>
+        <div class="grid">
+          <div class="stat-card fail" id="symp-card-euler">
+            <div class="label">EULER max |dH|</div>
+            <div class="val" id="symp-val-euler">&mdash;</div>
+          </div>
+          <div class="stat-card warn" id="symp-card-verlet">
+            <div class="label">VERLET max |dH|</div>
+            <div class="val" id="symp-val-verlet">&mdash;</div>
+          </div>
+          <div class="stat-card pass" id="symp-card-yoshida">
+            <div class="label">YOSHIDA-4 max |dH|</div>
+            <div class="val" id="symp-val-yoshida">&mdash;</div>
+          </div>
+          <div class="stat-card pass" id="symp-card-kepler">
+            <div class="label">KEPLER max |dLz|</div>
+            <div class="val" id="symp-val-kepler">&mdash;</div>
+          </div>
+        </div>
+        <div class="two-col">
+          <div>
+            <h3>Harmonic Phase Space (q vs p)</h3>
+            <canvas class="lab-canvas" id="symp-phase-canvas" width="540" height="260"></canvas>
+          </div>
+          <div>
+            <h3>Log10 Energy Drift |H(t) - H(0)|</h3>
+            <canvas class="lab-canvas" id="symp-drift-canvas" width="540" height="260"></canvas>
+          </div>
+        </div>
+        <div class="two-col" style="margin-top:16px;">
+          <div>
+            <h3>Kepler 2-Body Orbit (Yoshida-4, x vs y)</h3>
+            <canvas class="lab-canvas" id="symp-kepler-canvas" width="540" height="260"></canvas>
+          </div>
+          <div>
+            <h3>Numerical Summary</h3>
+            <pre class="out" id="symp-summary" style="margin-top:8px;">Ready.</pre>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Tab 3: IM074 Tropical (min,+) Floyd-Warshall & Viterbi DP -->
+    <div class="tab-panel" id="lab-panel-trop" role="tabpanel">
+      <section class="panel">
+        <h2>IM074 &middot; Tropical <code>(min, +)</code> Semiring: Floyd-Warshall &amp; Viterbi DP</h2>
+        <p class="sub" style="margin-bottom:12px;">
+          Computes exact all-pairs shortest paths via tropical matrix closure
+          <code>D[i][j] = min(D[i][j], D[i][k] + D[k][j])</code> with negative-cycle detection,
+          plus minimum-cost Viterbi HMM sequence decoding over log-cost emissions and transitions.
+        </p>
+        <div class="two-col">
+          <div>
+            <h3>1. Floyd-Warshall Adjacency Matrix (use <code>inf</code> for no edge)</h3>
+            <div class="field">
+              <textarea id="trop-fw-input" spellcheck="false">0, 3, inf, 7
+8, 0, 2, inf
+5, inf, 0, 1
+2, inf, inf, 0</textarea>
+            </div>
+            <div class="controls" style="margin-top:8px;">
+              <button id="btn-trop-fw-run" type="button">Solve All-Pairs</button>
+              <button class="secondary" id="btn-trop-fw-neg" type="button">Inject Negative Cycle</button>
+              <button class="secondary" id="btn-trop-fw-reset" type="button">Reset Graph</button>
+            </div>
+            <div id="trop-fw-out"></div>
+          </div>
+          <div>
+            <h3>2. Viterbi Minimum-Cost Path (<code>(min, +)</code> DP)</h3>
+            <div class="field">
+              <label for="trop-vit-obs">Observation sequence indices (e.g. 0,1,2)</label>
+              <input id="trop-vit-obs" type="text" value="0, 1, 2, 0" spellcheck="false">
+              <label for="trop-vit-init" style="margin-top:8px;">Initial state costs</label>
+              <input id="trop-vit-init" type="text" value="0.5, 1.2" spellcheck="false">
+              <label for="trop-vit-trans" style="margin-top:8px;">Transition cost matrix (rows)</label>
+              <textarea id="trop-vit-trans" style="min-height:68px;" spellcheck="false">0.3, 1.4
+1.1, 0.4</textarea>
+              <label for="trop-vit-emit" style="margin-top:8px;">Emission cost matrix (states &times; obs)</label>
+              <textarea id="trop-vit-emit" style="min-height:68px;" spellcheck="false">0.2, 1.8, 2.5
+2.2, 0.4, 0.3</textarea>
+            </div>
+            <div class="controls" style="margin-top:8px;">
+              <button id="btn-trop-vit-run" type="button">Decode Viterbi Path</button>
+            </div>
+            <pre class="out" id="trop-vit-out">Press Decode Viterbi Path.</pre>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Tab 4: Live xeno_lie_so3.wasm K=500 rollout & RevNet -->
+    <div class="tab-panel" id="lab-panel-lie" role="tabpanel">
+      <section class="panel">
+        <h2>Live <code>xeno_lie_so3.wasm</code> &middot; <code>K=500</code> SO(3) + Invertible RevNet (0 imports)</h2>
+        <p class="sub" style="margin-bottom:12px;">
+          Runs exact Rodrigues SO(3) exponential map steps in FP64 inside freestanding
+          <code>./assets/xeno_lie_so3.wasm</code> (<code>norm drift &lt; 1e-13</code> after
+          <code>K=500</code> forward + inverse steps) and verifies in-place RevNet coupling invertibility.
+        </p>
+        <div class="controls">
+          <label style="font-family:var(--font-mono);font-size:0.75rem;color:var(--muted);">dim
+            <input id="lie-dim" type="number" step="3" min="6" max="126" value="64" style="width:76px;display:inline-block;padding:6px 8px;margin-left:4px;">
+          </label>
+          <label style="font-family:var(--font-mono);font-size:0.75rem;color:var(--muted);">K steps
+            <input id="lie-steps" type="number" step="50" min="10" max="2000" value="500" style="width:86px;display:inline-block;padding:6px 8px;margin-left:4px;">
+          </label>
+          <button id="btn-lie-run" type="button">Run SO(3) Rollout &amp; RevNet</button>
+        </div>
+        <div class="grid">
+          <div class="stat-card" id="lie-card-wasm">
+            <div class="label">WASM MODULE</div>
+            <div class="val" id="lie-val-wasm">pending</div>
+          </div>
+          <div class="stat-card" id="lie-card-drift">
+            <div class="label">NORM DRIFT (K)</div>
+            <div class="val" id="lie-val-drift">&mdash;</div>
+          </div>
+          <div class="stat-card" id="lie-card-inv">
+            <div class="label">FWD+INV MAX ERR</div>
+            <div class="val" id="lie-val-inv">&mdash;</div>
+          </div>
+          <div class="stat-card" id="lie-card-rev">
+            <div class="label">REVNET INV ERR</div>
+            <div class="val" id="lie-val-rev">&mdash;</div>
+          </div>
+        </div>
+        <canvas class="lab-canvas" id="lie-canvas" width="900" height="240"></canvas>
+        <pre class="out" id="lie-status">Loading ./assets/xeno_lie_so3.wasm...</pre>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    MIT License &middot; XENO-lang v2.8 Frontier Lab &middot; Zero-CDN offline studio with zero-import WASM32 kernels.
+  </footer>
+
+  <script>
+// === XENO_FRONTIER_LAB_CORE_START ===
+"use strict";
+
+function utf8Encode(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    let code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i++;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function bytesToHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+const _H256 = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+
+const _K256 = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function _rotr32(x, n) {
+  return ((x >>> n) | (x << (32 - n))) >>> 0;
+}
+
+function sha256Hex(input) {
+  const msg = input instanceof Uint8Array ? input : utf8Encode(String(input));
+  const msgLen = msg.length;
+  const bitLen = BigInt(msgLen) * 8n;
+  const padLen = (msgLen + 9 + 63) & ~63;
+  const buf = new Uint8Array(padLen);
+  buf.set(msg, 0);
+  buf[msgLen] = 0x80;
+  for (let i = 0; i < 8; i++) buf[padLen - 1 - i] = Number((bitLen >> BigInt(i * 8)) & 0xffn);
+  let h0 = _H256[0], h1 = _H256[1], h2 = _H256[2], h3 = _H256[3];
+  let h4 = _H256[4], h5 = _H256[5], h6 = _H256[6], h7 = _H256[7];
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      w[i] = ((buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (_rotr32(w[i - 15], 7) ^ _rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (_rotr32(w[i - 2], 17) ^ _rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = (_rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)) >>> 0;
+      const ch = ((e & f) ^ ((~e) & g)) >>> 0;
+      const temp1 = (h + S1 + ch + _K256[i] + w[i]) >>> 0;
+      const S0 = (_rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => x.toString(16).padStart(8, "0")).join("");
+}
+
+// IM073: Symplectic integrators (Euler, Velocity-Verlet, Yoshida-4) + Kepler
+const _Y4_C = Math.cbrt(2.0);
+const _Y4_W1 = 1.0 / (2.0 - _Y4_C);
+const _Y4_W0 = -_Y4_C / (2.0 - _Y4_C);
+const _Y4_C1 = _Y4_W1 / 2.0;
+const _Y4_C2 = (_Y4_W0 + _Y4_W1) / 2.0;
+
+function simulateHarmonic(dt, steps) {
+  const h0 = 0.5;
+  const euler = { q: 1.0, p: 0.0, qs: [1.0], ps: [0.0], dh: [0.0], maxDh: 0.0 };
+  const verlet = { q: 1.0, p: 0.0, qs: [1.0], ps: [0.0], dh: [0.0], maxDh: 0.0 };
+  const yoshida = { q: 1.0, p: 0.0, qs: [1.0], ps: [0.0], dh: [0.0], maxDh: 0.0 };
+  const stride = Math.max(1, Math.floor(steps / 400));
+
+  for (let i = 1; i <= steps; i++) {
+    // Explicit Euler
+    const eq = euler.q;
+    const ep = euler.p;
+    euler.q = eq + dt * ep;
+    euler.p = ep - dt * eq;
+    const edh = Math.abs(0.5 * (euler.q * euler.q + euler.p * euler.p) - h0);
+    if (edh > euler.maxDh) euler.maxDh = edh;
+
+    // Velocity-Verlet
+    const vpHalf = verlet.p - 0.5 * dt * verlet.q;
+    verlet.q = verlet.q + dt * vpHalf;
+    verlet.p = vpHalf - 0.5 * dt * verlet.q;
+    const vdh = Math.abs(0.5 * (verlet.q * verlet.q + verlet.p * verlet.p) - h0);
+    if (vdh > verlet.maxDh) verlet.maxDh = vdh;
+
+    // Yoshida-4
+    let yq = yoshida.q;
+    let yp = yoshida.p;
+    yq += _Y4_C1 * dt * yp;
+    yp -= _Y4_W1 * dt * yq;
+    yq += _Y4_C2 * dt * yp;
+    yp -= _Y4_W0 * dt * yq;
+    yq += _Y4_C2 * dt * yp;
+    yp -= _Y4_W1 * dt * yq;
+    yq += _Y4_C1 * dt * yp;
+    yoshida.q = yq;
+    yoshida.p = yp;
+    const ydh = Math.abs(0.5 * (yq * yq + yp * yp) - h0);
+    if (ydh > yoshida.maxDh) yoshida.maxDh = ydh;
+
+    if (i % stride === 0 || i === steps) {
+      euler.qs.push(euler.q); euler.ps.push(euler.p); euler.dh.push(edh);
+      verlet.qs.push(verlet.q); verlet.ps.push(verlet.p); verlet.dh.push(vdh);
+      yoshida.qs.push(yoshida.q); yoshida.ps.push(yoshida.p); yoshida.dh.push(ydh);
+    }
+  }
+  return { euler, verlet, yoshida };
+}
+
+function simulateKepler(ecc, dt, steps) {
+  let x = 1.0 - ecc;
+  let y = 0.0;
+  let vx = 0.0;
+  let vy = Math.sqrt((1.0 + ecc) / (1.0 - ecc));
+  const r0 = Math.hypot(x, y);
+  const h0 = 0.5 * (vx * vx + vy * vy) - 1.0 / r0;
+  const lz0 = x * vy - y * vx;
+  let maxDh = 0.0;
+  let maxDlz = 0.0;
+  const xs = [x];
+  const ys = [y];
+  const stride = Math.max(1, Math.floor(steps / 600));
+
+  function accel(px, py) {
+    const r2 = px * px + py * py;
+    const invR3 = 1.0 / (r2 * Math.sqrt(r2));
+    return [-px * invR3, -py * invR3];
+  }
+
+  for (let i = 1; i <= steps; i++) {
+    x += _Y4_C1 * dt * vx; y += _Y4_C1 * dt * vy;
+    let [ax, ay] = accel(x, y);
+    vx += _Y4_W1 * dt * ax; vy += _Y4_W1 * dt * ay;
+    x += _Y4_C2 * dt * vx; y += _Y4_C2 * dt * vy;
+    [ax, ay] = accel(x, y);
+    vx += _Y4_W0 * dt * ax; vy += _Y4_W0 * dt * ay;
+    x += _Y4_C2 * dt * vx; y += _Y4_C2 * dt * vy;
+    [ax, ay] = accel(x, y);
+    vx += _Y4_W1 * dt * ax; vy += _Y4_W1 * dt * ay;
+    x += _Y4_C1 * dt * vx; y += _Y4_C1 * dt * vy;
+
+    const r = Math.hypot(x, y);
+    const dh = Math.abs(0.5 * (vx * vx + vy * vy) - 1.0 / r - h0);
+    const dlz = Math.abs(x * vy - y * vx - lz0);
+    if (dh > maxDh) maxDh = dh;
+    if (dlz > maxDlz) maxDlz = dlz;
+    if (i % stride === 0 || i === steps) {
+      xs.push(x); ys.push(y);
+    }
+  }
+  return { xs, ys, maxDh, maxDlz, h0, lz0 };
+}
+
+// IM074: Tropical (min,+) Floyd-Warshall & Viterbi DP
+function tropicalFloydWarshall(adj) {
+  const n = adj.length;
+  if (n === 0) throw new Error("adjacency matrix must be non-empty");
+  const dist = adj.map((row, i) => {
+    if (!Array.isArray(row) || row.length !== n) throw new Error("matrix must be square at row " + i);
+    return row.map((v) => {
+      if (v === Infinity) return Infinity;
+      if (typeof v !== "number" || Number.isNaN(v) || v === -Infinity) {
+        throw new Error("invalid matrix entry: " + v);
+      }
+      return v;
+    });
+  });
+  for (let k = 0; k < n; k++) {
+    for (let i = 0; i < n; i++) {
+      if (dist[i][k] === Infinity) continue;
+      for (let j = 0; j < n; j++) {
+        if (dist[k][j] === Infinity) continue;
+        const cand = dist[i][k] + dist[k][j];
+        if (cand < dist[i][j]) dist[i][j] = cand;
+      }
+    }
+  }
+  let negativeCycle = false;
+  for (let i = 0; i < n; i++) {
+    if (dist[i][i] < 0) negativeCycle = true;
+  }
+  return { dist, negative_cycle: negativeCycle };
+}
+
+function tropicalViterbi(initCosts, transCosts, emitCosts, obsSeq) {
+  const s = initCosts.length;
+  const t = obsSeq.length;
+  if (s === 0 || t === 0) throw new Error("states and observation sequence must be non-empty");
+  const dp = new Array(t);
+  const bp = new Array(t);
+  dp[0] = new Array(s);
+  bp[0] = new Array(s).fill(-1);
+  for (let st = 0; st < s; st++) {
+    dp[0][st] = initCosts[st] + emitCosts[st][obsSeq[0]];
+  }
+  for (let step = 1; step < t; step++) {
+    dp[step] = new Array(s).fill(Infinity);
+    bp[step] = new Array(s).fill(0);
+    const ob = obsSeq[step];
+    for (let cur = 0; cur < s; cur++) {
+      let bestCost = Infinity;
+      let bestPrev = 0;
+      for (let prev = 0; prev < s; prev++) {
+        const c = dp[step - 1][prev] + transCosts[prev][cur] + emitCosts[cur][ob];
+        if (c < bestCost) {
+          bestCost = c;
+          bestPrev = prev;
+        }
+      }
+      dp[step][cur] = bestCost;
+      bp[step][cur] = bestPrev;
+    }
+  }
+  let bestFinal = 0;
+  for (let st = 1; st < s; st++) {
+    if (dp[t - 1][st] < dp[t - 1][bestFinal]) bestFinal = st;
+  }
+  const path = new Array(t);
+  path[t - 1] = bestFinal;
+  for (let step = t - 2; step >= 0; step--) {
+    path[step] = bp[step + 1][path[step + 1]];
+  }
+  return { path, min_cost: dp[t - 1][bestFinal], dp };
+}
+// === XENO_FRONTIER_LAB_CORE_END ===
+
+// ---------------------------------------------------------------------------
+// Tab switcher
+// ---------------------------------------------------------------------------
+
+function _switchLabTab(name) {
+  for (const t of ["tans", "symp", "trop", "lie"]) {
+    const b = document.getElementById("lab-tab-" + t);
+    const p = document.getElementById("lab-panel-" + t);
+    if (!b || !p) continue;
+    const act = t === name;
+    b.classList.toggle("active", act);
+    b.setAttribute("aria-selected", act ? "true" : "false");
+    p.classList.toggle("active", act);
+  }
+}
+
+document.querySelectorAll(".studio-tab").forEach((b) => {
+  b.addEventListener("click", () => _switchLabTab(b.getAttribute("data-tab")));
+});
+
+function _setStat(cardId, valId, text, state) {
+  const c = document.getElementById(cardId);
+  const v = document.getElementById(valId);
+  c.classList.remove("pass", "fail", "warn");
+  if (state) c.classList.add(state);
+  v.textContent = text;
+}
+
+// ---------------------------------------------------------------------------
+// Tab 1: tANS-11 live WASM codec
+// ---------------------------------------------------------------------------
+
+let _tansExports = null;
+
+async function _ensureTansWasm() {
+  if (_tansExports) return _tansExports;
+  const resp = await fetch("./assets/xeno_tans11.wasm");
+  if (!resp.ok) throw new Error("HTTP " + resp.status);
+  const bytes = await resp.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  _tansExports = instance.exports;
+  _setStat("tans-card-wasm", "tans-val-wasm", "READY (0 imp)", "pass");
+  return _tansExports;
+}
+
+async function _runTansDemo() {
+  const status = document.getElementById("tans-status");
+  try {
+    const ex = await _ensureTansWasm();
+    const text = document.getElementById("tans-input").value;
+    const raw = utf8Encode(text);
+    const inSha = sha256Hex(raw);
+
+    ex.xl_tans11_wasm_reset();
+    const bound = ex.xl_tans11_wasm_bound(raw.length);
+    const scCompBytes = ex.xl_tans11_wasm_scratch_bytes(0, raw.length, 0);
+    const pIn = raw.length > 0 ? ex.xl_tans11_wasm_alloc(raw.length) : 0;
+    const pOut = ex.xl_tans11_wasm_alloc(bound);
+    const pOutLen = ex.xl_tans11_wasm_alloc(4);
+    const pScComp = ex.xl_tans11_wasm_alloc(scCompBytes);
+    if ((raw.length > 0 && !pIn) || !pOut || !pOutLen || !pScComp) {
+      throw new Error("WASM arena exhausted for input size " + raw.length + " bytes");
+    }
+    const memU8 = new Uint8Array(ex.memory.buffer);
+    if (raw.length > 0) memU8.set(raw, pIn);
+    const rcComp = ex.xl_tans11_wasm_compress(pIn, raw.length, pOut, bound, pOutLen, pScComp, scCompBytes);
+    if (rcComp !== 0) throw new Error("compress rc=" + rcComp);
+    const compLen = new DataView(ex.memory.buffer).getUint32(pOutLen, true);
+    const compBytes = new Uint8Array(ex.memory.buffer, pOut, compLen).slice();
+
+    const decSize = ex.xl_tans11_wasm_decompressed_size(pOut, compLen);
+    if (decSize !== raw.length) throw new Error("decompressed_size mismatch: " + decSize + " != " + raw.length);
+    const scDecBytes = ex.xl_tans11_wasm_scratch_bytes(1, compLen, raw.length);
+    const pDec = raw.length > 0 ? ex.xl_tans11_wasm_alloc(raw.length) : 0;
+    const pDecLen = ex.xl_tans11_wasm_alloc(4);
+    const pScDec = ex.xl_tans11_wasm_alloc(scDecBytes);
+    if ((raw.length > 0 && !pDec) || !pDecLen || !pScDec) {
+      throw new Error("WASM arena exhausted during decompress");
+    }
+    const rcDec = ex.xl_tans11_wasm_decompress(pOut, compLen, pDec, raw.length, pDecLen, pScDec, scDecBytes);
+    if (rcDec !== 0) throw new Error("decompress rc=" + rcDec);
+    const decLen = new DataView(ex.memory.buffer).getUint32(pDecLen, true);
+    const decBytes = new Uint8Array(ex.memory.buffer, pDec, decLen).slice();
+    const outSha = sha256Hex(decBytes);
+    const match = inSha === outSha;
+
+    _setStat("tans-card-raw", "tans-val-raw", raw.length + " B", "");
+    _setStat("tans-card-comp", "tans-val-comp", compLen + " B", compLen <= raw.length ? "pass" : "warn");
+    _setStat("tans-card-ratio", "tans-val-ratio", raw.length ? (raw.length / Math.max(1, compLen)).toFixed(2) + "x" : "1.00x", compLen <= raw.length ? "pass" : "warn");
+    _setStat("tans-card-sha", "tans-val-sha", match ? "EXACT" : "FAIL", match ? "pass" : "fail");
+    document.getElementById("tans-meta-sha-in").textContent = inSha;
+    document.getElementById("tans-meta-sha-out").textContent = outSha;
+    document.getElementById("tans-meta-hex").textContent = bytesToHex(compBytes.subarray(0, Math.min(48, compBytes.length))) + (compBytes.length > 48 ? "..." : "");
+    status.className = "out " + (match ? "ok" : "err");
+    status.textContent = match
+      ? "Lossless round-trip VERIFIED in zero-import xeno_tans11.wasm (" + raw.length + " B -> " + compLen + " B -> " + decLen + " B)."
+      : "SHA-256 mismatch!";
+  } catch (exc) {
+    _setStat("tans-card-wasm", "tans-val-wasm", "OFFLINE/ERR", "warn");
+    status.className = "out err";
+    status.textContent = "tANS-11 WASM unavailable: " + exc.message + " (serve docs/ via local static server if opened via file://).";
+  }
+}
+
+document.getElementById("btn-tans-run").addEventListener("click", _runTansDemo);
+document.getElementById("btn-tans-preset-rep").addEventListener("click", () => {
+  document.getElementById("tans-input").value = "XVM_FRAME_OK:0000111122223333\n".repeat(16);
+  _runTansDemo();
+});
+document.getElementById("btn-tans-preset-code").addEventListener("click", () => {
+  document.getElementById("tans-input").value = "@export\nfn dot(a: f64[], b: f64[], n: i32) -> f64 {\n  var s: f64 = 0.0;\n  for i in 0..n { s = s + a[i] * b[i]; }\n  return s;\n}\n".repeat(3);
+  _runTansDemo();
+});
+document.getElementById("btn-tans-preset-utf8").addEventListener("click", () => {
+  document.getElementById("tans-input").value = "XENO-MIND café α=0.1 Σ Ω Δ tANS-11 lossless!\n".repeat(6);
+  _runTansDemo();
+});
+
+// ---------------------------------------------------------------------------
+// Tab 2: Symplectic Integrator Lab (Canvas-2D)
+// ---------------------------------------------------------------------------
+
+function _themeColors() {
+  const light = document.documentElement.getAttribute("data-theme") === "light";
+  return {
+    fg: light ? "#141518" : "#f1f3f5",
+    muted: light ? "#686e79" : "#9aa3b2",
+    grid: light ? "#dedbd2" : "#232730",
+    euler: light ? "#c0392b" : "#e06c64",
+    verlet: light ? "#b86214" : "#e59a3c",
+    yoshida: light ? "#1b7f4b" : "#3fb97a",
+    kepler: light ? "#1d6fa5" : "#5aa9e6",
+  };
+}
+
+function _drawSympPlots() {
+  const dt = Math.max(0.001, Math.min(0.2, Number(document.getElementById("symp-dt").value) || 0.005));
+  const steps = Math.max(50, Math.min(10000, Math.floor(Number(document.getElementById("symp-steps").value) || 4000)));
+  const ecc = Math.max(0.0, Math.min(0.85, Number(document.getElementById("symp-ecc").value) || 0.5));
+  const col = _themeColors();
+
+  const harm = simulateHarmonic(dt, steps);
+  const kep = simulateKepler(ecc, Math.max(dt, 0.005), Math.min(steps, 4000));
+
+  _setStat("symp-card-euler", "symp-val-euler", harm.euler.maxDh.toExponential(2), harm.euler.maxDh > 1e-2 ? "fail" : "warn");
+  _setStat("symp-card-verlet", "symp-val-verlet", harm.verlet.maxDh.toExponential(2), harm.verlet.maxDh < 1e-3 ? "pass" : "warn");
+  _setStat("symp-card-yoshida", "symp-val-yoshida", harm.yoshida.maxDh.toExponential(2), harm.yoshida.maxDh < 1e-10 ? "pass" : "warn");
+  _setStat("symp-card-kepler", "symp-val-kepler", kep.maxDlz.toExponential(2), kep.maxDlz < 1e-11 ? "pass" : "warn");
+
+  // 1. Phase-space plot
+  const pc = document.getElementById("symp-phase-canvas");
+  const pctx = pc.getContext("2d");
+  pctx.clearRect(0, 0, pc.width, pc.height);
+  const cx = pc.width / 2;
+  const cy = pc.height / 2;
+  const scale = Math.min(pc.width, pc.height) * 0.32;
+  pctx.strokeStyle = col.grid;
+  pctx.beginPath(); pctx.moveTo(0, cy); pctx.lineTo(pc.width, cy); pctx.moveTo(cx, 0); pctx.lineTo(cx, pc.height); pctx.stroke();
+
+  function tracePhase(arrQ, arrP, stroke, lw) {
+    pctx.strokeStyle = stroke; pctx.lineWidth = lw;
+    pctx.beginPath();
+    for (let i = 0; i < arrQ.length; i++) {
+      const px = cx + arrQ[i] * scale;
+      const py = cy - arrP[i] * scale;
+      if (i === 0) pctx.moveTo(px, py); else pctx.lineTo(px, py);
+    }
+    pctx.stroke();
+  }
+  tracePhase(harm.euler.qs, harm.euler.ps, col.euler, 1.4);
+  tracePhase(harm.verlet.qs, harm.verlet.ps, col.verlet, 1.6);
+  tracePhase(harm.yoshida.qs, harm.yoshida.ps, col.yoshida, 2.0);
+  pctx.font = "11px monospace";
+  pctx.fillStyle = col.euler; pctx.fillText("Euler", 12, 18);
+  pctx.fillStyle = col.verlet; pctx.fillText("Verlet", 62, 18);
+  pctx.fillStyle = col.yoshida; pctx.fillText("Yoshida-4", 118, 18);
+
+  // 2. Log10 energy drift plot
+  const dc = document.getElementById("symp-drift-canvas");
+  const dctx = dc.getContext("2d");
+  dctx.clearRect(0, 0, dc.width, dc.height);
+  const padL = 48, padR = 16, padT = 20, padB = 26;
+  const dw = dc.width - padL - padR;
+  const dh = dc.height - padT - padB;
+  const logMin = -15, logMax = 1;
+  const yLog = (val) => {
+    const lv = Math.max(logMin, Math.min(logMax, Math.log10(Math.max(1e-16, val))));
+    return padT + ((logMax - lv) / (logMax - logMin)) * dh;
+  };
+  dctx.strokeStyle = col.grid;
+  dctx.font = "10px monospace";
+  for (let exp = -14; exp <= 0; exp += 2) {
+    const y = yLog(Math.pow(10, exp));
+    dctx.beginPath(); dctx.moveTo(padL, y); dctx.lineTo(dc.width - padR, y); dctx.stroke();
+    dctx.fillStyle = col.muted; dctx.fillText("1e" + exp, 6, y + 3);
+  }
+  function traceDrift(arr, stroke) {
+    dctx.strokeStyle = stroke; dctx.lineWidth = 1.7;
+    dctx.beginPath();
+    for (let i = 0; i < arr.length; i++) {
+      const px = padL + (i / Math.max(1, arr.length - 1)) * dw;
+      const py = yLog(arr[i]);
+      if (i === 0) dctx.moveTo(px, py); else dctx.lineTo(px, py);
+    }
+    dctx.stroke();
+  }
+  traceDrift(harm.euler.dh, col.euler);
+  traceDrift(harm.verlet.dh, col.verlet);
+  traceDrift(harm.yoshida.dh, col.yoshida);
+
+  // 3. Kepler orbit
+  const kc = document.getElementById("symp-kepler-canvas");
+  const kctx = kc.getContext("2d");
+  kctx.clearRect(0, 0, kc.width, kc.height);
+  const kScale = Math.min(kc.width, kc.height) * 0.36;
+  const kcx = kc.width * 0.62;
+  const kcy = kc.height * 0.5;
+  kctx.strokeStyle = col.grid;
+  kctx.beginPath(); kctx.moveTo(0, kcy); kctx.lineTo(kc.width, kcy); kctx.moveTo(kcx, 0); kctx.lineTo(kcx, kc.height); kctx.stroke();
+  kctx.strokeStyle = col.kepler; kctx.lineWidth = 1.9;
+  kctx.beginPath();
+  for (let i = 0; i < kep.xs.length; i++) {
+    const px = kcx + kep.xs[i] * kScale;
+    const py = kcy - kep.ys[i] * kScale;
+    if (i === 0) kctx.moveTo(px, py); else kctx.lineTo(px, py);
+  }
+  kctx.stroke();
+  kctx.fillStyle = col.verlet;
+  kctx.beginPath(); kctx.arc(kcx, kcy, 5, 0, Math.PI * 2); kctx.fill();
+
+  document.getElementById("symp-summary").textContent =
+    "dt=" + dt + ", steps=" + steps + " (T=" + (dt * steps).toFixed(2) + ")\n" +
+    "Euler     max |dH| = " + harm.euler.maxDh.toExponential(3) + "\n" +
+    "Verlet    max |dH| = " + harm.verlet.maxDh.toExponential(3) + "\n" +
+    "Yoshida-4 max |dH| = " + harm.yoshida.maxDh.toExponential(3) + "\n\n" +
+    "Kepler (e=" + ecc + ", Yoshida-4)\n" +
+    "  max |dH|  = " + kep.maxDh.toExponential(3) + "\n" +
+    "  max |dLz| = " + kep.maxDlz.toExponential(3);
+}
+
+document.getElementById("btn-symp-run").addEventListener("click", _drawSympPlots);
+document.getElementById("btn-symp-coarse").addEventListener("click", () => {
+  document.getElementById("symp-dt").value = "0.08";
+  document.getElementById("symp-steps").value = "600";
+  _drawSympPlots();
+});
+
+// ---------------------------------------------------------------------------
+// Tab 3: Tropical (min,+) Floyd-Warshall & Viterbi DP
+// ---------------------------------------------------------------------------
+
+function _parseMatrixText(text) {
+  return text.trim().split(/\n+/).map((line) =>
+    line.split(/[\s,;]+/).filter(Boolean).map((tok) => {
+      const low = tok.toLowerCase();
+      if (low === "inf" || low === "+inf" || low === "∞") return Infinity;
+      const v = Number(tok);
+      if (!Number.isFinite(v)) throw new Error("invalid matrix token: " + tok);
+      return v;
+    })
+  );
+}
+
+function _runTropicalFw() {
+  const container = document.getElementById("trop-fw-out");
+  container.textContent = "";
+  try {
+    const mat = _parseMatrixText(document.getElementById("trop-fw-input").value);
+    const res = tropicalFloydWarshall(mat);
+    const msg = document.createElement("pre");
+    msg.className = "out " + (res.negative_cycle ? "err" : "ok");
+    msg.textContent = res.negative_cycle
+      ? "NEGATIVE CYCLE DETECTED (diag[i][i] < 0). Shortest paths are unbounded."
+      : "Tropical closure converged (no negative cycles).";
+    container.appendChild(msg);
+
+    const tbl = document.createElement("table");
+    tbl.className = "mat";
+    const thead = document.createElement("thead");
+    const hrow = document.createElement("tr");
+    const corner = document.createElement("th");
+    corner.textContent = "i\\j";
+    hrow.appendChild(corner);
+    for (let j = 0; j < res.dist.length; j++) {
+      const th = document.createElement("th");
+      th.textContent = String(j);
+      hrow.appendChild(th);
+    }
+    thead.appendChild(hrow);
+    tbl.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    for (let i = 0; i < res.dist.length; i++) {
+      const tr = document.createElement("tr");
+      const rh = document.createElement("th");
+      rh.textContent = String(i);
+      tr.appendChild(rh);
+      for (let j = 0; j < res.dist[i].length; j++) {
+        const td = document.createElement("td");
+        const v = res.dist[i][j];
+        td.textContent = v === Infinity ? "inf" : String(v);
+        if (i === j && v < 0) td.style.color = "var(--err)";
+        else if (v === Infinity) td.className = "inf";
+        else if (v !== mat[i][j]) td.className = "hi";
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    container.appendChild(tbl);
+  } catch (exc) {
+    const err = document.createElement("pre");
+    err.className = "out err";
+    err.textContent = "Error: " + exc.message;
+    container.appendChild(err);
+  }
+}
+
+function _runTropicalViterbi() {
+  const out = document.getElementById("trop-vit-out");
+  try {
+    const obs = document.getElementById("trop-vit-obs").value.split(/[\s,;]+/).filter(Boolean).map((s) => parseInt(s, 10));
+    const init = document.getElementById("trop-vit-init").value.split(/[\s,;]+/).filter(Boolean).map(Number);
+    const trans = _parseMatrixText(document.getElementById("trop-vit-trans").value);
+    const emit = _parseMatrixText(document.getElementById("trop-vit-emit").value);
+    const res = tropicalViterbi(init, trans, emit, obs);
+    out.className = "out ok";
+    out.textContent = "Best state path: [" + res.path.join(" -> ") + "]\nMinimum total cost: " + res.min_cost.toFixed(4) +
+      "\nDP table:\n" + res.dp.map((row, t) => "  t=" + t + ": [" + row.map((v) => v.toFixed(2)).join(", ") + "]").join("\n");
+  } catch (exc) {
+    out.className = "out err";
+    out.textContent = "Error: " + exc.message;
+  }
+}
+
+document.getElementById("btn-trop-fw-run").addEventListener("click", _runTropicalFw);
+document.getElementById("btn-trop-fw-neg").addEventListener("click", () => {
+  document.getElementById("trop-fw-input").value = "0, 1, inf\ninf, 0, -3\n1, inf, 0";
+  _runTropicalFw();
+});
+document.getElementById("btn-trop-fw-reset").addEventListener("click", () => {
+  document.getElementById("trop-fw-input").value = "0, 3, inf, 7\n8, 0, 2, inf\n5, inf, 0, 1\n2, inf, inf, 0";
+  _runTropicalFw();
+});
+document.getElementById("btn-trop-vit-run").addEventListener("click", _runTropicalViterbi);
+
+// ---------------------------------------------------------------------------
+// Tab 4: Live xeno_lie_so3.wasm K=500 rollout & RevNet
+// ---------------------------------------------------------------------------
+
+let _lieExports = null;
+
+async function _ensureLieWasm() {
+  if (_lieExports) return _lieExports;
+  const resp = await fetch("./assets/xeno_lie_so3.wasm");
+  if (!resp.ok) throw new Error("HTTP " + resp.status);
+  const bytes = await resp.arrayBuffer();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  _lieExports = instance.exports;
+  _setStat("lie-card-wasm", "lie-val-wasm", "READY (0 imp)", "pass");
+  return _lieExports;
+}
+
+function _rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return (s / 0xffffffff) * 2.0 - 1.0;
+  };
+}
+
+async function _runLieDemo() {
+  const status = document.getElementById("lie-status");
+  try {
+    const ex = await _ensureLieWasm();
+    const dim = Math.max(6, Math.min(126, Math.floor(Number(document.getElementById("lie-dim").value) || 64)));
+    const steps = Math.max(10, Math.min(2000, Math.floor(Number(document.getElementById("lie-steps").value) || 500)));
+    const rand = _rng(20270103);
+
+    const h0 = new Float64Array(dim);
+    const omega = new Float64Array(dim);
+    for (let i = 0; i < dim; i++) {
+      h0[i] = rand();
+      omega[i] = rand() * 0.8;
+    }
+    omega[0] = 1e-5; omega[1] = -2e-5; omega[2] = 1.5e-5;
+
+    ex.xl_lie_wasm_reset();
+    const ph = ex.xl_lie_wasm_alloc(dim * 8);
+    const pw = ex.xl_lie_wasm_alloc(dim * 8);
+    const phOut = ex.xl_lie_wasm_alloc(dim * 8);
+    new Float64Array(ex.memory.buffer, ph, dim).set(h0);
+    new Float64Array(ex.memory.buffer, pw, dim).set(omega);
+    const norm0 = ex.xl_lie_wasm_norm_f64(ph, dim);
+
+    const drifts = [0.0];
+    let maxDrift = 0.0;
+    for (let k = 0; k < steps; k++) {
+      const rc = ex.xl_lie_wasm_step_f64(ph, pw, ph, dim, 1);
+      if (rc !== 0) throw new Error("step_f64 fwd failed rc=" + rc);
+      const nk = ex.xl_lie_wasm_norm_f64(ph, dim);
+      const dr = Math.abs(nk - norm0);
+      if (dr > maxDrift) maxDrift = dr;
+      drifts.push(dr);
+    }
+    for (let k = 0; k < steps; k++) {
+      const rc = ex.xl_lie_wasm_step_f64(ph, pw, ph, dim, -1);
+      if (rc !== 0) throw new Error("step_f64 inv failed rc=" + rc);
+    }
+    const hBack = new Float64Array(ex.memory.buffer, ph, dim);
+    let maxInvErr = 0.0;
+    for (let i = 0; i < dim; i++) {
+      const e = Math.abs(hBack[i] - h0[i]);
+      if (e > maxInvErr) maxInvErr = e;
+    }
+
+    // RevNet forward + in-place inverse check
+    const nBlk = Math.floor(dim / 3);
+    const dLeft = Math.floor(nBlk / 2) * 3;
+    const dRight = (nBlk - Math.floor(nBlk / 2)) * 3;
+    const wg = new Float64Array(dLeft * dRight);
+    const bg = new Float64Array(dLeft);
+    const wf = new Float64Array(dRight * dLeft);
+    const bf = new Float64Array(dRight);
+    for (let i = 0; i < wg.length; i++) wg[i] = rand() * 0.3;
+    for (let i = 0; i < bg.length; i++) bg[i] = rand() * 0.2;
+    for (let i = 0; i < wf.length; i++) wf[i] = rand() * 0.3;
+    for (let i = 0; i < bf.length; i++) bf[i] = rand() * 0.2;
+
+    const pwg = ex.xl_lie_wasm_alloc(wg.length * 8);
+    const pbg = ex.xl_lie_wasm_alloc(bg.length * 8);
+    const pwf = ex.xl_lie_wasm_alloc(wf.length * 8);
+    const pbf = ex.xl_lie_wasm_alloc(bf.length * 8);
+    new Float64Array(ex.memory.buffer, ph, dim).set(h0);
+    new Float64Array(ex.memory.buffer, pwg, wg.length).set(wg);
+    new Float64Array(ex.memory.buffer, pbg, bg.length).set(bg);
+    new Float64Array(ex.memory.buffer, pwf, wf.length).set(wf);
+    new Float64Array(ex.memory.buffer, pbf, bf.length).set(bf);
+    const rcF = ex.xl_lie_wasm_revnet_fwd_f64(ph, phOut, dim, pwg, pbg, pwf, pbf, 0.7);
+    const rcI = ex.xl_lie_wasm_revnet_inv_f64(phOut, phOut, dim, pwg, pbg, pwf, pbf, 0.7);
+    if (rcF !== 0 || rcI !== 0) throw new Error("revnet failed rc=" + rcF + "," + rcI);
+    const revBack = new Float64Array(ex.memory.buffer, phOut, dim);
+    let revErr = 0.0;
+    for (let i = 0; i < dim; i++) {
+      const e = Math.abs(revBack[i] - h0[i]);
+      if (e > revErr) revErr = e;
+    }
+
+    _setStat("lie-card-drift", "lie-val-drift", maxDrift.toExponential(2), maxDrift < 1e-13 ? "pass" : "warn");
+    _setStat("lie-card-inv", "lie-val-inv", maxInvErr.toExponential(2), maxInvErr < 1e-12 ? "pass" : "warn");
+    _setStat("lie-card-rev", "lie-val-rev", revErr.toExponential(2), revErr < 1e-12 ? "pass" : "warn");
+
+    const lc = document.getElementById("lie-canvas");
+    const lctx = lc.getContext("2d");
+    const col = _themeColors();
+    lctx.clearRect(0, 0, lc.width, lc.height);
+    const padL = 54, padR = 20, padT = 20, padB = 26;
+    const w = lc.width - padL - padR;
+    const h = lc.height - padT - padB;
+    lctx.strokeStyle = col.grid;
+    lctx.font = "11px monospace";
+    const threshY = padT + ((Math.log10(1e-13) - (-12)) / (-16 - (-12))) * h;
+    lctx.beginPath();
+    for (let exp = -16; exp <= -12; exp++) {
+      const y = padT + ((-12 - exp) / 4) * h;
+      lctx.moveTo(padL, y); lctx.lineTo(lc.width - padR, y);
+      lctx.fillStyle = col.muted; lctx.fillText("1e" + exp, 6, y + 4);
+    }
+    lctx.stroke();
+    lctx.save(); lctx.setLineDash([5, 4]); lctx.strokeStyle = col.verlet;
+    const ty = padT + ((-12 - (-13)) / 4) * h;
+    lctx.beginPath(); lctx.moveTo(padL, ty); lctx.lineTo(lc.width - padR, ty); lctx.stroke();
+    lctx.restore();
+    lctx.fillStyle = col.verlet; lctx.fillText("1e-13 bound", padL + 8, ty - 5);
+
+    lctx.strokeStyle = col.yoshida; lctx.lineWidth = 1.9;
+    lctx.beginPath();
+    for (let i = 0; i < drifts.length; i++) {
+      const px = padL + (i / Math.max(1, drifts.length - 1)) * w;
+      const lv = Math.max(-16, Math.min(-12, Math.log10(Math.max(1e-16, drifts[i]))));
+      const py = padT + ((-12 - lv) / 4) * h;
+      if (i === 0) lctx.moveTo(px, py); else lctx.lineTo(px, py);
+    }
+    lctx.stroke();
+    void threshY;
+
+    status.className = "out " + (maxDrift < 1e-13 ? "ok" : "err");
+    status.textContent = "K=" + steps + " SO(3) rollout (dim=" + dim + ", ||h0||=" + norm0.toFixed(6) + "): max norm drift = " +
+      maxDrift.toExponential(3) + ", fwd+inv err = " + maxInvErr.toExponential(3) + ", RevNet in-place inv err = " + revErr.toExponential(3);
+  } catch (exc) {
+    _setStat("lie-card-wasm", "lie-val-wasm", "OFFLINE/ERR", "warn");
+    status.className = "out err";
+    status.textContent = "xeno_lie_so3.wasm unavailable: " + exc.message;
+  }
+}
+
+document.getElementById("btn-lie-run").addEventListener("click", _runLieDemo);
+
+// Theme toggle + initial renders
+(function () {
+  const key = "xeno_dso_theme";
+  const urlTheme = new URLSearchParams(window.location.search).get("theme");
+  if (urlTheme === "light" || urlTheme === "dark") {
+    document.documentElement.setAttribute("data-theme", urlTheme);
+  } else {
+    const saved = localStorage.getItem(key);
+    if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
+  }
+  const btn = document.getElementById("themeToggle");
+  if (!btn) return;
+  const sync = () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    btn.textContent = cur === "light" ? "Dark" : "Light";
+  };
+  sync();
+  btn.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    const nxt = cur === "light" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", nxt);
+    localStorage.setItem(key, nxt);
+    sync();
+    _drawSympPlots();
+  });
+})();
+
+_drawSympPlots();
+_runTropicalFw();
+_runTropicalViterbi();
+_runTansDemo();
+_runLieDemo();
+  </script>
+</body>
+</html>

@@ -19,6 +19,9 @@ Editor-agnostic JSON-RPC over stdio:
   textDocument/documentHighlight (scope-aware read/write highlights, UTF-16 safe)
   textDocument/selectionRange (cursor/word -> line -> enclosing `{...}` blocks -> document)
   textDocument/codeLens (XL: Run / XL: Bench on `@export`, XL: Check Properties on `@prop`)
+  textDocument/typeDefinition (variable/param/field types -> struct definition)
+  textDocument/documentLink (`import`, `@certified("...")`, `@proof("...")` -> `file://` URIs)
+  textDocument/prepareCallHierarchy, callHierarchy/incomingCalls, callHierarchy/outgoingCalls
   workspace/symbol (open docs + bounded <=256 `.xl` workspace walk)
   -> textDocument/publishDiagnostics (multi-error via Parser.parse_all() + Checker.check_all(),
      stdlib lib/ import resolution, unsaved buffer overlay, UTF-16 positions,
@@ -112,6 +115,7 @@ _ATTR_DOCS = {
     "no_alloc": "Enforce zero heap/string allocations and no extern calls transitively.",
     "no_io": "Enforce zero I/O (`print`/`newline`) and no extern calls transitively.",
     "prop": "Mark a scalar predicate (`-> bool|i32`) for `xlc --check-props` testing & shrinking.",
+    "proof": "Link a Lean 4 theorem/proof artifact (`@proof(\"file.lean#theorem\")`) to a declaration.",
     "soa": "Structure-of-Arrays aligned column layout (`@soa(64)`).",
 }
 
@@ -2507,6 +2511,301 @@ def _extract_file_top_symbols(
     return out
 
 
+def _infer_local_type_base(prog: xlc.Program | None, sdef: _SymDef) -> str | None:
+    """Resolve inferred base type name for an unannotated `let` binding from checked AST."""
+    if prog is None:
+        return None
+    target_line = sdef.line + 1
+    for d in prog.decls:
+        if not isinstance(d, xlc.Fn) or d.extern:
+            continue
+        d_file = getattr(d, "file", None)
+        if d_file is not None and _norm_path(d_file) != sdef.file_norm:
+            continue
+        for st in xlc.walk_stmts(d.body):
+            if not isinstance(st, xlc.Let) or st.name != sdef.name:
+                continue
+            st_line = getattr(st, "line", 0) or 0
+            if st_line != target_line:
+                continue
+            if st.type_ref is not None and st.type_ref.base:
+                return st.type_ref.base
+            if st.expr is not None and st.expr.ty is not None and st.expr.ty.base:
+                return st.expr.ty.base
+    return None
+
+
+def _string_token_inner_end(line_text: str, start_cp: int, fallback_len: int) -> int:
+    """Find 0-based closing quote codepoint index on `line_text` starting right after opening `"`."""
+    i = start_cp
+    n = len(line_text)
+    while i < n:
+        ch = line_text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return i
+        i += 1
+    return min(n, start_cp + fallback_len)
+
+
+def _compute_document_links(
+    text: str,
+    uri: str,
+    *,
+    docs: dict[str, str] | None = None,
+    workspace_roots: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Emit clickable `file://` links for `import foo`, `@certified("...")`, and `@proof("...")`."""
+    if not uri or not text:
+        return []
+    root_path = uri_to_path(uri)
+    root_dir = os.path.dirname(root_path)
+    root_norm = _norm_path(root_path)
+    lines = _split_lines(text)
+    toks = _safe_lex(text)
+    if not toks:
+        return []
+    overlay = _build_overlay(docs)
+    lib_dir = str(xlc.find_lib_dir())
+    try:
+        from xlc_core.paths import find_proofs_dir as _find_proofs_dir
+        proofs_dir = str(_find_proofs_dir())
+    except Exception:
+        proofs_dir = os.path.join(ROOT, "proofs")
+
+    def _existing_uri(candidates: list[str], *, skip_self: bool = False) -> str | None:
+        seen_k: set[str] = set()
+        self_uri: str | None = None
+        for cand in candidates:
+            norm = os.path.normpath(cand)
+            nk = _norm_path(norm)
+            if nk in seen_k:
+                continue
+            seen_k.add(nk)
+            if nk in overlay:
+                cand_uri = overlay[nk][0]
+            elif os.path.isfile(norm):
+                cand_uri = path_to_uri(norm)
+            else:
+                continue
+            if skip_self and nk == root_norm:
+                if self_uri is None:
+                    self_uri = cand_uri
+                continue
+            return cand_uri
+        return self_uri
+
+    links: list[dict[str, Any]] = []
+    seen_links: set[tuple[int, int, int, int, str]] = set()
+
+    def _add_link(ln: int, scp: int, ecp: int, target_uri: str) -> None:
+        rng = _u16_range(lines, ln, scp, ecp)
+        key = (
+            rng["start"]["line"],
+            rng["start"]["character"],
+            rng["end"]["line"],
+            rng["end"]["character"],
+            target_uri,
+        )
+        if key not in seen_links:
+            seen_links.add(key)
+            links.append({"range": rng, "target": target_uri})
+
+    n = len(toks)
+    i = 0
+    while i < n:
+        t = toks[i]
+        if t.kind == "eof":
+            break
+        prev = toks[i - 1] if i > 0 else None
+        # `import foo`
+        if (
+            t.kind == "id"
+            and t.val == "import"
+            and not (prev is not None and prev.kind == "punct" and prev.val == ".")
+            and i + 1 < n
+            and toks[i + 1].kind == "id"
+        ):
+            nt = toks[i + 1]
+            rel = nt.val + ".xl"
+            cands = [os.path.join(root_dir, rel), os.path.join(lib_dir, rel)]
+            target_uri = _existing_uri(cands, skip_self=True)
+            if target_uri:
+                _add_link(nt.line - 1, nt.col - 1, nt.col - 1 + len(nt.val), target_uri)
+            i += 2
+            continue
+        # `@certified("...")` / `@proof("...")`
+        if (
+            t.kind == "punct"
+            and t.val == "@"
+            and i + 4 < n
+            and toks[i + 1].kind == "id"
+            and toks[i + 1].val in ("certified", "proof")
+            and toks[i + 2].kind == "punct"
+            and toks[i + 2].val == "("
+            and toks[i + 3].kind == "str"
+            and toks[i + 4].kind == "punct"
+            and toks[i + 4].val == ")"
+        ):
+            attr_name = toks[i + 1].val
+            st = toks[i + 3]
+            raw_arg = st.val.strip()
+            if raw_arg:
+                arg_path = raw_arg.split("#", 1)[0].strip() if attr_name == "proof" else raw_arg
+                cands: list[str] = []
+                if arg_path:
+                    if os.path.isabs(arg_path):
+                        cands.append(arg_path)
+                    else:
+                        base_dirs: list[str] = [root_dir]
+                        for wr in (workspace_roots or []):
+                            if wr and wr not in base_dirs:
+                                base_dirs.append(wr)
+                        if attr_name == "proof":
+                            for extra in (proofs_dir, os.path.join(ROOT, "proofs")):
+                                if extra and extra not in base_dirs:
+                                    base_dirs.append(extra)
+                        else:
+                            for extra in (os.path.join(ROOT, "certs"), os.path.join(ROOT, "proofs")):
+                                if extra and extra not in base_dirs:
+                                    base_dirs.append(extra)
+                        for bd in base_dirs:
+                            cands.append(os.path.join(bd, arg_path))
+                            if attr_name == "certified":
+                                if not arg_path.endswith(".json"):
+                                    cands.append(os.path.join(bd, arg_path + ".json"))
+                                    cands.append(os.path.join(bd, arg_path + ".cert.json"))
+                                cands.append(os.path.join(bd, "certs", arg_path))
+                                if not arg_path.endswith(".json"):
+                                    cands.append(os.path.join(bd, "certs", arg_path + ".json"))
+                            else:
+                                if not arg_path.endswith(".lean"):
+                                    cands.append(os.path.join(bd, arg_path + ".lean"))
+                                cands.append(os.path.join(bd, "proofs", arg_path))
+                                if not arg_path.endswith(".lean"):
+                                    cands.append(os.path.join(bd, "proofs", arg_path + ".lean"))
+                target_uri = _existing_uri(cands)
+                if target_uri:
+                    ln = st.line - 1
+                    line_text = lines[ln] if 0 <= ln < len(lines) else ""
+                    start_cp = st.col
+                    end_cp = _string_token_inner_end(line_text, start_cp, len(st.val))
+                    if end_cp > start_cp:
+                        _add_link(ln, start_cp, end_cp, target_uri)
+            i += 5
+            continue
+        i += 1
+
+    links.sort(key=lambda lk: (
+        lk["range"]["start"]["line"],
+        lk["range"]["start"]["character"],
+        lk["target"],
+    ))
+    return links
+
+
+def _find_fn_node(prog: xlc.Program | None, file_norm: str, fn_name: str) -> xlc.Fn | None:
+    if prog is None:
+        return None
+    for d in prog.decls:
+        if not isinstance(d, xlc.Fn) or d.name != fn_name:
+            continue
+        d_file = getattr(d, "file", None)
+        if d_file is None or _norm_path(d_file) == file_norm:
+            return d
+    return None
+
+
+def _fn_full_span(lines: list[str], toks: list[xlc.Tok], fn_node: xlc.Fn) -> tuple[int, int, int, int]:
+    """Return 0-based `(start_line, start_cp, end_line, end_cp)` spanning attrs/header through closing `}`."""
+    start_line = _fn_header_line(lines, fn_node)
+    fn_line = max(1, getattr(fn_node, "line", 1) or 1)
+    if fn_node.extern:
+        el = min(max(0, fn_line - 1), max(0, len(lines) - 1))
+        ec = len(lines[el]) if lines else 0
+        return start_line, 0, el, ec
+    n = len(toks)
+    for i, t in enumerate(toks):
+        if t.line < fn_line:
+            continue
+        if t.kind == "id" and t.val == "fn" and i + 1 < n and toks[i + 1].kind == "id" and toks[i + 1].val == fn_node.name:
+            j = i + 2
+            while j < n and toks[j].kind != "eof":
+                if toks[j].kind == "punct" and toks[j].val == "{":
+                    bclose = _match_punct(toks, j, "{", "}")
+                    if bclose >= 0:
+                        ct = toks[bclose]
+                        return start_line, 0, max(start_line, ct.line - 1), ct.col
+                    end_idx = min(_find_fn_body_end(toks, j), n - 1)
+                    et = toks[max(j, end_idx - 1)]
+                    return start_line, 0, max(start_line, et.line - 1), et.col - 1 + len(et.val)
+                j += 1
+            break
+    el = min(max(start_line, fn_line - 1), max(0, len(lines) - 1))
+    ec = len(lines[el]) if lines else 0
+    return start_line, 0, el, ec
+
+
+def _make_call_hierarchy_item(
+    fn_node: xlc.Fn,
+    uri: str,
+    lines: list[str],
+    toks: list[xlc.Tok],
+    ck: xlc.Checker | None = None,
+) -> dict[str, Any]:
+    sel_ln, sel_col = _find_decl_name_pos(fn_node, toks, lines, "fn", fn_node.name)
+    sel_rng = _u16_range(lines, sel_ln, sel_col, sel_col + len(fn_node.name))
+    sl, sc, el, ec = _fn_full_span(lines, toks, fn_node)
+    full_rng = _u16_span(lines, sl, sc, el, ec)
+    # Guarantee LSP invariant: range contains selectionRange
+    if (full_rng["start"]["line"], full_rng["start"]["character"]) > (sel_rng["start"]["line"], sel_rng["start"]["character"]):
+        full_rng["start"] = dict(sel_rng["start"])
+    if (full_rng["end"]["line"], full_rng["end"]["character"]) < (sel_rng["end"]["line"], sel_rng["end"]["character"]):
+        full_rng["end"] = dict(sel_rng["end"])
+    if ck is not None and fn_node.name in ck.fns:
+        params, ret = ck.fns[fn_node.name]
+        sig = f"fn {fn_node.name}(" + ", ".join(f"{n}: {t}" for n, t in params) + f") -> {ret}"
+    else:
+        sig = f"fn {fn_node.name}(" + ", ".join(f"{p.name}: {_fmt_tr(p.type_ref)}" for p in fn_node.params) + f") -> {_fmt_tr(fn_node.ret)}"
+    return {
+        "name": fn_node.name,
+        "kind": 12,
+        "detail": sig,
+        "uri": uri,
+        "range": full_rng,
+        "selectionRange": sel_rng,
+        "data": {"uri": uri, "name": fn_node.name},
+    }
+
+
+def _iter_fn_call_nodes(fn_node: xlc.Fn):
+    """Yield every `xlc.Call` AST node inside `fn_node.body`."""
+    if fn_node.extern or fn_node.body is None:
+        return
+    for st in xlc.walk_stmts(fn_node.body):
+        exprs: list[Any] = []
+        if isinstance(st, xlc.Let) and st.expr is not None:
+            exprs.append(st.expr)
+        elif isinstance(st, xlc.Assign):
+            exprs.append(st.target)
+            exprs.append(st.expr)
+        elif isinstance(st, xlc.Return) and st.expr is not None:
+            exprs.append(st.expr)
+        elif isinstance(st, xlc.ExprStmt):
+            exprs.append(st.expr)
+        elif isinstance(st, xlc.For):
+            exprs.append(st.start)
+            exprs.append(st.end)
+        elif isinstance(st, (xlc.While, xlc.If)):
+            exprs.append(st.cond)
+        for root_expr in exprs:
+            for sub in _walk_exprs(root_expr):
+                if isinstance(sub, xlc.Call):
+                    yield sub
+
+
 class Server:
     def __init__(self) -> None:
         self.docs: dict[str, str] = {}
@@ -3067,6 +3366,334 @@ class Server:
         ))
         return results
 
+    def _type_definition(self, params: dict) -> dict | None:
+        uri = params["textDocument"]["uri"]
+        pos = params["position"]
+        entry = self._get_doc_index(uri)
+        resolved = self._resolve_at_pos(uri, pos)
+        type_name: str | None = None
+        if resolved is not None:
+            entry, _, sdef = resolved
+            if sdef.role == "struct" or sdef.kind == 23:
+                lines = entry.index.file_lines.get(sdef.file_norm) or _split_lines(self.docs.get(sdef.uri, ""))
+                return {
+                    "uri": sdef.uri,
+                    "range": _u16_range(lines, sdef.line, sdef.col, sdef.col + len(sdef.name)),
+                }
+            type_name = sdef.var_type
+            if not type_name and sdef.role == "local":
+                type_name = _infer_local_type_base(entry.prog, sdef)
+            if not type_name and sdef.role == "field" and entry.ck is not None:
+                sname = sdef.key[1] if len(sdef.key) > 1 else ""
+                fmap = entry.ck.structs.get(sname) or {}
+                fty = fmap.get(sdef.name)
+                if fty is not None:
+                    type_name = getattr(fty, "base", None) or str(fty).lstrip("&").split("[", 1)[0]
+        else:
+            text = self.docs.get(uri, "")
+            word, _ = word_at(text, pos["line"], pos["character"], is_utf16=True)
+            if word and word in entry.index.top_struct_defs:
+                type_name = word
+        if not type_name:
+            return None
+        target = entry.index.top_struct_defs.get(type_name)
+        if target is None:
+            return None
+        lines = entry.index.file_lines.get(target.file_norm) or _split_lines(self.docs.get(target.uri, ""))
+        return {
+            "uri": target.uri,
+            "range": _u16_range(lines, target.line, target.col, target.col + len(target.name)),
+        }
+
+    def _document_link(self, params: dict) -> list[dict]:
+        uri = params["textDocument"]["uri"]
+        text = self.docs.get(uri, "")
+        if not uri or not text:
+            return []
+        return _compute_document_links(
+            text, uri, docs=self.docs, workspace_roots=self.workspace_roots,
+        )
+
+    def _load_file_for_call_hierarchy(
+        self,
+        file_uri: str,
+        file_norm: str,
+        fallback_index: _DocIndex | None = None,
+    ) -> tuple[str, xlc.Program | None, list[str], list[xlc.Tok], xlc.Checker | None]:
+        for open_uri in self.docs:
+            if _norm_path(uri_to_path(open_uri)) == file_norm:
+                entry = self._get_doc_index(open_uri)
+                src = self.docs.get(open_uri, "")
+                return open_uri, entry.prog, _split_lines(src), _safe_lex(src), entry.ck
+        if fallback_index is not None and file_norm in fallback_index.file_lines:
+            lines = fallback_index.file_lines[file_norm]
+            src = "\n".join(lines)
+            return file_uri, fallback_index.prog, lines, _safe_lex(src), fallback_index.ck
+        fpath = uri_to_path(file_uri)
+        if os.path.isfile(fpath):
+            try:
+                src = Path(fpath).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return file_uri, None, [], [], None
+            prog, _ = _parse_with_recovery(src, fpath)
+            ck: xlc.Checker | None = None
+            try:
+                ck = xlc.Checker(prog)
+                ck.check_all()
+            except Exception:
+                pass
+            return file_uri, prog, _split_lines(src), _safe_lex(src), ck
+        return file_uri, None, [], [], None
+
+    def _prepare_call_hierarchy(self, params: dict) -> list[dict] | None:
+        uri = params["textDocument"]["uri"]
+        pos = params["position"]
+        resolved = self._resolve_at_pos(uri, pos)
+        sdef: _SymDef | None = None
+        entry: _CacheEntry | None = None
+        if resolved is not None:
+            entry, _, cand = resolved
+            if cand.role == "fn" or cand.kind == 12:
+                sdef = cand
+        else:
+            text = self.docs.get(uri, "")
+            word, _ = word_at(text, pos["line"], pos["character"], is_utf16=True)
+            if word:
+                entry = self._get_doc_index(uri)
+                sdef = entry.index.top_fn_defs.get(word)
+        if sdef is None or entry is None:
+            return None
+        def_uri, def_prog, def_lines, def_toks, def_ck = self._load_file_for_call_hierarchy(
+            sdef.uri, sdef.file_norm, fallback_index=entry.index,
+        )
+        fn_node = _find_fn_node(def_prog, sdef.file_norm, sdef.name)
+        if fn_node is not None:
+            return [_make_call_hierarchy_item(fn_node, def_uri, def_lines, def_toks, ck=def_ck)]
+        # Fallback if AST recovery omitted node body
+        lines = def_lines or entry.index.file_lines.get(sdef.file_norm) or _split_lines(self.docs.get(sdef.uri, ""))
+        sel_rng = _u16_range(lines, sdef.line, sdef.col, sdef.col + len(sdef.name))
+        return [{
+            "name": sdef.name,
+            "kind": 12,
+            "detail": sdef.detail,
+            "uri": sdef.uri,
+            "range": sel_rng,
+            "selectionRange": sel_rng,
+            "data": {"uri": sdef.uri, "name": sdef.name},
+        }]
+
+    def _call_hierarchy_outgoing(self, params: dict) -> list[dict]:
+        item = params.get("item")
+        if not isinstance(item, dict):
+            return []
+        data = item.get("data") if isinstance(item.get("data"), dict) else {}
+        target_name = str(data.get("name") or item.get("name") or "")
+        target_uri = str(data.get("uri") or item.get("uri") or "")
+        if not target_name or not target_uri:
+            return []
+        target_norm = _norm_path(uri_to_path(target_uri))
+        entry_index: _DocIndex | None = None
+        caller_prog: xlc.Program | None = None
+        caller_lines: list[str] = []
+        caller_ck: xlc.Checker | None = None
+        open_match: str | None = None
+        for open_uri in self.docs:
+            if _norm_path(uri_to_path(open_uri)) == target_norm:
+                open_match = open_uri
+                break
+        if open_match is not None:
+            entry = self._get_doc_index(open_match)
+            entry_index = entry.index
+            caller_prog = entry.prog
+            caller_lines = _split_lines(self.docs.get(open_match, ""))
+            caller_ck = entry.ck
+        else:
+            fpath = uri_to_path(target_uri)
+            if not os.path.isfile(fpath):
+                return []
+            try:
+                src = Path(fpath).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return []
+            entry_index, caller_prog, caller_ck = _index_doc(src, target_uri, docs=self.docs)
+            caller_lines = _split_lines(src)
+        caller_fn = _find_fn_node(caller_prog, target_norm, target_name)
+        if caller_fn is None or caller_fn.extern:
+            return []
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        seen_ranges: dict[str, set[tuple[int, int, int]]] = {}
+        for call in _iter_fn_call_nodes(caller_fn):
+            if call.name not in entry_index.top_fn_defs:
+                continue
+            ln = max(0, (call.line or 1) - 1)
+            cp = max(0, (call.col or 1) - 1)
+            rng = _u16_range(caller_lines, ln, cp, cp + len(call.name))
+            rk = (rng["start"]["line"], rng["start"]["character"], rng["end"]["character"])
+            sbucket = seen_ranges.setdefault(call.name, set())
+            if rk in sbucket:
+                continue
+            sbucket.add(rk)
+            grouped.setdefault(call.name, []).append(rng)
+        out: list[dict[str, Any]] = []
+        for callee_name, from_ranges in grouped.items():
+            cdef = entry_index.top_fn_defs.get(callee_name)
+            if cdef is None:
+                continue
+            def_uri, def_prog, def_lines, def_toks, def_ck = self._load_file_for_call_hierarchy(
+                cdef.uri, cdef.file_norm, fallback_index=entry_index,
+            )
+            callee_fn = _find_fn_node(def_prog, cdef.file_norm, callee_name)
+            if callee_fn is not None:
+                to_item = _make_call_hierarchy_item(callee_fn, def_uri, def_lines, def_toks, ck=def_ck or caller_ck)
+            else:
+                lines = def_lines or entry_index.file_lines.get(cdef.file_norm) or caller_lines
+                sel_rng = _u16_range(lines, cdef.line, cdef.col, cdef.col + len(cdef.name))
+                to_item = {
+                    "name": cdef.name,
+                    "kind": 12,
+                    "detail": cdef.detail,
+                    "uri": cdef.uri,
+                    "range": sel_rng,
+                    "selectionRange": sel_rng,
+                    "data": {"uri": cdef.uri, "name": cdef.name},
+                }
+            from_ranges.sort(key=lambda r: (r["start"]["line"], r["start"]["character"]))
+            out.append({"to": to_item, "fromRanges": from_ranges})
+        out.sort(key=lambda c: (
+            c["to"]["uri"],
+            c["to"]["selectionRange"]["start"]["line"],
+            c["to"]["name"],
+        ))
+        return out
+
+    def _call_hierarchy_incoming(self, params: dict) -> list[dict]:
+        item = params.get("item")
+        if not isinstance(item, dict):
+            return []
+        data = item.get("data") if isinstance(item.get("data"), dict) else {}
+        target_name = str(data.get("name") or item.get("name") or "")
+        target_uri = str(data.get("uri") or item.get("uri") or "")
+        if not target_name or not target_uri:
+            return []
+        target_norm = _norm_path(uri_to_path(target_uri))
+        visited: set[str] = set()
+        results: list[dict[str, Any]] = []
+        seen_callers: set[tuple[str, int, int, str]] = set()
+
+        def _scan_program(
+            furi: str,
+            fnorm: str,
+            prog: xlc.Program | None,
+            lines: list[str],
+            toks: list[xlc.Tok],
+            ck: xlc.Checker | None,
+        ) -> None:
+            if prog is None:
+                return
+            for d in prog.decls:
+                if not isinstance(d, xlc.Fn) or d.extern:
+                    continue
+                d_file = getattr(d, "file", None)
+                if d_file is not None and _norm_path(d_file) != fnorm:
+                    continue
+                call_ranges: list[dict[str, Any]] = []
+                seen_r: set[tuple[int, int, int]] = set()
+                for call in _iter_fn_call_nodes(d):
+                    if call.name != target_name:
+                        continue
+                    ln = max(0, (call.line or 1) - 1)
+                    cp = max(0, (call.col or 1) - 1)
+                    rng = _u16_range(lines, ln, cp, cp + len(call.name))
+                    rk = (rng["start"]["line"], rng["start"]["character"], rng["end"]["character"])
+                    if rk not in seen_r:
+                        seen_r.add(rk)
+                        call_ranges.append(rng)
+                if not call_ranges:
+                    continue
+                call_ranges.sort(key=lambda r: (r["start"]["line"], r["start"]["character"]))
+                from_item = _make_call_hierarchy_item(d, furi, lines, toks, ck=ck)
+                ckey = (
+                    from_item["uri"],
+                    from_item["selectionRange"]["start"]["line"],
+                    from_item["selectionRange"]["start"]["character"],
+                    from_item["name"],
+                )
+                if ckey in seen_callers:
+                    continue
+                seen_callers.add(ckey)
+                results.append({"from": from_item, "fromRanges": call_ranges})
+
+        # 1. Open documents (unsaved buffers take precedence)
+        for open_uri in sorted(self.docs.keys()):
+            open_norm = _norm_path(uri_to_path(open_uri))
+            visited.add(open_norm)
+            entry = self._get_doc_index(open_uri)
+            if open_norm != target_norm:
+                resolved_fn = entry.index.top_fn_defs.get(target_name)
+                if resolved_fn is None or resolved_fn.file_norm != target_norm:
+                    continue
+            src = self.docs.get(open_uri, "")
+            _scan_program(open_uri, open_norm, entry.prog, _split_lines(src), _safe_lex(src), entry.ck)
+
+        # 2. Target file on disk (if unopened)
+        if target_norm not in visited:
+            tpath = uri_to_path(target_uri)
+            if os.path.isfile(tpath):
+                visited.add(target_norm)
+                try:
+                    tsrc = Path(tpath).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    tsrc = ""
+                if tsrc and target_name in tsrc:
+                    tprog, _ = _parse_with_recovery(tsrc, tpath)
+                    _scan_program(target_uri, target_norm, tprog, _split_lines(tsrc), _safe_lex(tsrc), None)
+
+        # 3. Bounded unopened workspace `.xl` files
+        scanned = 0
+        for root_dir in self.workspace_roots:
+            if scanned >= _WS_MAX_FILES or not os.path.isdir(root_dir):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in _WS_SKIP_DIRS)
+                for fname in sorted(filenames):
+                    if not fname.endswith(".xl"):
+                        continue
+                    if scanned >= _WS_MAX_FILES:
+                        break
+                    fpath = os.path.join(dirpath, fname)
+                    fnorm = _norm_path(fpath)
+                    if fnorm in visited:
+                        continue
+                    visited.add(fnorm)
+                    scanned += 1
+                    try:
+                        st = os.stat(fpath)
+                    except OSError:
+                        continue
+                    if st.st_size > _WS_MAX_FILE_BYTES:
+                        continue
+                    try:
+                        src = Path(fpath).read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    if target_name not in src:
+                        continue
+                    furi = path_to_uri(fpath)
+                    fidx, fprog, fck = _index_doc(src, furi, docs=self.docs)
+                    resolved_fn = fidx.top_fn_defs.get(target_name)
+                    if resolved_fn is None or resolved_fn.file_norm != target_norm:
+                        continue
+                    _scan_program(furi, fnorm, fprog, _split_lines(src), _safe_lex(src), fck)
+                if scanned >= _WS_MAX_FILES:
+                    break
+
+        results.sort(key=lambda c: (
+            c["from"]["uri"],
+            c["from"]["selectionRange"]["start"]["line"],
+            c["from"]["name"],
+        ))
+        return results
+
     def handle(self, msg: dict) -> bool:
         """Return False to stop the loop."""
         method = msg.get("method")
@@ -3100,6 +3727,9 @@ class Server:
                         "documentHighlightProvider": True,
                         "selectionRangeProvider": True,
                         "codeLensProvider": {"resolveProvider": False},
+                        "typeDefinitionProvider": True,
+                        "documentLinkProvider": {"resolveProvider": False},
+                        "callHierarchyProvider": True,
                         "workspaceSymbolProvider": True,
                     },
                     "serverInfo": {"name": "xl_lsp", "version": xlc.__version__},
@@ -3144,6 +3774,8 @@ class Server:
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._completion(params)})
             elif method == "textDocument/definition":
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._definition(params)})
+            elif method == "textDocument/typeDefinition":
+                send({"jsonrpc": "2.0", "id": req_id, "result": self._type_definition(params)})
             elif method == "textDocument/documentSymbol":
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._document_symbols(params)})
             elif method == "textDocument/references":
@@ -3170,6 +3802,14 @@ class Server:
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._selection_range(params)})
             elif method == "textDocument/codeLens":
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._code_lens(params)})
+            elif method == "textDocument/documentLink":
+                send({"jsonrpc": "2.0", "id": req_id, "result": self._document_link(params)})
+            elif method == "textDocument/prepareCallHierarchy":
+                send({"jsonrpc": "2.0", "id": req_id, "result": self._prepare_call_hierarchy(params)})
+            elif method == "callHierarchy/incomingCalls":
+                send({"jsonrpc": "2.0", "id": req_id, "result": self._call_hierarchy_incoming(params)})
+            elif method == "callHierarchy/outgoingCalls":
+                send({"jsonrpc": "2.0", "id": req_id, "result": self._call_hierarchy_outgoing(params)})
             elif method == "workspace/symbol":
                 send({"jsonrpc": "2.0", "id": req_id, "result": self._workspace_symbols(params)})
             elif req_id is not None:

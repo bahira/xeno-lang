@@ -4,6 +4,7 @@ const cp = require("child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { fileURLToPath } = require("url");
 
 let client = null;
 
@@ -26,6 +27,24 @@ function _activeXlFile(vscode) {
     return null;
   }
   return fsPath;
+}
+
+function _resolveTargetFile(vscode, targetUri) {
+  if (typeof targetUri === "string" && targetUri.startsWith("file://")) {
+    try {
+      const fsPath = fileURLToPath(targetUri);
+      if (fsPath && fsPath.endsWith(".xl")) {
+        return fsPath;
+      }
+    } catch (_err) {
+      return null;
+    }
+    return null;
+  }
+  if (targetUri && typeof targetUri.fsPath === "string") {
+    return targetUri.fsPath.endsWith(".xl") ? targetUri.fsPath : null;
+  }
+  return _activeXlFile(vscode);
 }
 
 function _runXlc(vscode, out, compilerCmd, args, label, onSuccess) {
@@ -62,6 +81,17 @@ function _registerCommands(vscode, context, out) {
 
   const withFile = (label, handler) => {
     const file = _activeXlFile(vscode);
+    if (!file) {
+      if (vscode.window.showWarningMessage) {
+        vscode.window.showWarningMessage(`${label}: open an .xl file first.`);
+      }
+      return;
+    }
+    handler(getCompiler(), file);
+  };
+
+  const withTarget = (label, targetUri, handler) => {
+    const file = _resolveTargetFile(vscode, targetUri);
     if (!file) {
       if (vscode.window.showWarningMessage) {
         vscode.window.showWarningMessage(`${label}: open an .xl file first.`);
@@ -109,6 +139,20 @@ function _registerCommands(vscode, context, out) {
             }
           }
         });
+      })
+    ),
+    vscode.commands.registerCommand("xl.fmt", (targetUri) =>
+      withTarget("XL Format", targetUri, (cc, file) =>
+        _runXlc(vscode, out, cc, ["fmt", "-w", file], "XL Format")
+      )
+    ),
+    vscode.commands.registerCommand("xl.bench", (targetUri, fnName) =>
+      withTarget("XL Bench", targetUri, (cc, file) => {
+        const benchArgs = ["bench", file];
+        if (typeof fnName === "string" && fnName.length > 0) {
+          benchArgs.push("--fn", fnName);
+        }
+        _runXlc(vscode, out, cc, benchArgs, "XL Bench");
       })
     )
   );

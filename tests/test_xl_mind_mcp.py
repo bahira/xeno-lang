@@ -37,6 +37,12 @@ EXPECTED_TOOLS = {
     "xl_mind_verify_wasm",
     "xl_mind_verify_chain",
     "xl_mind_conformal_predict",
+    "xl_mind_tropical_solve",
+    "xl_mind_symplectic_sim",
+    "xl_mind_compile_inequality",
+    "xl_mind_diff_receipts",
+    "xl_mind_fmt_xl",
+    "xl_mind_optimize_csv",
 }
 
 EXPECTED_RESOURCES = {
@@ -44,12 +50,16 @@ EXPECTED_RESOURCES = {
     "xl-mind://doctor",
     "xl-mind://headers",
     "xl-mind://lean-proofs",
+    "xl-mind://receipt-schemas",
 }
 
 EXPECTED_PROMPTS = {
     "neuro_symbolic_qubo_audit",
     "verifiable_edge_scorer",
     "se3_motion_audit",
+    "conformal_calibration_audit",
+    "tropical_path_proof",
+    "symplectic_drift_check",
 }
 
 
@@ -194,7 +204,7 @@ def test_stdio_ndjson_framing_batch_and_errors():
     assert r_init["id"] == 1
     assert r_init["result"]["protocolVersion"] == "2025-06-18"
     assert r_init["result"]["serverInfo"]["name"] == "xl-mind-mcp"
-    assert r_init["result"]["serverInfo"]["version"] == "2.8.0"
+    assert r_init["result"]["serverInfo"]["version"] == "2.9.0"
     assert set(r_init["result"]["capabilities"].keys()) == {"tools", "resources", "prompts"}
 
     assert r_ping == {"jsonrpc": "2.0", "id": 2, "result": {}}
@@ -527,7 +537,10 @@ def test_cli_print_config_and_self_test():
     summary = json.loads(st_proc.stdout)
     assert summary["ok"] is True
     assert summary["protocol_version"] == "2025-06-18"
-    assert summary["tool_count"] == 15
+    assert summary["tool_count"] == 21
+    assert summary["resource_count"] == 5
+    assert summary["prompt_count"] == 6
+    assert summary["sandbox_ok"] is True
     assert summary["doctor_ok"] is True
     assert summary["qubo_ok"] is True
 
@@ -539,7 +552,7 @@ def test_tool_plan_se3_and_errors():
     t_list = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert isinstance(t_list, dict)
     tools = t_list["result"]["tools"]
-    assert len(tools) == 15
+    assert len(tools) == 21
     by_name = {t["name"]: t for t in tools}
     assert "xl_mind_plan_se3" in by_name
     schema = by_name["xl_mind_plan_se3"]["inputSchema"]

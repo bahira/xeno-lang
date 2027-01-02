@@ -42,6 +42,7 @@ from .ast_nodes import (
     Program,
     Return,
     Slice,
+    StaticAssert,
     StrLit,
     StructDecl,
     Ternary,
@@ -726,7 +727,7 @@ class Codegen:
             elif isinstance(st, Return):
                 if not self._is_pure_expr(st.expr):
                     return False
-            elif isinstance(st, (Break, Continue)):
+            elif isinstance(st, (Break, Continue, StaticAssert)):
                 continue
             elif isinstance(st, ExprStmt):
                 if not self._is_pure_expr(st.expr):
@@ -1578,6 +1579,7 @@ class Codegen:
                 "used_stream_stores": bool(self.used_stream),
             },
             "loops": list(self._cur_loops),
+            "proofs": list(self.ck.fn_proofs.get(fn.name, [])),
             "c_lines": len(self.lines),
             "c_bytes": len(body_text.encode("utf-8")),
         }
@@ -1784,6 +1786,8 @@ class Codegen:
             return
         if isinstance(s, Continue):
             self.emit("continue;")
+            return
+        if isinstance(s, StaticAssert):
             return
         if isinstance(s, ExprStmt):
             self.emit(f"{self.expr(s.expr)};")
@@ -5800,7 +5804,7 @@ def _checker_only_facts(
     *,
     target: str,
     source_name: Optional[str] = None,
-    compiler_version: str = "2.8.0",
+    compiler_version: str = "2.9.0",
 ) -> dict[str, Any]:
     """Build factual capability/call report for GPU targets without CPU SIMD claims."""
     fn_facts: list[dict[str, Any]] = []
@@ -5843,6 +5847,7 @@ def _checker_only_facts(
                 "used_stream_stores": False,
             },
             "loops": [],
+            "proofs": list(ck.fn_proofs.get(d.name, [])),
             "c_lines": 0,
             "c_bytes": 0,
         })
@@ -5863,7 +5868,7 @@ def generate_with_facts(
     line_directives: bool = False,
     strict_types: bool = False,
     source_name: Optional[str] = None,
-    compiler_version: str = "2.8.0",
+    compiler_version: str = "2.9.0",
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Check a merged program and return ``(code, manifest, signed_facts_report)``."""
     ck = Checker(prog, strict_types=strict_types)
@@ -5901,7 +5906,7 @@ def compile_source_with_facts(
     bounds_check: bool = False,
     line_directives: bool = False,
     strict_types: bool = False,
-    compiler_version: str = "2.8.0",
+    compiler_version: str = "2.9.0",
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Compile an XL source string and return ``(code, manifest, signed_facts_report)``."""
     from .ast_nodes import Import

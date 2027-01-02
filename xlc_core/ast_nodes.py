@@ -15,14 +15,14 @@ PUNCT = [
 
 KEYWORDS = {
     "fn", "let", "for", "in", "if", "else", "while", "return", "break",
-    "continue", "const", "true", "false",
+    "continue", "const", "true", "false", "static_assert",
 }
 
 ATTRS = {
     "export", "inline", "align", "stream",
     "spear_fast", "parallel_det", "verify_freivalds", "persistent",
     "packed", "warp_reduce", "kulisch", "certified", "pure", "soa",
-    "no_alloc", "no_io", "prop",
+    "no_alloc", "no_io", "prop", "proof",
 }
 PACKED_FORMATS = {"raw", "xbt1", "tcq8", "b243", "int4", "fitq2", "exl3"}
 
@@ -341,6 +341,14 @@ class Block(Node):
 @dataclass
 class Import(Node):
     name: str
+
+
+@dataclass
+class StaticAssert(Node):
+    cond: Node
+    msg: str = ""
+    line: int = 0
+    col: int = 0
 
 
 @dataclass

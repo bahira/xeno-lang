@@ -1,8 +1,8 @@
 # XL CLI Reference
 
-`xlc` ships both the single-command legacy interface and structured subcommands (`build`, `run`, `check`, `test`, `fmt`, `bench`, `cert`, `info`, plus `init` and `doctor`), alongside `xlc-gpu`, `xl-lsp`, `xl-mind`, and `xl-mind-mcp`.
+`xlc` ships both the single-command legacy interface and structured subcommands (`build`, `run`, `check`, `test`, `fmt`, `bench`, `cert`, `info`, `init`, `doctor`, and `completions`), alongside `xlc-gpu`, `xl-lsp`, `xl-mind`, and `xl-mind-mcp`.
 
-Current release: `2.8.0`.
+Current release: `2.9.0`.
 
 ## Environment & toolchain check
 
@@ -45,7 +45,9 @@ Compiles `@prop` kernels (scalars as well as static and dynamic arrays with link
 ## Canonical formatting (`xlc fmt`)
 
 ```bash
-xlc fmt [files... | -] [--check] [--diff] [--json] [-w | --write] [--indent 4]
+xlc fmt [files... | -] [--check] [--diff] [--json] [-w | --write] [--indent 4] [--stdin-filename path.xl]
+xlc build module.xl --target c|cpp|js|wgsl|cuda|rust [--dry-run]
+xlc completions bash|zsh|fish
 ```
 
 Applies the canonical idempotent XL formatter (`xlc_core.fmt.format_document`, shared with `xl-lsp`), preserving `//` and `/* */` comments and string literals verbatim:
@@ -55,6 +57,9 @@ Applies the canonical idempotent XL formatter (`xlc_core.fmt.format_document`, s
 - `--json`: prints a structured `xl.fmt.v1` report (`ok`, `check`, `files: [{path, changed}]`) to `stdout`.
 - `-w` / `--write`: rewrites files in place.
 - `--indent N`: indentation width in spaces (default `4`).
+- `--stdin-filename path.xl`: labels `stdin` entries in `--diff` / `--json` reports.
+- `xlc build --dry-run`: prints an `xl.build_plan.v1` JSON plan without invoking compilers; `--target rust` emits `Cargo.toml`/`build.rs`/`src/lib.rs`, and `c`/`cpp` also emit `<stem>Config.cmake` and `<stem>.pc`.
+- `xlc completions bash|zsh|fish`: emits shell completion scripts on `stdout`.
 
 ## Native kernel microbenchmarking (`xlc bench`)
 

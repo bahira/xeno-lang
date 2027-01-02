@@ -204,6 +204,7 @@
         <a href="./playground.html">Studio</a>
         <a href="./xeno_qubo_solver.html">QUBO Solver</a>
         <a href="./xeno_se3_planner.html">SE(3) Planner</a>
+        <a href="./xeno_frontier_lab.html">Frontier Lab</a>
         <a href="./xeno_mind_demo.html">PoT v2</a>
         <a class="active" href="./xeno_receipt_verifier.html">Verifier</a>
       </nav>
@@ -223,12 +224,96 @@
     <h1>Offline cryptographic verification for XENO-MIND receipts</h1>
     <p class="sub">
       Independently verifies canonical JSON SHA-256 digests, optional RFC 8032 Ed25519 signatures,
-      and structural consistency invariants for <code>xl.mind.vertical.receipt.v1</code>,
-      <code>xl.mind.score.receipt.v1</code>, and <code>xl.mind.se3.receipt.v1</code>. No <code>crypto.subtle</code>, no network calls, and raw
+      Merkle receipt chains, exact BigInt split-conformal calibration receipts, and adversarial
+      zero-import WASM32 binaries for <code>xl.mind.vertical.receipt.v1</code>,
+      <code>xl.mind.score.receipt.v1</code>, <code>xl.mind.se3.receipt.v1</code>, and
+      <code>xl.mind.conformal.receipt.v1</code>. No <code>crypto.subtle</code>, no network calls, and raw
       JSON numeric tokens (<code>0.0</code>, <code>1.0</code>, scientific notation) are preserved
       bit-for-bit to match Python <code>json.dumps(..., sort_keys=True, separators=(",", ":"))</code>.
     </p>
 
+    <style>
+      .studio-tabs {
+        display: flex; flex-wrap: wrap; gap: 6px; margin: 18px 0 8px;
+        border-bottom: 1px solid var(--border); padding-bottom: 10px;
+      }
+      .studio-tab {
+        background: var(--surface); color: var(--muted);
+        border: 1px solid var(--border-strong); border-radius: 4px;
+        padding: 7px 14px; font-family: var(--font-mono); font-size: 0.76rem;
+        font-weight: 500; cursor: pointer;
+      }
+      .studio-tab:hover { color: var(--text); border-color: var(--accent); filter: none; }
+      .studio-tab.active {
+        background: var(--accent); color: var(--accent-ink);
+        border-color: var(--accent); font-weight: 600;
+      }
+      .tab-panel { display: none; }
+      .tab-panel.active { display: block; }
+      .chain-timeline {
+        display: flex; flex-direction: column; gap: 10px; margin: 14px 0;
+      }
+      .chain-node {
+        border: 1px solid var(--border-strong); border-radius: 6px;
+        padding: 12px 14px; background: var(--paper-bg);
+        font-family: var(--font-mono); font-size: 0.75rem;
+      }
+      .chain-node.ok { border-left: 4px solid var(--accent2); background: var(--accent2-soft); }
+      .chain-node.err { border-left: 4px solid var(--err); background: var(--err-soft); }
+      .chain-node-hdr {
+        display: flex; justify-content: space-between; align-items: center;
+        gap: 10px; flex-wrap: wrap; margin-bottom: 6px; font-weight: 700;
+      }
+      .chain-arrow {
+        text-align: center; color: var(--dim); font-family: var(--font-mono);
+        font-size: 0.78rem; line-height: 1;
+      }
+      .chain-arrow.broken { color: var(--err); font-weight: 700; }
+      .form-grid {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 12px; margin-bottom: 12px;
+      }
+      .field label {
+        display: block; font-family: var(--font-mono); font-size: 0.72rem;
+        color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.04em;
+      }
+      .field input, .field textarea {
+        width: 100%; background: var(--paper-bg); color: var(--text);
+        border: 1px solid var(--border-strong); border-radius: 4px;
+        padding: 8px 10px; font-family: var(--font-mono); font-size: 0.77rem;
+      }
+      .field input:focus, .field textarea:focus { outline: none; border-color: var(--accent); }
+      .dropzone {
+        border: 2px dashed var(--border-strong); border-radius: 6px;
+        padding: 26px 18px; text-align: center; background: var(--paper-bg);
+        font-family: var(--font-mono); font-size: 0.8rem; color: var(--muted);
+        transition: border-color 0.15s ease, background 0.15s ease;
+        margin-bottom: 12px; cursor: pointer;
+      }
+      .dropzone.dragover { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+      table.spec-table {
+        width: 100%; border-collapse: collapse; font-family: var(--font-mono);
+        font-size: 0.74rem; margin-top: 10px;
+      }
+      table.spec-table th, table.spec-table td {
+        border: 1px solid var(--border); padding: 6px 9px; text-align: left;
+      }
+      table.spec-table th { color: var(--dim); background: var(--paper-bg); font-weight: 600; }
+      canvas.plot-canvas {
+        width: 100%; max-width: 100%; height: 220px; display: block;
+        background: var(--paper-bg); border: 1px solid var(--border); border-radius: 4px;
+        margin-top: 10px;
+      }
+    </style>
+
+    <div class="studio-tabs" role="tablist" aria-label="Verifier tools">
+      <button class="studio-tab active" id="tab-btn-single" type="button" role="tab" aria-selected="true" data-tab="single">Single Receipt</button>
+      <button class="studio-tab" id="tab-btn-chain" type="button" role="tab" aria-selected="false" data-tab="chain">Merkle Chain (IM075)</button>
+      <button class="studio-tab" id="tab-btn-conformal" type="button" role="tab" aria-selected="false" data-tab="conformal">Conformal Calibrator (IM078)</button>
+      <button class="studio-tab" id="tab-btn-wasm" type="button" role="tab" aria-selected="false" data-tab="wasm">WASM Inspector (IN071)</button>
+    </div>
+
+    <div class="tab-panel active" id="tab-panel-single" role="tabpanel">
     <section class="panel">
       <h2>1. Load or Paste Receipt JSON</h2>
       <div class="controls">
@@ -286,12 +371,196 @@
 
       <pre class="out" id="errors-out">No errors.</pre>
     </section>
+    </div>
+
+    <!-- Tab 2: IM075 Merkle Receipt Chain Timeline -->
+    <div class="tab-panel" id="tab-panel-chain" role="tabpanel">
+      <section class="panel">
+        <h2>IM075 &middot; Merkle Receipt Chain Timeline &amp; Tamper Highlighter</h2>
+        <p class="sub" style="margin-bottom:12px;">
+          Matches <code>xlc_core/verticals.py::verify_receipt_chain</code> verbatim: every link
+          <code>i</code> must pass single-receipt digest + signature + invariant checks, carry
+          <code>chain.index === i</code>, and link <code>chain.prev_receipt_sha256</code> to the
+          canonical full-receipt SHA-256 of receipt <code>i - 1</code> (or <code>null</code> / 64 zeros at genesis).
+        </p>
+        <div class="controls">
+          <button class="secondary" id="btn-chain-sample" type="button">Load Sample 3-Link Chain</button>
+          <label class="file-btn">
+            Upload chain .json
+            <input id="chain-file-input" type="file" accept=".json,application/json">
+          </label>
+          <button id="btn-chain-verify" type="button">Verify Chain</button>
+          <button class="attack" id="btn-chain-tamper-body" type="button">Tamper link 1 body</button>
+          <button class="attack" id="btn-chain-tamper-prev" type="button">Break link 2 prev_hash</button>
+          <button class="attack" id="btn-chain-swap" type="button">Swap links 1 &amp; 2</button>
+        </div>
+        <textarea id="chain-input" style="min-height:180px;" spellcheck="false" aria-label="Receipt Chain JSON Array"></textarea>
+      </section>
+      <section class="panel">
+        <h2>Chain Verdict &amp; Timeline</h2>
+        <div class="grid">
+          <div class="stat-card" id="chain-card-ok">
+            <div class="label">CHAIN (ok)</div>
+            <div class="val" id="chain-val-ok">&mdash;</div>
+          </div>
+          <div class="stat-card" id="chain-card-len">
+            <div class="label">LENGTH</div>
+            <div class="val" id="chain-val-len">0</div>
+          </div>
+          <div class="stat-card" id="chain-card-broken">
+            <div class="label">INTACT / TOTAL</div>
+            <div class="val" id="chain-val-intact">0 / 0</div>
+          </div>
+        </div>
+        <div class="kv">
+          <div class="k">chain_head_sha256</div><div class="v" id="chain-meta-head">&mdash;</div>
+        </div>
+        <div class="chain-timeline" id="chain-timeline"></div>
+        <pre class="out" id="chain-errors-out">No chain loaded.</pre>
+      </section>
+    </div>
+
+    <!-- Tab 3: IM078 Interactive Split-Conformal Calibrator -->
+    <div class="tab-panel" id="tab-panel-conformal" role="tabpanel">
+      <section class="panel">
+        <h2>IM078 &middot; Split-Conformal Calibrator (Exact BigInt Rational Rank)</h2>
+        <p class="sub" style="margin-bottom:12px;">
+          Computes <code>k = ceil((n + 1) * (1 - alpha))</code> using exact <code>BigInt</code>
+          rational division (zero IEEE-754 float drift; e.g. <code>n=9, alpha=0.1 &rarr; k=9</code>,
+          <code>n=99, alpha=0.57 &rarr; k=43</code> vs float <code>44</code>). Emits downloadable RFC 8032 Ed25519-signed
+          <code>xl.mind.conformal.receipt.v1</code> matching <code>xlc_core/mcp_mind.py</code>.
+        </p>
+        <div class="form-grid">
+          <div class="field">
+            <label for="conf-scores">Calibration scores (comma/space separated)</label>
+            <textarea id="conf-scores" style="min-height:92px;" spellcheck="false">0.05, 0.12, 0.18, 0.21, 0.25, 0.30, 0.34, 0.42, 0.58</textarea>
+          </div>
+          <div class="field">
+            <label for="conf-alpha">Alpha (exact decimal or fraction p/q)</label>
+            <input id="conf-alpha" type="text" value="0.1" spellcheck="false">
+            <div class="controls" style="margin-top:8px; margin-bottom:0;">
+              <button class="secondary conf-preset" data-alpha="0.05" type="button">0.05</button>
+              <button class="secondary conf-preset" data-alpha="0.1" type="button">0.1</button>
+              <button class="secondary conf-preset" data-alpha="0.14" type="button">0.14</button>
+              <button class="secondary conf-preset" data-alpha="0.2" type="button">0.2</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="conf-point">Optional point prediction</label>
+            <input id="conf-point" type="text" value="1.5" spellcheck="false">
+            <label for="conf-cands" style="margin-top:8px;">Optional candidate scores</label>
+            <input id="conf-cands" type="text" value="0.2, 0.55, 0.61, 0.9" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="conf-seed">Ed25519 private seed (64 hex, demo default)</label>
+            <input id="conf-seed" type="text" value="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" spellcheck="false">
+            <div class="controls" style="margin-top:8px; margin-bottom:0;">
+              <button id="btn-conf-run" type="button">Calibrate &amp; Sign</button>
+              <button class="secondary" id="btn-conf-download" type="button">Download .json</button>
+              <button class="secondary" id="btn-conf-send" type="button">Verify in Tab 1</button>
+            </div>
+          </div>
+        </div>
+        <div class="grid">
+          <div class="stat-card" id="conf-card-k">
+            <div class="label">EXACT RANK k (BigInt)</div>
+            <div class="val" id="conf-val-k">&mdash;</div>
+          </div>
+          <div class="stat-card" id="conf-card-q">
+            <div class="label">QUANTILE q_hat</div>
+            <div class="val" id="conf-val-q">&mdash;</div>
+          </div>
+          <div class="stat-card" id="conf-card-cov">
+            <div class="label">TARGET COVERAGE</div>
+            <div class="val" id="conf-val-cov">&mdash;</div>
+          </div>
+          <div class="stat-card" id="conf-card-int">
+            <div class="label">INTERVAL / SET</div>
+            <div class="val" id="conf-val-int">&mdash;</div>
+          </div>
+        </div>
+        <div class="kv">
+          <div class="k">rational proof</div><div class="v" id="conf-meta-proof">&mdash;</div>
+          <div class="k">float drift guard</div><div class="v" id="conf-meta-float">&mdash;</div>
+          <div class="k">receipt_sha256</div><div class="v" id="conf-meta-sha">&mdash;</div>
+        </div>
+        <canvas class="plot-canvas" id="conf-canvas" width="900" height="220"></canvas>
+        <pre class="out" id="conf-json-out" style="max-height:240px; overflow:auto;">Press Calibrate &amp; Sign.</pre>
+      </section>
+    </div>
+
+    <!-- Tab 4: IN071 Adversarial WASM Security Inspector -->
+    <div class="tab-panel" id="tab-panel-wasm" role="tabpanel">
+      <section class="panel">
+        <h2>IN071 &middot; Adversarial Zero-Import WASM32 Security Inspector</h2>
+        <p class="sub" style="margin-bottom:12px;">
+          Matches <code>xlc_core/wasm.py::verify_wasm_zero_imports</code> verbatim in pure JS:
+          magic/version, <code>u32</code> LEB128 overflow guard, section bounds, imports (<code>sec-2</code>),
+          memory limits (<code>sec-5</code>), exports &amp; duplicate exports (<code>sec-7</code>),
+          start section (<code>sec-8</code>), real <code>0xFD</code> SIMD128 bytecode decoding (<code>sec-10</code>),
+          and pure-JS FIPS 180-4 SHA-256.
+        </p>
+        <div class="dropzone" id="wasm-dropzone" tabindex="0">
+          Drop any <code>.wasm</code> binary here or click to browse (100% local, never leaves browser)
+          <input id="wasm-file-input" type="file" accept=".wasm,application/wasm" style="display:none;">
+        </div>
+        <div class="controls">
+          <button class="secondary" id="btn-wasm-load-tans" type="button">Inspect ./assets/xeno_tans11.wasm</button>
+          <button class="secondary" id="btn-wasm-load-lie" type="button">Inspect ./assets/xeno_lie_so3.wasm</button>
+          <button class="secondary" id="btn-wasm-syn-ok" type="button">Synthetic: Clean SIMD128</button>
+          <button class="attack" id="btn-wasm-syn-start" type="button">Attack: sec-8 Start</button>
+          <button class="attack" id="btn-wasm-syn-dup" type="button">Attack: Dup Export</button>
+          <button class="attack" id="btn-wasm-syn-leb" type="button">Attack: u32 LEB128 Overflow</button>
+          <button class="attack" id="btn-wasm-syn-imp" type="button">Attack: Host Import</button>
+        </div>
+        <div class="grid">
+          <div class="stat-card" id="wasm-card-ok">
+            <div class="label">SECURITY VERDICT</div>
+            <div class="val" id="wasm-val-ok">&mdash;</div>
+          </div>
+          <div class="stat-card" id="wasm-card-imp">
+            <div class="label">IMPORTS (sec-2)</div>
+            <div class="val" id="wasm-val-imp">&mdash;</div>
+          </div>
+          <div class="stat-card" id="wasm-card-simd">
+            <div class="label">SIMD128 (0xFD)</div>
+            <div class="val" id="wasm-val-simd">&mdash;</div>
+          </div>
+          <div class="stat-card" id="wasm-card-start">
+            <div class="label">START (sec-8)</div>
+            <div class="val" id="wasm-val-start">&mdash;</div>
+          </div>
+          <div class="stat-card" id="wasm-card-dup">
+            <div class="label">DUP EXPORTS (sec-7)</div>
+            <div class="val" id="wasm-val-dup">&mdash;</div>
+          </div>
+          <div class="stat-card" id="wasm-card-bytes">
+            <div class="label">SIZE / VERSION</div>
+            <div class="val" id="wasm-val-bytes">&mdash;</div>
+          </div>
+        </div>
+        <div class="kv">
+          <div class="k">source</div><div class="v" id="wasm-meta-src">&mdash;</div>
+          <div class="k">sha256</div><div class="v" id="wasm-meta-sha">&mdash;</div>
+          <div class="k">memory_limits (sec-5)</div><div class="v" id="wasm-meta-mem">&mdash;</div>
+          <div class="k">exports</div><div class="v" id="wasm-meta-exp">&mdash;</div>
+          <div class="k">duplicate_exports</div><div class="v" id="wasm-meta-dup">&mdash;</div>
+        </div>
+        <pre class="out" id="wasm-errors-out">Drop a .wasm file or click a preset above.</pre>
+        <table class="spec-table" id="wasm-sec-table">
+          <thead>
+            <tr><th>ID</th><th>Section</th><th>Offset</th><th>Payload Bytes</th></tr>
+          </thead>
+          <tbody id="wasm-sec-tbody"></tbody>
+        </table>
+      </section>
+    </div>
   </main>
 
   <footer>
-    MIT License &middot; Pure client-side verification engine matching <code>xlc_core/verticals.py</code>
-    and <code>xlc_core/ed25519.py</code>. Sample receipts signed with RFC 8032 test seed
-    <code>000102...1e1f</code>.
+    MIT License &middot; Pure client-side verification engine matching <code>xlc_core/verticals.py</code>,
+    <code>xlc_core/ed25519.py</code>, <code>xlc_core/mcp_mind.py</code>, and <code>xlc_core/wasm.py</code>.
+    Sample receipts signed with RFC 8032 test seed <code>000102...1e1f</code>.
   </footer>
 
   <script>
@@ -301,6 +570,7 @@
 const _VERTICAL_SCHEMA = "xl.mind.vertical.receipt.v1";
 const _SCORE_SCHEMA = "xl.mind.score.receipt.v1";
 const _SE3_SCHEMA = "xl.mind.se3.receipt.v1";
+const _CONFORMAL_SCHEMA = "xl.mind.conformal.receipt.v1";
 const _VALID_DOMAINS = new Set(["portfolio", "placement", "scheduling"]);
 const _VALID_SE3_SCENARIOS = new Set(["quadruped_gait", "drone_6dof_dock", "arm_grasp"]);
 const _HEX_RE = /^[0-9a-fA-F]+$/;
@@ -1472,7 +1742,7 @@ function verifyReceipt(receiptOrRawText) {
   let digestKey;
   if (schema === _VERTICAL_SCHEMA) {
     digestKey = "decision_sha256";
-  } else if (schema === _SCORE_SCHEMA || schema === _SE3_SCHEMA) {
+  } else if (schema === _SCORE_SCHEMA || schema === _SE3_SCHEMA || schema === _CONFORMAL_SCHEMA) {
     digestKey = "receipt_sha256";
   } else {
     return {
@@ -1518,6 +1788,8 @@ function verifyReceipt(receiptOrRawText) {
     _checkVerticalConsistency(receipt, errors);
   } else if (schema === _SCORE_SCHEMA) {
     _checkScoreConsistency(receipt, errors);
+  } else if (schema === _CONFORMAL_SCHEMA) {
+    _checkConformalConsistency(receipt, errors);
   } else {
     _checkSe3Consistency(receipt, errors);
   }
@@ -1529,6 +1801,703 @@ function verifyReceipt(receiptOrRawText) {
     digest_ok: digestOk,
     signature_ok: sigOk,
     errors,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS RFC 8032 Ed25519 signing (matching xlc_core/ed25519.py verbatim)
+// ---------------------------------------------------------------------------
+
+function _edClampScalar(digestLow32) {
+  const a = new Uint8Array(digestLow32);
+  a[0] &= 248;
+  a[31] &= 127;
+  a[31] |= 64;
+  return _bytesToBigIntLE(a);
+}
+
+function ed25519PublicKeyFromSeed(seedBytes) {
+  if (!(seedBytes instanceof Uint8Array) || seedBytes.length !== 32) {
+    throw new Error("Ed25519 seed must be 32 bytes");
+  }
+  const h = sha512Bytes(seedBytes);
+  const a = _edClampScalar(h.subarray(0, 32));
+  return _edEncodePoint(_edScalarMult(_ED_BASE_EXT, a));
+}
+
+function ed25519Sign(seedBytes, msgBytes) {
+  if (!(seedBytes instanceof Uint8Array) || seedBytes.length !== 32) {
+    throw new Error("Ed25519 seed must be 32 bytes");
+  }
+  if (!(msgBytes instanceof Uint8Array)) {
+    throw new Error("Ed25519 message must be Uint8Array");
+  }
+  const h = sha512Bytes(seedBytes);
+  const a = _edClampScalar(h.subarray(0, 32));
+  const prefix = h.subarray(32, 64);
+  const pub = _edEncodePoint(_edScalarMult(_ED_BASE_EXT, a));
+  const rIn = new Uint8Array(prefix.length + msgBytes.length);
+  rIn.set(prefix, 0);
+  rIn.set(msgBytes, prefix.length);
+  const r = _bytesToBigIntLE(sha512Bytes(rIn)) % _ED_L;
+  const rBytes = _edEncodePoint(_edScalarMult(_ED_BASE_EXT, r));
+  const kIn = new Uint8Array(64 + msgBytes.length);
+  kIn.set(rBytes, 0);
+  kIn.set(pub, 32);
+  kIn.set(msgBytes, 64);
+  const k = _bytesToBigIntLE(sha512Bytes(kIn)) % _ED_L;
+  const s = (r + k * a) % _ED_L;
+  const sig = new Uint8Array(64);
+  sig.set(rBytes, 0);
+  sig.set(_bigIntToBytesLE(s, 32), 32);
+  return sig;
+}
+
+// ---------------------------------------------------------------------------
+// IM075: Merkle Receipt Chain verification (matching xlc_core/verticals.py)
+// ---------------------------------------------------------------------------
+
+function receiptSha256(receipt) {
+  if (!_isPlainObj(receipt)) {
+    throw new Error("receipt must be a dict");
+  }
+  return sha256Hex(utf8Encode(canonicalJson(receipt)));
+}
+
+function verifyReceiptChain(receiptsOrRawText) {
+  let receipts;
+  if (typeof receiptsOrRawText === "string") {
+    try {
+      receipts = parseJsonPreservingNumbers(receiptsOrRawText);
+    } catch (exc) {
+      return {
+        ok: false,
+        length: 0,
+        chain_head_sha256: null,
+        results: [],
+        errors: ["invalid JSON: " + exc.message],
+      };
+    }
+  } else {
+    receipts = receiptsOrRawText;
+  }
+
+  if (!Array.isArray(receipts)) {
+    return {
+      ok: false,
+      length: 0,
+      chain_head_sha256: null,
+      results: [],
+      errors: ["receipts must be a sequence of receipt dicts"],
+    };
+  }
+  const n = receipts.length;
+  if (n === 0) {
+    return {
+      ok: false,
+      length: 0,
+      chain_head_sha256: null,
+      results: [],
+      errors: ["receipt chain must be non-empty"],
+    };
+  }
+
+  const results = [];
+  const errors = [];
+  const zeroHash = "0".repeat(64);
+
+  for (let i = 0; i < n; i++) {
+    const rawItem = receipts[i];
+    let receipt = rawItem;
+    if (typeof rawItem === "string") {
+      try {
+        receipt = parseJsonPreservingNumbers(rawItem);
+      } catch (exc) {
+        const vrErr = {
+          ok: false,
+          schema: null,
+          digest_ok: false,
+          signature_ok: null,
+          errors: ["invalid JSON: " + exc.message],
+        };
+        results.push(vrErr);
+        errors.push("receipt[" + i + "] failed verification: invalid JSON: " + exc.message);
+        continue;
+      }
+    }
+
+    const vr = verifyReceipt(receipt);
+    results.push(vr);
+    if (!vr.ok) {
+      const detail = vr.errors.length > 0 ? vr.errors.join("; ") : "verification failed";
+      errors.push("receipt[" + i + "] failed verification: " + detail);
+    }
+    if (!_isPlainObj(receipt)) {
+      continue;
+    }
+
+    const chain = Object.prototype.hasOwnProperty.call(receipt, "chain") ? receipt.chain : null;
+    if (!_isPlainObj(chain)) {
+      errors.push("receipt[" + i + "] missing valid 'chain' dict");
+      continue;
+    }
+
+    const idx = chain.index;
+    if (!_isJsonInt(idx) || _numValue(idx) !== i) {
+      errors.push("receipt[" + i + "].chain.index=" + JSON.stringify(_numValue(idx)) + " != expected " + i);
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(chain, "prev_receipt_sha256")) {
+      errors.push("receipt[" + i + "].chain missing 'prev_receipt_sha256'");
+      continue;
+    }
+    const prev = chain.prev_receipt_sha256;
+
+    if (i === 0) {
+      if (prev !== null && !(typeof prev === "string" && prev === zeroHash)) {
+        errors.push("receipt[0].chain.prev_receipt_sha256 must be None or 64 zero hex chars");
+      }
+    } else {
+      if (!_isHexString(prev, 64)) {
+        errors.push("receipt[" + i + "].chain.prev_receipt_sha256 must be 64 hex chars");
+        continue;
+      }
+      let prevReceipt = receipts[i - 1];
+      if (typeof prevReceipt === "string") {
+        try {
+          prevReceipt = parseJsonPreservingNumbers(prevReceipt);
+        } catch (_err) {
+          prevReceipt = null;
+        }
+      }
+      if (!_isPlainObj(prevReceipt)) {
+        errors.push("receipt[" + (i - 1) + "] must be a dict to compute chain link");
+        continue;
+      }
+      let expectedPrev;
+      try {
+        expectedPrev = receiptSha256(prevReceipt);
+      } catch (exc) {
+        errors.push("receipt[" + (i - 1) + "] canonical hash failed: " + exc.message);
+        continue;
+      }
+      if (prev !== expectedPrev) {
+        errors.push(
+          "receipt[" + i + "].chain.prev_receipt_sha256 mismatch (expected " + expectedPrev + ", got " + prev + ")"
+        );
+      }
+    }
+  }
+
+  let ok = errors.length === 0;
+  let headSha256 = null;
+  if (ok) {
+    let lastReceipt = receipts[n - 1];
+    if (typeof lastReceipt === "string") {
+      try {
+        lastReceipt = parseJsonPreservingNumbers(lastReceipt);
+      } catch (_err) {
+        lastReceipt = null;
+      }
+    }
+    if (_isPlainObj(lastReceipt)) {
+      try {
+        headSha256 = receiptSha256(lastReceipt);
+      } catch (exc) {
+        errors.push("receipt[" + (n - 1) + "] canonical hash failed: " + exc.message);
+        ok = false;
+      }
+    }
+  }
+
+  return {
+    ok,
+    length: n,
+    chain_head_sha256: headSha256,
+    results,
+    errors,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// IM078: Exact BigInt Split-Conformal Calibration (xl.mind.conformal.receipt.v1)
+// ---------------------------------------------------------------------------
+
+function _bigGcd(a, b) {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x === 0n ? 1n : x;
+}
+
+function _bigPow10(exp) {
+  let out = 1n;
+  for (let i = 0; i < exp; i++) out *= 10n;
+  return out;
+}
+
+function parseDecimalRational(raw) {
+  const s = String(raw).trim();
+  if (!s) throw new Error("rational value is empty");
+  if (s.includes("/")) {
+    const parts = s.split("/");
+    if (parts.length !== 2) throw new Error("invalid fraction: " + s);
+    const nStr = parts[0].trim();
+    const dStr = parts[1].trim();
+    if (!/^[+-]?\d+$/.test(nStr) || !/^[+-]?\d+$/.test(dStr)) {
+      throw new Error("invalid fraction terms: " + s);
+    }
+    let num = BigInt(nStr);
+    let den = BigInt(dStr);
+    if (den === 0n) throw new Error("fraction denominator cannot be zero");
+    if (den < 0n) {
+      num = -num;
+      den = -den;
+    }
+    const g = _bigGcd(num, den);
+    return { num: num / g, den: den / g };
+  }
+  const m = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(s);
+  if (!m) throw new Error("invalid exact decimal: " + s);
+  const sign = m[1] === "-" ? -1n : 1n;
+  const intPart = m[2];
+  const fracPart = m[3] || "";
+  const exp = m[4] ? parseInt(m[4], 10) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) {
+    throw new Error("exponent out of supported bounds: " + s);
+  }
+  let num = BigInt(intPart + fracPart) * sign;
+  let den = _bigPow10(fracPart.length);
+  if (exp > 0) {
+    num *= _bigPow10(exp);
+  } else if (exp < 0) {
+    den *= _bigPow10(-exp);
+  }
+  const g = _bigGcd(num, den);
+  return { num: num / g, den: den / g };
+}
+
+function conformalRankBigInt(n, alphaInput) {
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error("n must be a positive safe integer");
+  }
+  const { num, den } = parseDecimalRational(alphaInput);
+  if (num <= 0n || num >= den) {
+    throw new Error("alpha must satisfy 0 < alpha < 1, got " + String(alphaInput));
+  }
+  const covNum = den - num;
+  const scaledNum = BigInt(n + 1) * covNum;
+  const kBig = (scaledNum + den - 1n) / den;
+  const g = _bigGcd(scaledNum, den);
+  return {
+    n_cal: n,
+    k: Number(kBig),
+    k_bigint: kBig.toString(10),
+    unbounded: kBig > BigInt(n),
+    alpha_num: num.toString(10),
+    alpha_den: den.toString(10),
+    alpha_exact: num.toString(10) + "/" + den.toString(10),
+    scaled_exact: (scaledNum / g).toString(10) + "/" + (den / g).toString(10),
+    alpha: Number(num) / Number(den),
+    target_coverage: Number(covNum) / Number(den),
+    float_k: Math.ceil((n + 1) * (1 - Number(num) / Number(den))),
+  };
+}
+
+function _checkConformalConsistency(receipt, errors) {
+  const nCal = receipt.n_cal;
+  const nValid = _isJsonInt(nCal) && _numValue(nCal) >= 1;
+  if (!nValid) {
+    errors.push("n_cal must be an int >= 1");
+  }
+  if (!_isFiniteReal(receipt.alpha)) {
+    errors.push("alpha must be a finite real number");
+    return;
+  }
+  const alphaVal = _numValue(receipt.alpha);
+  if (!(alphaVal > 0 && alphaVal < 1)) {
+    errors.push("alpha must satisfy 0 < alpha < 1");
+    return;
+  }
+  let alphaSrc = _isJsonNum(receipt.alpha) ? receipt.alpha.raw : String(alphaVal);
+  if (typeof receipt.alpha_exact === "string" && receipt.alpha_exact.length > 0) {
+    alphaSrc = receipt.alpha_exact;
+  }
+  if (!nValid) return;
+  let rank;
+  try {
+    rank = conformalRankBigInt(_numValue(nCal), alphaSrc);
+  } catch (exc) {
+    errors.push("invalid conformal alpha_exact: " + exc.message);
+    return;
+  }
+  if (!_isJsonInt(receipt.k) || _numValue(receipt.k) !== rank.k) {
+    errors.push("k=" + _numValue(receipt.k) + " != exact ceil((n+1)*(1-alpha))=" + rank.k);
+  }
+  if (typeof receipt.unbounded !== "boolean" || receipt.unbounded !== rank.unbounded) {
+    errors.push("unbounded inconsistent with k and n_cal");
+  }
+  if (rank.unbounded) {
+    if (receipt.q_hat !== null) {
+      errors.push("q_hat must be null when unbounded is true");
+    }
+  } else if (!_isFiniteReal(receipt.q_hat)) {
+    errors.push("q_hat must be a finite real number when bounded");
+  }
+}
+
+function conformalCalibrate(calScores, alphaInput, opts) {
+  const options = opts || {};
+  if (!Array.isArray(calScores) || calScores.length === 0) {
+    throw new Error("calibration_scores must be a non-empty array of finite numbers");
+  }
+  const cal = calScores.map((x, i) => {
+    const v = Number(x);
+    if (!Number.isFinite(v)) throw new Error("calibration_scores[" + i + "] must be finite");
+    return v;
+  });
+  const rank = conformalRankBigInt(cal.length, alphaInput);
+  const sorted = cal.slice().sort((a, b) => a - b);
+  let qHat = null;
+  if (rank.unbounded) {
+    qHat = null;
+  } else if (rank.k < 1) {
+    qHat = sorted[0];
+  } else {
+    qHat = sorted[rank.k - 1];
+  }
+  const result = {
+    n_cal: rank.n_cal,
+    alpha: rank.alpha,
+    alpha_exact: rank.alpha_exact,
+    target_coverage: rank.target_coverage,
+    k: rank.k,
+    unbounded: rank.unbounded,
+    q_hat: qHat,
+  };
+  if (Array.isArray(options.candidate_scores)) {
+    const cands = options.candidate_scores.map((x, i) => {
+      const v = Number(x);
+      if (!Number.isFinite(v)) throw new Error("candidate_scores[" + i + "] must be finite");
+      return v;
+    });
+    const mask = cands.map((s) => (rank.unbounded || qHat === null ? true : s <= qHat));
+    const indices = [];
+    for (let i = 0; i < mask.length; i++) {
+      if (mask[i]) indices.push(i);
+    }
+    result.candidate_scores = cands;
+    result.prediction_set_mask = mask;
+    result.prediction_set_indices = indices;
+    result.prediction_set_size = indices.length;
+  }
+  if (options.point_prediction !== undefined && options.point_prediction !== null && options.point_prediction !== "") {
+    const pt = Number(options.point_prediction);
+    if (!Number.isFinite(pt)) throw new Error("point_prediction must be finite");
+    result.point_prediction = pt;
+    if (rank.unbounded || qHat === null) {
+      result.interval = null;
+    } else if (qHat < 0) {
+      result.interval = [];
+    } else {
+      result.interval = [pt - qHat, pt + qHat];
+    }
+  }
+  return { result, rank, sorted };
+}
+
+function buildSignedConformalReceipt(calScores, alphaInput, opts) {
+  const options = opts || {};
+  const seedHex = options.sign_seed_hex || "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+  if (!_isHexString(seedHex, 64)) {
+    throw new Error("sign_seed_hex must be exactly 64 hexadecimal characters (32 bytes)");
+  }
+  const { result, rank, sorted } = conformalCalibrate(calScores, alphaInput, options);
+  const body = Object.assign({ schema: _CONFORMAL_SCHEMA }, result);
+  const canon = canonicalJson(body);
+  const digestHex = sha256Hex(utf8Encode(canon));
+  const seed = hexToBytes(seedHex);
+  const pub = ed25519PublicKeyFromSeed(seed);
+  const sig = ed25519Sign(seed, hexToBytes(digestHex));
+  const receipt = Object.assign({}, body, {
+    receipt_sha256: digestHex,
+    signature: {
+      alg: "ed25519",
+      public_key_hex: bytesToHex(pub),
+      signature_hex: bytesToHex(sig),
+    },
+  });
+  return {
+    receipt,
+    raw_json: JSON.stringify(receipt, null, 2),
+    rank,
+    sorted,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// IN071: Adversarial zero-import WASM32 inspector (matching xlc_core/wasm.py)
+// ---------------------------------------------------------------------------
+
+const _WASM_SEC_NAMES = [
+  "custom", "type", "import", "function", "table", "memory",
+  "global", "export", "start", "element", "code", "data", "data_count",
+];
+
+function _wasmReadUleb128(data, pos, end, maxBytes = 5) {
+  const limit = end === undefined || end === null ? data.length : Math.min(end, data.length);
+  let val = 0;
+  let shift = 0;
+  for (let i = 0; i < maxBytes; i++) {
+    if (pos >= limit) {
+      throw new Error("invalid WASM binary: truncated LEB128 integer");
+    }
+    const b = data[pos++];
+    if (maxBytes === 5 && i === 4 && (b & 0xf0) !== 0) {
+      throw new Error("invalid WASM binary: u32 LEB128 overflow");
+    }
+    val = (val | ((b & 0x7f) << shift)) >>> 0;
+    if ((b & 0x80) === 0) {
+      return [val, pos];
+    }
+    shift += 7;
+  }
+  throw new Error("invalid WASM binary: LEB128 integer too long");
+}
+
+function _wasmReadSleb128(data, pos, end, maxBytes = 10) {
+  let val = 0n;
+  let shift = 0n;
+  for (let i = 0; i < maxBytes; i++) {
+    if (pos >= end) {
+      throw new Error("invalid WASM binary: truncated signed LEB128 integer");
+    }
+    const b = data[pos++];
+    val |= BigInt(b & 0x7f) << shift;
+    shift += 7n;
+    if ((b & 0x80) === 0) {
+      if ((b & 0x40) !== 0) {
+        val -= 1n << shift;
+      }
+      return [val, pos];
+    }
+  }
+  throw new Error("invalid WASM binary: signed LEB128 integer too long");
+}
+
+function _wasmSkipBlocktype(data, pos, end) {
+  if (pos >= end) throw new Error("invalid WASM binary: truncated blocktype");
+  const b = data[pos];
+  if (b === 0x40 || b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c || b === 0x7b || b === 0x70 || b === 0x6f) {
+    return pos + 1;
+  }
+  return _wasmReadSleb128(data, pos, end, 5)[1];
+}
+
+function _wasmScanBodyForSimd128(data, pos, bodyEnd) {
+  let nDecls;
+  [nDecls, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+  for (let i = 0; i < nDecls; i++) {
+    [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+    if (pos >= bodyEnd) throw new Error("invalid WASM binary: truncated local valtype");
+    pos += 1;
+  }
+  while (pos < bodyEnd) {
+    const op = data[pos++];
+    if (op === 0xfd) return true;
+    if (op === 0x02 || op === 0x03 || op === 0x04) {
+      pos = _wasmSkipBlocktype(data, pos, bodyEnd);
+    } else if (
+      op === 0x0c || op === 0x0d || op === 0x10 ||
+      (op >= 0x20 && op <= 0x26) || op === 0xd0 || op === 0xd2
+    ) {
+      [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+    } else if (op === 0x0e) {
+      let cnt;
+      [cnt, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+      for (let i = 0; i <= cnt; i++) {
+        [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+      }
+    } else if (op === 0x11) {
+      [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+      [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+    } else if (op === 0x1c) {
+      let cnt;
+      [cnt, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+      pos += cnt;
+      if (pos > bodyEnd) throw new Error("invalid WASM binary: truncated select types");
+    } else if (op === 0x3f || op === 0x40) {
+      if (pos >= bodyEnd) throw new Error("invalid WASM binary: truncated memory immediate");
+      pos += 1;
+    } else if (op >= 0x28 && op <= 0x3e) {
+      [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+      [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+    } else if (op === 0x41) {
+      [, pos] = _wasmReadSleb128(data, pos, bodyEnd, 5);
+    } else if (op === 0x42) {
+      [, pos] = _wasmReadSleb128(data, pos, bodyEnd, 10);
+    } else if (op === 0x43) {
+      pos += 4;
+      if (pos > bodyEnd) throw new Error("invalid WASM binary: truncated f32.const");
+    } else if (op === 0x44) {
+      pos += 8;
+      if (pos > bodyEnd) throw new Error("invalid WASM binary: truncated f64.const");
+    } else if (op === 0xfc) {
+      let sub;
+      [sub, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+      if (sub === 8 || sub === 10 || sub === 12 || sub === 14) {
+        [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+        [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+      } else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) {
+        [, pos] = _wasmReadUleb128(data, pos, bodyEnd);
+      }
+    }
+  }
+  return false;
+}
+
+function _utf8DecodeLossy(bytes) {
+  let out = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+      const b1 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+      const adj = cp - 0x10000;
+      out += String.fromCharCode(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff));
+    } else {
+      out += "\ufffd";
+    }
+  }
+  return out;
+}
+
+function inspectWasmZeroImports(input) {
+  const data = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const total = data.length;
+  if (total < 8 || data[0] !== 0x00 || data[1] !== 0x61 || data[2] !== 0x73 || data[3] !== 0x6d) {
+    throw new Error("invalid WASM binary: missing \\0asm magic");
+  }
+  const version = (data[4] | (data[5] << 8) | (data[6] << 16) | (data[7] << 24)) >>> 0;
+  if (version !== 1) {
+    throw new Error("unsupported WASM version " + version);
+  }
+  let pos = 8;
+  let imports = 0;
+  const exports = [];
+  const seenExports = new Set();
+  const dupExports = new Set();
+  const memoryLimits = [];
+  const sections = [];
+  let hasStartSection = false;
+  let hasSimd128 = false;
+
+  while (pos < total) {
+    const secStart = pos;
+    const secId = data[pos++];
+    let secSize;
+    [secSize, pos] = _wasmReadUleb128(data, pos, total);
+    const secEnd = pos + secSize;
+    if (secEnd > total) {
+      throw new Error("invalid WASM binary: section " + secId + " truncated");
+    }
+    sections.push({
+      id: secId,
+      name: _WASM_SEC_NAMES[secId] || "unknown(" + secId + ")",
+      offset: secStart,
+      size: secSize,
+    });
+    if (secId === 2) {
+      const [cnt] = _wasmReadUleb128(data, pos, secEnd);
+      imports += cnt;
+    } else if (secId === 5) {
+      let cnt;
+      let mp;
+      [cnt, mp] = _wasmReadUleb128(data, pos, secEnd);
+      for (let i = 0; i < cnt; i++) {
+        if (mp >= secEnd) throw new Error("invalid WASM binary: truncated memory limits flag");
+        const flags = data[mp++];
+        if (flags !== 0x00 && flags !== 0x01) {
+          throw new Error("invalid WASM binary: invalid memory limits flag 0x" + flags.toString(16));
+        }
+        let minPages;
+        let maxPages = null;
+        [minPages, mp] = _wasmReadUleb128(data, mp, secEnd);
+        if (flags === 0x01) {
+          [maxPages, mp] = _wasmReadUleb128(data, mp, secEnd);
+        }
+        memoryLimits.push({ min_pages: minPages, max_pages: maxPages });
+      }
+    } else if (secId === 7) {
+      let cnt;
+      let ep;
+      [cnt, ep] = _wasmReadUleb128(data, pos, secEnd);
+      for (let i = 0; i < cnt; i++) {
+        let nlen;
+        [nlen, ep] = _wasmReadUleb128(data, ep, secEnd);
+        if (ep + nlen + 1 > secEnd) {
+          throw new Error("invalid WASM binary: truncated export entry");
+        }
+        const name = _utf8DecodeLossy(data.subarray(ep, ep + nlen));
+        if (seenExports.has(name)) {
+          dupExports.add(name);
+        } else {
+          seenExports.add(name);
+        }
+        exports.push(name);
+        ep += nlen + 1;
+        [, ep] = _wasmReadUleb128(data, ep, secEnd);
+      }
+    } else if (secId === 8) {
+      hasStartSection = true;
+    } else if (secId === 10) {
+      let nBodies;
+      let bp;
+      [nBodies, bp] = _wasmReadUleb128(data, pos, secEnd);
+      for (let i = 0; i < nBodies; i++) {
+        let bodySz;
+        [bodySz, bp] = _wasmReadUleb128(data, bp, secEnd);
+        const bodyEnd = bp + bodySz;
+        if (bodyEnd > secEnd) {
+          throw new Error("invalid WASM binary: truncated code body");
+        }
+        if (!hasSimd128 && _wasmScanBodyForSimd128(data, bp, bodyEnd)) {
+          hasSimd128 = true;
+        }
+        bp = bodyEnd;
+      }
+    }
+    pos = secEnd;
+  }
+
+  return {
+    bytes: total,
+    version,
+    imports,
+    zero_imports: imports === 0,
+    exports,
+    has_simd128: hasSimd128,
+    has_start_section: hasStartSection,
+    duplicate_exports: Array.from(dupExports).sort(),
+    memory_limits: memoryLimits,
+    sha256: sha256Hex(data),
+    sections,
   };
 }
 // === XENO_RECEIPT_VERIFIER_CORE_END ===
@@ -1630,6 +2599,11 @@ function _runUiVerify() {
       const ortho = _isPlainObj(parsed.audit) && _isFiniteReal(parsed.audit.max_ortho_err) ? _numValue(parsed.audit.max_ortho_err) : undefined;
       _setCard("card-certified", "val-certified", String(cert), cert === true ? "pass" : cert === false ? "warn" : "fail");
       _setCard("card-feasible", "val-feasible", ortho === undefined ? "\u2014" : "ortho:" + ortho.toExponential(1), ortho !== undefined && ortho < 1e-12 ? "pass" : "fail");
+    } else if (schema === _CONFORMAL_SCHEMA) {
+      const kVal = _isJsonInt(parsed.k) ? _numValue(parsed.k) : undefined;
+      const unb = parsed.unbounded;
+      _setCard("card-certified", "val-certified", kVal === undefined ? "\u2014" : "k=" + kVal, kVal !== undefined ? "pass" : "fail");
+      _setCard("card-feasible", "val-feasible", unb === true ? "unbounded" : unb === false ? "bounded" : "\u2014", unb === false ? "pass" : unb === true ? "warn" : "fail");
     } else {
       _setCard("card-certified", "val-certified", "\u2014", "");
       _setCard("card-feasible", "val-feasible", "\u2014", "");
@@ -1732,6 +2706,567 @@ document.getElementById("file-input").addEventListener("change", (ev) => {
 });
 
 _loadSample("portfolio");
+
+// ---------------------------------------------------------------------------
+// Tab switcher (Single Receipt stays default active!)
+// ---------------------------------------------------------------------------
+
+function _activateTab(tabName) {
+  const names = ["single", "chain", "conformal", "wasm"];
+  for (const name of names) {
+    const btn = document.getElementById("tab-btn-" + name);
+    const panel = document.getElementById("tab-panel-" + name);
+    if (!btn || !panel) continue;
+    const isAct = name === tabName;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    panel.classList.toggle("active", isAct);
+  }
+}
+
+document.querySelectorAll(".studio-tab").forEach((btn) => {
+  btn.addEventListener("click", () => _activateTab(btn.getAttribute("data-tab")));
+});
+
+// ---------------------------------------------------------------------------
+// IM075 UI: Merkle Receipt Chain Timeline
+// ---------------------------------------------------------------------------
+
+const _DEMO_SEED_HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+function _signReceiptWithSeed(unsignedObj, digestKey, seedHex) {
+  const clean = Object.create(null);
+  for (const k of Object.keys(unsignedObj)) {
+    if (k !== digestKey && k !== "signature") {
+      clean[k] = unsignedObj[k];
+    }
+  }
+  const digestHex = sha256Hex(utf8Encode(canonicalJson(clean)));
+  const seed = hexToBytes(seedHex);
+  const pub = ed25519PublicKeyFromSeed(seed);
+  const sig = ed25519Sign(seed, hexToBytes(digestHex));
+  clean[digestKey] = digestHex;
+  clean.signature = {
+    alg: "ed25519",
+    public_key_hex: bytesToHex(pub),
+    signature_hex: bytesToHex(sig),
+  };
+  return clean;
+}
+
+function _buildSampleChain3() {
+  const baseKeys = ["portfolio", "placement", "scheduling"];
+  const chain = [];
+  let prevHash = "0".repeat(64);
+  for (let i = 0; i < baseKeys.length; i++) {
+    const parsed = parseJsonPreservingNumbers(SAMPLE_RECEIPTS[baseKeys[i]]);
+    parsed.chain = {
+      index: i,
+      prev_receipt_sha256: prevHash,
+    };
+    const signed = _signReceiptWithSeed(parsed, "decision_sha256", _DEMO_SEED_HEX);
+    prevHash = receiptSha256(signed);
+    chain.push(signed);
+  }
+  return "[" + chain.map((r) => canonicalJson(r)).join(",\n") + "]";
+}
+
+function _renderChainUi() {
+  const raw = document.getElementById("chain-input").value;
+  const res = verifyReceiptChain(raw);
+  const timeline = document.getElementById("chain-timeline");
+  timeline.textContent = "";
+
+  _setCard("chain-card-ok", "chain-val-ok", res.ok ? "PASS" : "FAIL", res.ok ? "pass" : "fail");
+  _setCard("chain-card-len", "chain-val-len", String(res.length), res.length > 0 ? "pass" : "");
+  document.getElementById("chain-meta-head").textContent = res.chain_head_sha256 || "\u2014";
+
+  let parsed = null;
+  try {
+    parsed = parseJsonPreservingNumbers(raw);
+  } catch (_err) {
+    parsed = null;
+  }
+
+  let intactCount = 0;
+  if (Array.isArray(parsed)) {
+    for (let i = 0; i < parsed.length; i++) {
+      const rec = parsed[i];
+      const vr = res.results[i] || { ok: false, errors: ["missing"] };
+      const errs = [];
+      if (!vr.ok) errs.push(...vr.errors);
+      let linkOk = true;
+      let expectedPrev = null;
+      let gotPrev = null;
+      if (_isPlainObj(rec) && _isPlainObj(rec.chain)) {
+        const idx = _numValue(rec.chain.index);
+        if (idx !== i) {
+          linkOk = false;
+          errs.push("chain.index=" + idx + " != " + i);
+        }
+        gotPrev = rec.chain.prev_receipt_sha256;
+        if (i === 0) {
+          expectedPrev = "null or 0000...0000";
+          if (gotPrev !== null && gotPrev !== "0".repeat(64)) {
+            linkOk = false;
+            errs.push("genesis prev_receipt_sha256 invalid");
+          }
+        } else if (_isPlainObj(parsed[i - 1])) {
+          try {
+            expectedPrev = receiptSha256(parsed[i - 1]);
+            if (gotPrev !== expectedPrev) {
+              linkOk = false;
+              errs.push("prev_receipt_sha256 mismatch");
+            }
+          } catch (_e) {
+            linkOk = false;
+            errs.push("prev hash compute failed");
+          }
+        } else {
+          linkOk = false;
+          errs.push("prev link not a dict");
+        }
+      } else {
+        linkOk = false;
+        errs.push("missing chain metadata");
+      }
+
+      const nodeOk = vr.ok && linkOk;
+      if (nodeOk) intactCount++;
+
+      if (i > 0) {
+        const arrow = document.createElement("div");
+        arrow.className = "chain-arrow" + (linkOk ? "" : " broken");
+        arrow.textContent = linkOk ? "\u2193 Merkle link intact" : "\u2716 Merkle link BROKEN";
+        timeline.appendChild(arrow);
+      }
+
+      const card = document.createElement("div");
+      card.className = "chain-node " + (nodeOk ? "ok" : "err");
+      const hdr = document.createElement("div");
+      hdr.className = "chain-node-hdr";
+      const title = document.createElement("span");
+      const domain = _isPlainObj(rec) && rec.domain ? rec.domain : "unknown";
+      title.textContent = "Link #" + i + " \u00b7 " + domain + " \u00b7 " + (nodeOk ? "INTACT" : "TAMPERED");
+      const badge = document.createElement("span");
+      badge.textContent = "digest:" + (vr.digest_ok ? "OK" : "FAIL") + " sig:" + (vr.signature_ok === null ? "NONE" : vr.signature_ok ? "OK" : "FAIL");
+      hdr.appendChild(title);
+      hdr.appendChild(badge);
+      card.appendChild(hdr);
+
+      let recHash = "\u2014";
+      try {
+        if (_isPlainObj(rec)) recHash = receiptSha256(rec);
+      } catch (_e) {
+        recHash = "error";
+      }
+      const line1 = document.createElement("div");
+      line1.textContent = "prev: " + (gotPrev === null ? "null" : String(gotPrev));
+      const line2 = document.createElement("div");
+      line2.textContent = "self: " + recHash;
+      card.appendChild(line1);
+      card.appendChild(line2);
+      if (errs.length > 0) {
+        const line3 = document.createElement("div");
+        line3.style.marginTop = "4px";
+        line3.style.color = "var(--err)";
+        line3.textContent = "issues: " + errs.join("; ");
+        card.appendChild(line3);
+      }
+      timeline.appendChild(card);
+    }
+  }
+
+  _setCard(
+    "chain-card-broken",
+    "chain-val-intact",
+    intactCount + " / " + res.length,
+    res.length > 0 && intactCount === res.length && res.ok ? "pass" : "fail"
+  );
+
+  const errOut = document.getElementById("chain-errors-out");
+  if (res.ok) {
+    errOut.className = "out ok";
+    errOut.textContent = "Chain verified: " + res.length + " links intact. Head SHA-256: " + res.chain_head_sha256;
+  } else {
+    errOut.className = "out err";
+    errOut.textContent = "Errors (" + res.errors.length + "):\n- " + res.errors.join("\n- ");
+  }
+}
+
+document.getElementById("btn-chain-sample").addEventListener("click", () => {
+  document.getElementById("chain-input").value = _prettyPreserveRaw(_buildSampleChain3());
+  _renderChainUi();
+});
+document.getElementById("btn-chain-verify").addEventListener("click", _renderChainUi);
+document.getElementById("btn-chain-tamper-body").addEventListener("click", () => {
+  try {
+    const arr = parseJsonPreservingNumbers(document.getElementById("chain-input").value);
+    if (Array.isArray(arr) && arr.length > 1 && _isPlainObj(arr[1].decision) && Array.isArray(arr[1].decision.selected_ids)) {
+      arr[1].decision.selected_ids[0] = String(arr[1].decision.selected_ids[0]) + "-TAMPERED";
+      document.getElementById("chain-input").value = _prettyPreserveRaw(canonicalJson(arr));
+    }
+  } catch (_err) {}
+  _renderChainUi();
+});
+document.getElementById("btn-chain-tamper-prev").addEventListener("click", () => {
+  try {
+    const arr = parseJsonPreservingNumbers(document.getElementById("chain-input").value);
+    if (Array.isArray(arr) && arr.length > 2 && _isPlainObj(arr[2].chain)) {
+      arr[2].chain.prev_receipt_sha256 = "f".repeat(64);
+      document.getElementById("chain-input").value = _prettyPreserveRaw(canonicalJson(arr));
+    }
+  } catch (_err) {}
+  _renderChainUi();
+});
+document.getElementById("btn-chain-swap").addEventListener("click", () => {
+  try {
+    const arr = parseJsonPreservingNumbers(document.getElementById("chain-input").value);
+    if (Array.isArray(arr) && arr.length > 2) {
+      const tmp = arr[1];
+      arr[1] = arr[2];
+      arr[2] = tmp;
+      document.getElementById("chain-input").value = _prettyPreserveRaw(canonicalJson(arr));
+    }
+  } catch (_err) {}
+  _renderChainUi();
+});
+document.getElementById("chain-file-input").addEventListener("change", (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("chain-input").value = String(reader.result || "");
+    _renderChainUi();
+  };
+  reader.readAsText(file, "utf-8");
+});
+
+// ---------------------------------------------------------------------------
+// IM078 UI: Split-Conformal Calibrator
+// ---------------------------------------------------------------------------
+
+let _lastConformalJson = "";
+
+function _parseNumberList(text) {
+  const parts = String(text).split(/[\s,;]+/).filter((s) => s.length > 0);
+  return parts.map((s) => {
+    const v = Number(s);
+    if (!Number.isFinite(v)) throw new Error("non-finite number: " + s);
+    return v;
+  });
+}
+
+function _drawConformalPlot(sorted, qHat, rank) {
+  const canvas = document.getElementById("conf-canvas");
+  if (!canvas || !canvas.getContext) return;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  const fg = isLight ? "#141518" : "#f1f3f5";
+  const muted = isLight ? "#686e79" : "#9aa3b2";
+  const accent = isLight ? "#b86214" : "#e59a3c";
+  const green = isLight ? "#1b7f4b" : "#3fb97a";
+  const grid = isLight ? "#dedbd2" : "#232730";
+
+  const padL = 52;
+  const padR = 24;
+  const padT = 22;
+  const padB = 34;
+  const pw = w - padL - padR;
+  const ph = h - padT - padB;
+
+  const sMin = sorted[0];
+  const sMax = sorted[sorted.length - 1];
+  const span = sMax - sMin > 0 ? (sMax - sMin) * 1.15 : 1;
+  const x0 = sMin - span * 0.05;
+  const xToPx = (x) => padL + ((x - x0) / span) * pw;
+  const yToPx = (y) => padT + (1 - y) * ph;
+
+  ctx.strokeStyle = grid;
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = yToPx(i / 4);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+    ctx.stroke();
+    ctx.fillStyle = muted;
+    ctx.font = "11px monospace";
+    ctx.fillText((i * 25) + "%", 10, y + 4);
+  }
+
+  // Target coverage line
+  const ty = yToPx(rank.target_coverage);
+  ctx.save();
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = green;
+  ctx.beginPath();
+  ctx.moveTo(padL, ty);
+  ctx.lineTo(w - padR, ty);
+  ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = green;
+  ctx.font = "11px monospace";
+  ctx.fillText("1-alpha=" + (rank.target_coverage * 100).toFixed(1) + "%", padL + 6, Math.max(padT + 12, ty - 5));
+
+  // Empirical CDF step curve
+  ctx.strokeStyle = fg;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  let curX = padL;
+  let curY = yToPx(0);
+  ctx.moveTo(curX, curY);
+  for (let i = 0; i < sorted.length; i++) {
+    const px = xToPx(sorted[i]);
+    const py = yToPx((i + 1) / sorted.length);
+    ctx.lineTo(px, curY);
+    ctx.lineTo(px, py);
+    curX = px;
+    curY = py;
+  }
+  ctx.lineTo(w - padR, curY);
+  ctx.stroke();
+
+  // Quantile marker
+  if (qHat !== null) {
+    const qx = xToPx(qHat);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(qx, padT);
+    ctx.lineTo(qx, h - padB);
+    ctx.stroke();
+    ctx.fillStyle = accent;
+    ctx.font = "bold 11px monospace";
+    ctx.fillText("q_hat=" + qHat + " (k=" + rank.k + ")", Math.min(w - 150, qx + 6), padT + 14);
+  }
+
+  ctx.fillStyle = muted;
+  ctx.font = "11px monospace";
+  ctx.fillText("min " + sMin, padL, h - 10);
+  ctx.fillText("max " + sMax, w - padR - 64, h - 10);
+}
+
+function _runConformalUi() {
+  const out = document.getElementById("conf-json-out");
+  try {
+    const scores = _parseNumberList(document.getElementById("conf-scores").value);
+    const alphaRaw = document.getElementById("conf-alpha").value.trim();
+    const ptRaw = document.getElementById("conf-point").value.trim();
+    const candsRaw = document.getElementById("conf-cands").value.trim();
+    const seedHex = document.getElementById("conf-seed").value.trim();
+    const opts = { sign_seed_hex: seedHex };
+    if (ptRaw !== "") opts.point_prediction = Number(ptRaw);
+    if (candsRaw !== "") opts.candidate_scores = _parseNumberList(candsRaw);
+
+    const { receipt, raw_json, rank, sorted } = buildSignedConformalReceipt(scores, alphaRaw, opts);
+    _lastConformalJson = raw_json;
+
+    _setCard("conf-card-k", "conf-val-k", String(rank.k) + (rank.unbounded ? " (>n)" : " / " + rank.n_cal), rank.unbounded ? "warn" : "pass");
+    _setCard("conf-card-q", "conf-val-q", receipt.q_hat === null ? "unbounded" : String(receipt.q_hat), receipt.q_hat === null ? "warn" : "pass");
+    _setCard("conf-card-cov", "conf-val-cov", (rank.target_coverage * 100).toFixed(2) + "%", "pass");
+    let intLabel = "\u2014";
+    if (Array.isArray(receipt.interval) && receipt.interval.length === 2) {
+      intLabel = "[" + receipt.interval[0].toFixed(3) + ", " + receipt.interval[1].toFixed(3) + "]";
+    } else if (typeof receipt.prediction_set_size === "number") {
+      intLabel = "set:" + receipt.prediction_set_size;
+    }
+    _setCard("conf-card-int", "conf-val-int", intLabel, receipt.unbounded ? "warn" : "pass");
+
+    document.getElementById("conf-meta-proof").textContent =
+      "ceil((" + rank.n_cal + " + 1) * (1 - " + rank.alpha_exact + ")) = ceil(" + rank.scaled_exact + ") = " + rank.k_bigint;
+    const drift = rank.float_k !== rank.k;
+    document.getElementById("conf-meta-float").textContent =
+      "IEEE-754 float ceil = " + rank.float_k + (drift ? " (DRIFT CAUGHT! BigInt saved +1)" : " (matches exact BigInt)");
+    document.getElementById("conf-meta-sha").textContent = receipt.receipt_sha256;
+
+    _drawConformalPlot(sorted, receipt.q_hat, rank);
+    out.className = "out ok";
+    out.textContent = raw_json;
+  } catch (exc) {
+    _lastConformalJson = "";
+    _setCard("conf-card-k", "conf-val-k", "ERR", "fail");
+    out.className = "out err";
+    out.textContent = "Error: " + exc.message;
+  }
+}
+
+document.getElementById("btn-conf-run").addEventListener("click", _runConformalUi);
+document.querySelectorAll(".conf-preset").forEach((b) => {
+  b.addEventListener("click", () => {
+    document.getElementById("conf-alpha").value = b.getAttribute("data-alpha");
+    _runConformalUi();
+  });
+});
+document.getElementById("btn-conf-download").addEventListener("click", () => {
+  if (!_lastConformalJson) _runConformalUi();
+  if (!_lastConformalJson) return;
+  const blob = new Blob([_lastConformalJson], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "conformal_receipt.json";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+});
+document.getElementById("btn-conf-send").addEventListener("click", () => {
+  if (!_lastConformalJson) _runConformalUi();
+  if (!_lastConformalJson) return;
+  document.getElementById("receipt-input").value = _lastConformalJson;
+  document.getElementById("loaded-label").textContent = "loaded: generated conformal receipt";
+  _activateTab("single");
+  _runUiVerify();
+});
+
+// ---------------------------------------------------------------------------
+// IN071 UI: Adversarial WASM Security Inspector
+// ---------------------------------------------------------------------------
+
+function _renderWasmInspection(bytes, label) {
+  const errOut = document.getElementById("wasm-errors-out");
+  const tbody = document.getElementById("wasm-sec-tbody");
+  tbody.textContent = "";
+  document.getElementById("wasm-meta-src").textContent = label;
+  try {
+    const info = inspectWasmZeroImports(bytes);
+    const clean = info.zero_imports && !info.has_start_section && info.duplicate_exports.length === 0;
+    _setCard("wasm-card-ok", "wasm-val-ok", clean ? "SAFE" : "ALERT", clean ? "pass" : "fail");
+    _setCard("wasm-card-imp", "wasm-val-imp", String(info.imports), info.zero_imports ? "pass" : "fail");
+    _setCard("wasm-card-simd", "wasm-val-simd", info.has_simd128 ? "YES (0xFD)" : "NO", info.has_simd128 ? "pass" : "warn");
+    _setCard("wasm-card-start", "wasm-val-start", info.has_start_section ? "PRESENT!" : "NONE", info.has_start_section ? "fail" : "pass");
+    _setCard("wasm-card-dup", "wasm-val-dup", String(info.duplicate_exports.length), info.duplicate_exports.length === 0 ? "pass" : "fail");
+    _setCard("wasm-card-bytes", "wasm-val-bytes", info.bytes + " B / v" + info.version, "pass");
+
+    document.getElementById("wasm-meta-sha").textContent = info.sha256;
+    document.getElementById("wasm-meta-mem").textContent =
+      info.memory_limits.length === 0
+        ? "none"
+        : info.memory_limits.map((m) => "min=" + m.min_pages + ", max=" + (m.max_pages === null ? "unbounded" : m.max_pages)).join("; ");
+    document.getElementById("wasm-meta-exp").textContent = info.exports.length ? info.exports.join(", ") : "none";
+    document.getElementById("wasm-meta-dup").textContent = info.duplicate_exports.length ? info.duplicate_exports.join(", ") : "none";
+
+    for (const sec of info.sections) {
+      const tr = document.createElement("tr");
+      for (const val of [sec.id, sec.name, "0x" + sec.offset.toString(16), sec.size]) {
+        const td = document.createElement("td");
+        td.textContent = String(val);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+
+    const alerts = [];
+    if (!info.zero_imports) alerts.push("non-zero imports: " + info.imports);
+    if (info.has_start_section) alerts.push("sec-8 start section executes code at instantiate time");
+    if (info.duplicate_exports.length) alerts.push("duplicate exports: " + info.duplicate_exports.join(", "));
+    if (alerts.length === 0) {
+      errOut.className = "out ok";
+      errOut.textContent = "PASSED zero-import static inspection (" + info.bytes + " bytes, " + info.exports.length + " exports, SIMD128=" + info.has_simd128 + ").";
+    } else {
+      errOut.className = "out err";
+      errOut.textContent = "Security Alerts (" + alerts.length + "):\n- " + alerts.join("\n- ");
+    }
+  } catch (exc) {
+    _setCard("wasm-card-ok", "wasm-val-ok", "REJECTED", "fail");
+    _setCard("wasm-card-imp", "wasm-val-imp", "\u2014", "");
+    _setCard("wasm-card-simd", "wasm-val-simd", "\u2014", "");
+    _setCard("wasm-card-start", "wasm-val-start", "\u2014", "");
+    _setCard("wasm-card-dup", "wasm-val-dup", "\u2014", "");
+    _setCard("wasm-card-bytes", "wasm-val-bytes", bytes.length + " B", "warn");
+    document.getElementById("wasm-meta-sha").textContent = sha256Hex(bytes);
+    document.getElementById("wasm-meta-mem").textContent = "\u2014";
+    document.getElementById("wasm-meta-exp").textContent = "\u2014";
+    document.getElementById("wasm-meta-dup").textContent = "\u2014";
+    errOut.className = "out err";
+    errOut.textContent = "Parser Rejected Binary: " + exc.message;
+  }
+}
+
+const _WASM_PRESETS = {
+  ok: new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00,
+    0x05, 0x04, 0x01, 0x01, 0x02, 0x10,
+    0x07, 0x06, 0x01, 0x02, 0x66, 0x6e, 0x00, 0x00,
+    0x0a, 0x17, 0x01, 0x15, 0x00, 0xfd, 0x0c,
+    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0x1a, 0x0b,
+  ]),
+  start: new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00,
+    0x08, 0x01, 0x00,
+    0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+  ]),
+  dup: new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x00,
+    0x07, 0x09, 0x02, 0x01, 0x61, 0x00, 0x00, 0x01, 0x61, 0x00, 0x00,
+    0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+  ]),
+  leb: new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x0a, 0xff, 0xff, 0xff, 0xff, 0x1f,
+  ]),
+  imp: new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    0x02, 0x08, 0x01, 0x02, 0x65, 0x6e, 0x01, 0x66, 0x00, 0x00,
+  ]),
+};
+
+async function _fetchLocalWasm(relPath) {
+  try {
+    const resp = await fetch(relPath);
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    _renderWasmInspection(buf, relPath);
+  } catch (exc) {
+    document.getElementById("wasm-errors-out").className = "out err";
+    document.getElementById("wasm-errors-out").textContent =
+      "Could not fetch " + relPath + " (" + exc.message + "). Drag and drop the .wasm file directly when using file://.";
+  }
+}
+
+const _wasmDrop = document.getElementById("wasm-dropzone");
+const _wasmFile = document.getElementById("wasm-file-input");
+_wasmDrop.addEventListener("click", () => _wasmFile.click());
+_wasmDrop.addEventListener("dragover", (ev) => { ev.preventDefault(); _wasmDrop.classList.add("dragover"); });
+_wasmDrop.addEventListener("dragleave", () => _wasmDrop.classList.remove("dragover"));
+_wasmDrop.addEventListener("drop", (ev) => {
+  ev.preventDefault();
+  _wasmDrop.classList.remove("dragover");
+  const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+  if (!file) return;
+  file.arrayBuffer().then((ab) => _renderWasmInspection(new Uint8Array(ab), file.name));
+});
+_wasmFile.addEventListener("change", (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  file.arrayBuffer().then((ab) => _renderWasmInspection(new Uint8Array(ab), file.name));
+});
+
+document.getElementById("btn-wasm-load-tans").addEventListener("click", () => _fetchLocalWasm("./assets/xeno_tans11.wasm"));
+document.getElementById("btn-wasm-load-lie").addEventListener("click", () => _fetchLocalWasm("./assets/xeno_lie_so3.wasm"));
+document.getElementById("btn-wasm-syn-ok").addEventListener("click", () => _renderWasmInspection(_WASM_PRESETS.ok, "synthetic: clean_simd128.wasm"));
+document.getElementById("btn-wasm-syn-start").addEventListener("click", () => _renderWasmInspection(_WASM_PRESETS.start, "attack: start_section.wasm"));
+document.getElementById("btn-wasm-syn-dup").addEventListener("click", () => _renderWasmInspection(_WASM_PRESETS.dup, "attack: dup_export.wasm"));
+document.getElementById("btn-wasm-syn-leb").addEventListener("click", () => _renderWasmInspection(_WASM_PRESETS.leb, "attack: u32_leb128_overflow.wasm"));
+document.getElementById("btn-wasm-syn-imp").addEventListener("click", () => _renderWasmInspection(_WASM_PRESETS.imp, "attack: host_import.wasm"));
+
+// Pre-populate hidden tabs lazily on load so everything is immediately interactive
+document.getElementById("chain-input").value = _prettyPreserveRaw(_buildSampleChain3());
+_renderChainUi();
+_runConformalUi();
+_renderWasmInspection(_WASM_PRESETS.ok, "synthetic: clean_simd128.wasm");
 
 (function () {
   const key = "xeno_dso_theme";
