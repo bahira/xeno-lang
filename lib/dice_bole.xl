@@ -1,0 +1,278 @@
+// lib/dice_bole.xl — Clean-room DICE (arXiv:2611.27891v2) counter-based
+// synchronized Gumbel draws & scoring + Bole (arXiv:2608.01651v1) closed-form
+// parallel Gated DeltaNet tree verification and factorized commit.
+//
+// SPDX-License-Identifier: MIT
+//
+// Note: all f64 constants are derived from integer casts/ratios to remain
+// strictly safe under xlc's float-literal suffix handling.
+
+const DICE_MAX_V: usize = 64
+const BOLE_MAX_T: usize = 16
+const BOLE_D: usize = 16
+
+const DICE_C_GOLD_HI: u64 = 2654435769
+const DICE_C_GOLD_LO: u64 = 2135587861
+const DICE_C_M1_HI: u64 = 3210233709
+const DICE_C_M1_LO: u64 = 484763065
+const DICE_C_M2_HI: u64 = 2496678331
+const DICE_C_M2_LO: u64 = 321982955
+const DICE_C_S1: u64 = 5871781006564002453
+const DICE_C_S2_HI: u64 = 3605593784
+const DICE_C_S2_LO: u64 = 1717173651
+const DICE_POW2_53: u64 = 9007199254740992
+
+fn dice_mix64(x: u64) -> u64 {
+  let m1: u64 = (DICE_C_M1_HI << 32) | DICE_C_M1_LO
+  let m2: u64 = (DICE_C_M2_HI << 32) | DICE_C_M2_LO
+  let z: u64 = (x ^ (x >> 30)) * m1
+  z = (z ^ (z >> 27)) * m2
+  return z ^ (z >> 31)
+}
+
+@export
+@no_alloc
+@no_io
+@pure
+fn dice_hash64(seed: u64, stream_id: u64, abs_pos: u64, token_id: u64) -> u64 {
+  let gold: u64 = (DICE_C_GOLD_HI << 32) | DICE_C_GOLD_LO
+  let m1: u64 = (DICE_C_M1_HI << 32) | DICE_C_M1_LO
+  let m2: u64 = (DICE_C_M2_HI << 32) | DICE_C_M2_LO
+  let s2: u64 = (DICE_C_S2_HI << 32) | DICE_C_S2_LO
+  let h: u64 = dice_mix64(seed ^ gold)
+  h = dice_mix64(h ^ (stream_id * DICE_C_S1 + gold))
+  h = dice_mix64(h ^ (abs_pos * s2 + m1))
+  h = dice_mix64(h ^ (token_id * m2 + DICE_C_S1))
+  return h
+}
+
+// Strict open-interval uniform in (0, 1): (2*m + 1) / 2^53 with m in [0, 2^52-1].
+// Guarantees u in [1.11e-16, 1 - 1.11e-16], so -log(-log(u)) is always finite.
+@export
+@no_alloc
+@no_io
+@pure
+fn dice_u01_f64(seed: u64, stream_id: u64, abs_pos: u64, token_id: u64) -> f64 {
+  let h: u64 = dice_hash64(seed, stream_id, abs_pos, token_id)
+  let m: u64 = h >> 12
+  let num: u64 = m * 2 + 1
+  return f64(num) / f64(DICE_POW2_53)
+}
+
+// Synchronized standard Gumbel draw on stream_id=1 for (seed, abs_pos, token_id).
+@export
+@no_alloc
+@no_io
+@pure
+fn dice_gumbel_f64(seed: u64, abs_pos: u64, token_id: u64) -> f64 {
+  let u: f64 = dice_u01_f64(seed, 1, abs_pos, token_id)
+  return -log(-log(u))
+}
+
+// Draw-informed softmax scoring over candidate tokens:
+//   score[v] = (alpha * draft_logits[v] + temp * gumbel[v]) / sigma_eff
+// Returns argmax index in [0, n_eff - 1] and writes probabilities to probs_out.
+@export
+@no_alloc
+@no_io
+fn dice_score_tokens_f32(
+  draft_logits: f32[DICE_MAX_V],
+  gumbel: f32[DICE_MAX_V],
+  n_vocab: i32,
+  alpha: f32,
+  temp: f32,
+  sigma: f32,
+  probs_out: f32[DICE_MAX_V]
+) -> i32 {
+  let n_eff: i32 = n_vocab
+  if n_eff < 1 { n_eff = 1 }
+  if n_eff > i32(DICE_MAX_V) { n_eff = i32(DICE_MAX_V) }
+
+  let sig_min: f32 = 1.0 / 1000000.0
+  let sig_eff: f32 = sigma
+  if !(sig_eff >= sig_min) { sig_eff = sig_min }
+
+  let scores: f32[DICE_MAX_V]
+  let m: f32 = -3.4028235e38
+  let best_idx: i32 = 0
+
+  for i in 0..DICE_MAX_V {
+    probs_out[i] = 0.0
+    if i32(i) < n_eff {
+      let sc: f32 = (alpha * draft_logits[i] + temp * gumbel[i]) / sig_eff
+      scores[i] = sc
+      if i32(i) == 0 || sc > m {
+        m = sc
+        best_idx = i32(i)
+      }
+    }
+  }
+
+  let denom: f32 = 0.0
+  for i in 0..DICE_MAX_V {
+    if i32(i) < n_eff {
+      let p: f32 = exp(scores[i] - m)
+      probs_out[i] = p
+      denom += p
+    }
+  }
+
+  if denom > 0.0 {
+    for i in 0..DICE_MAX_V {
+      if i32(i) < n_eff {
+        probs_out[i] = probs_out[i] / denom
+      }
+    }
+  }
+  return best_idx
+}
+
+// Bole Theorem 1 (arXiv:2608.01651v1): exact closed-form tree verification for
+// Gated DeltaNet with unit-lower-triangular solve (I + G) U = R over strict
+// tree ancestors. Read-only on s_pre; emits factorized pseudo-values out_u so
+// rejected branches never allocate or mutate recurrent state snapshots.
+//
+// Precondition: parent[0] = -1, 0 <= parent[i] < i, log_decay[i] <= 0,
+// anc_mask[i, j] != 0 iff j == i or j is a strict ancestor of i.
+@export
+@no_alloc
+@no_io
+fn bole_deltanet_tree_verify_f32(
+  s_pre: f32[BOLE_D][BOLE_D],
+  q: f32[BOLE_MAX_T][BOLE_D],
+  k: f32[BOLE_MAX_T][BOLE_D],
+  v: f32[BOLE_MAX_T][BOLE_D],
+  log_decay: f32[BOLE_MAX_T],
+  beta: f32[BOLE_MAX_T],
+  parent: i32[BOLE_MAX_T],
+  anc_mask: i32[BOLE_MAX_T][BOLE_MAX_T],
+  n_nodes: i32,
+  out_o: f32[BOLE_MAX_T][BOLE_D],
+  out_u: f32[BOLE_MAX_T][BOLE_D]
+) -> void {
+  let n_eff: i32 = n_nodes
+  if n_eff < 1 { return }
+  if n_eff > i32(BOLE_MAX_T) { n_eff = i32(BOLE_MAX_T) }
+
+  let gamma: f32[BOLE_MAX_T]
+  let u_mat: f32[BOLE_MAX_T][BOLE_D]
+
+  for i in 0..BOLE_MAX_T {
+    if i32(i) < n_eff {
+      let p_idx: i32 = parent[i]
+      if p_idx >= 0 && p_idx < i32(i) {
+        gamma[i] = gamma[usize(p_idx)] + log_decay[i]
+      } else {
+        gamma[i] = log_decay[i]
+      }
+
+      let gi: f32 = gamma[i]
+      let p_pre: f32 = exp(gi)
+      let bi: f32 = beta[i]
+
+      // R[i, dv] = beta[i] * (v[i, dv] - exp(gamma[i]) * (S_pre^T k[i])[dv])
+      for dv in 0..BOLE_D {
+        let kv_mem: f32 = 0.0
+        for dk in 0..BOLE_D {
+          kv_mem += s_pre[dk, dv] * k[i, dk]
+        }
+        u_mat[i, dv] = bi * (v[i, dv] - p_pre * kv_mem)
+      }
+
+      // Forward substitution for strict ancestors j < i: (I + G) U = R
+      for j in 0..i {
+        if anc_mask[i, j] != 0 {
+          let kdot: f32 = 0.0
+          for dk in 0..BOLE_D {
+            kdot += k[i, dk] * k[j, dk]
+          }
+          let g_ij: f32 = bi * exp(gi - gamma[j]) * kdot
+          for dv in 0..BOLE_D {
+            u_mat[i, dv] -= g_ij * u_mat[j, dv]
+          }
+        }
+      }
+
+      for dv in 0..BOLE_D {
+        out_u[i, dv] = u_mat[i, dv]
+      }
+
+      // Readout: exp(gamma[i]) * (S_pre^T q[i]) + sum_{j anc i} exp(gi - gj) * (q[i].k[j]) * U[j]
+      for dv in 0..BOLE_D {
+        let o_acc: f32 = 0.0
+        for dk in 0..BOLE_D {
+          o_acc += s_pre[dk, dv] * q[i, dk]
+        }
+        out_o[i, dv] = p_pre * o_acc
+      }
+      for j in 0..(i + 1) {
+        if anc_mask[i, j] != 0 {
+          let qk: f32 = 0.0
+          for dk in 0..BOLE_D {
+            qk += q[i, dk] * k[j, dk]
+          }
+          let w_ij: f32 = exp(gi - gamma[j]) * qk
+          for dv in 0..BOLE_D {
+            out_o[i, dv] += w_ij * u_mat[j, dv]
+          }
+        }
+      }
+    }
+  }
+}
+
+// Bole factorized state reconstruction: commits ONLY accepted_path[0..n_accepted-1]
+// into s_state in one pass using stored pseudo-values u_factor (0 snapshot copies).
+@export
+@no_alloc
+@no_io
+fn bole_deltanet_tree_commit_f32(
+  s_state: f32[BOLE_D][BOLE_D],
+  k: f32[BOLE_MAX_T][BOLE_D],
+  u_factor: f32[BOLE_MAX_T][BOLE_D],
+  log_decay: f32[BOLE_MAX_T],
+  parent: i32[BOLE_MAX_T],
+  accepted_path: i32[BOLE_MAX_T],
+  n_accepted: i32
+) -> void {
+  let n_acc: i32 = n_accepted
+  if n_acc < 1 { return }
+  if n_acc > i32(BOLE_MAX_T) { n_acc = i32(BOLE_MAX_T) }
+
+  let gamma: f32[BOLE_MAX_T]
+  for i in 0..BOLE_MAX_T {
+    let p_idx: i32 = parent[i]
+    if p_idx >= 0 && p_idx < i32(i) {
+      gamma[i] = gamma[usize(p_idx)] + log_decay[i]
+    } else {
+      gamma[i] = log_decay[i]
+    }
+  }
+
+  let last_raw: i32 = accepted_path[usize(n_acc - 1)]
+  if last_raw < 0 || last_raw >= i32(BOLE_MAX_T) { return }
+  let g_last: f32 = gamma[usize(last_raw)]
+  let d_last: f32 = exp(g_last)
+
+  for dk in 0..BOLE_D {
+    for dv in 0..BOLE_D {
+      s_state[dk, dv] *= d_last
+    }
+  }
+
+  for m in 0..BOLE_MAX_T {
+    if i32(m) < n_acc {
+      let node_raw: i32 = accepted_path[m]
+      if node_raw >= 0 && node_raw < i32(BOLE_MAX_T) {
+        let node: usize = usize(node_raw)
+        let w: f32 = exp(g_last - gamma[node])
+        for dk in 0..BOLE_D {
+          let wk: f32 = w * k[node, dk]
+          for dv in 0..BOLE_D {
+            s_state[dk, dv] += wk * u_factor[node, dv]
+          }
+        }
+      }
+    }
+  }
+}

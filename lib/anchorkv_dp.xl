@@ -1,0 +1,181 @@
+// lib/anchorkv_dp.xl — Clean-room AnchorKV (arXiv:2611.00117v1) exact DP
+// anchor placement planner and configuration-only break-even rule.
+//
+// SPDX-License-Identifier: MIT
+//
+// Uses O(L) prefix-demand table prev_dem[t] for O(1) segment-cost lookup and
+// u8[128][128] successor table (16 KiB) so the entire DP stays compact on both
+// ISO C99 and freestanding WASM32 SIMD128 stacks.
+
+const ANCHORKV_MAX_L: usize = 128
+const ANCHORKV_MAX_K: usize = 128
+const ANCHORKV_INF: i32 = 1000000000
+
+// Proposition 1: rho_layer = d_model / (2 * n_kv * d_head).
+// Returns 0.0 on non-positive inputs.
+@export
+@no_alloc
+@no_io
+@pure
+fn anchorkv_breakeven_rho_f64(d_model: i32, n_kv: i32, d_head: i32) -> f64 {
+  if d_model <= 0 || n_kv <= 0 || d_head <= 0 {
+    return f64(0)
+  }
+  let denom: i64 = i64(2) * i64(n_kv) * i64(d_head)
+  return f64(d_model) / f64(denom)
+}
+
+// Smallest integer anchor spacing s >= 1 strictly exceeding rho_layer.
+// Returns 0 on non-positive inputs.
+@export
+@no_alloc
+@no_io
+@pure
+fn anchorkv_min_saving_spacing_i32(d_model: i32, n_kv: i32, d_head: i32) -> i32 {
+  if d_model <= 0 || n_kv <= 0 || d_head <= 0 {
+    return 0
+  }
+  let denom: i64 = i64(2) * i64(n_kv) * i64(d_head)
+  return i32(i64(d_model) / denom + 1)
+}
+
+// Cascade replay executions for segment [a, t):
+// 0 if no demanded layer lies in [a, t), else max{l in [a, t) : demand[l] != 0} - a.
+@export
+@no_alloc
+@no_io
+fn anchorkv_segment_cost_i32(demand_mask: i32[ANCHORKV_MAX_L], a: i32, t: i32) -> i32 {
+  let lo: i32 = a
+  let hi: i32 = t
+  if lo < 0 { lo = 0 }
+  if hi > i32(ANCHORKV_MAX_L) { hi = i32(ANCHORKV_MAX_L) }
+  if hi <= lo { return 0 }
+  let last: i32 = -1
+  for l in lo..hi {
+    if demand_mask[usize(l)] != 0 {
+      last = l
+    }
+  }
+  if last < 0 { return 0 }
+  return last - lo
+}
+
+// Exact O(k * L^2) dynamic programming anchor placement (AnchorKV Eq. 10).
+// Minimizes total cascade-replay block executions using budget_k anchors.
+// Writes sorted anchor indices into anchors_out[0..out_n_anchors[0]-1] and
+// returns the minimum cascade replay execution count (-1 on invalid inputs).
+@export
+@no_alloc
+@no_io
+fn anchorkv_plan_dp_i32(
+  demand_mask: i32[ANCHORKV_MAX_L],
+  n_layers: i32,
+  budget_k: i32,
+  anchors_out: i32[ANCHORKV_MAX_K],
+  out_n_anchors: i32[1]
+) -> i32 {
+  for i in 0..ANCHORKV_MAX_K {
+    anchors_out[i] = -1
+  }
+  out_n_anchors[0] = 0
+
+  if n_layers <= 0 || n_layers > i32(ANCHORKV_MAX_L) || budget_k < 0 {
+    return -1
+  }
+
+  // prev_dem[t] = largest demanded layer index strictly less than t, else -1.
+  let prev_dem: i32[129]
+  prev_dem[0] = -1
+  let first_dem: i32 = -1
+  for l in 0..n_layers {
+    if demand_mask[usize(l)] != 0 {
+      if first_dem < 0 { first_dem = l }
+      prev_dem[usize(l + 1)] = l
+    } else {
+      prev_dem[usize(l + 1)] = prev_dem[usize(l)]
+    }
+  }
+
+  if first_dem < 0 {
+    return 0
+  }
+  if budget_k == 0 {
+    return -1
+  }
+
+  let k_eff: i32 = budget_k
+  if k_eff > n_layers { k_eff = n_layers }
+  if k_eff > i32(ANCHORKV_MAX_K) { k_eff = i32(ANCHORKV_MAX_K) }
+
+  let dp_prev: i32[ANCHORKV_MAX_L]
+  let dp_cur: i32[ANCHORKV_MAX_L]
+  let succ: u8[ANCHORKV_MAX_K][ANCHORKV_MAX_L]
+
+  // Base case i = 1: single segment [a, n_layers)
+  let last_all: i32 = prev_dem[usize(n_layers)]
+  for a in 0..n_layers {
+    if last_all < i32(a) {
+      dp_prev[usize(a)] = 0
+    } else {
+      dp_prev[usize(a)] = last_all - i32(a)
+    }
+  }
+
+  // Transitions i = 2..k_eff
+  if k_eff >= 2 {
+    for step in 2..(k_eff + 1) {
+      let max_a: i32 = n_layers - step
+      for a in 0..(max_a + 1) {
+        let best: i32 = ANCHORKV_INF
+        let best_t: i32 = i32(a) + 1
+        let max_t: i32 = n_layers - step + 1
+        for t in (a + 1)..(max_t + 1) {
+          let pd: i32 = prev_dem[usize(t)]
+          let seg_cost: i32 = 0
+          if pd >= i32(a) {
+            seg_cost = pd - i32(a)
+          }
+          let cand: i32 = seg_cost + dp_prev[usize(t)]
+          if cand < best {
+            best = cand
+            best_t = i32(t)
+          }
+        }
+        dp_cur[usize(a)] = best
+        succ[usize(step - 1), usize(a)] = u8(best_t)
+      }
+      for a in 0..(max_a + 1) {
+        dp_prev[usize(a)] = dp_cur[usize(a)]
+      }
+    }
+  }
+
+  // First anchor must satisfy 0 <= a0 <= first_dem (so first demanded layer is covered).
+  let limit_a0: i32 = first_dem
+  let max_start: i32 = n_layers - k_eff
+  if limit_a0 > max_start {
+    limit_a0 = max_start
+  }
+  let best_cost: i32 = ANCHORKV_INF
+  let best_a0: i32 = 0
+  for a in 0..(limit_a0 + 1) {
+    let c: i32 = dp_prev[usize(a)]
+    if c < best_cost {
+      best_cost = c
+      best_a0 = a
+    }
+  }
+
+  let cur_a: i32 = best_a0
+  anchors_out[0] = cur_a
+  let rem: i32 = k_eff
+  let idx: i32 = 1
+  while rem >= 2 {
+    cur_a = i32(succ[usize(rem - 1), usize(cur_a)])
+    anchors_out[usize(idx)] = cur_a
+    idx += 1
+    rem -= 1
+  }
+  out_n_anchors[0] = k_eff
+  return best_cost
+}
