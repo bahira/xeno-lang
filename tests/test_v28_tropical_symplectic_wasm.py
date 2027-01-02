@@ -664,13 +664,40 @@ def test_extra_wasm_artifacts_and_determinism() -> None:
             assert exp in info["exports"], f"Missing export {exp} in {wasm_path.name}"
 
     _require_wasm_toolchain()
-    proc = subprocess.run(
-        [sys.executable, str(BUILD_EXTRA_WASM), "--check"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"build_extra_wasm.py --check failed:\n{proc.stderr}\n{proc.stdout}"
+    with tempfile.TemporaryDirectory(prefix="xl_extra_det_") as tmp:
+        out_dir = Path(tmp)
+        proc_build = subprocess.run(
+            [sys.executable, str(BUILD_EXTRA_WASM), "--out-dir", str(out_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_build.returncode == 0, (
+            f"build_extra_wasm.py --out-dir failed:\n{proc_build.stderr}\n{proc_build.stdout}"
+        )
+        # Same-toolchain reproducibility check (cross-LLVM byte sizes may differ on CI runners).
+        proc_chk = subprocess.run(
+            [sys.executable, str(BUILD_EXTRA_WASM), "--out-dir", str(out_dir), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_chk.returncode == 0, (
+            f"build_extra_wasm.py --check failed:\n{proc_chk.stderr}\n{proc_chk.stdout}"
+        )
+        for wasm_path, req_exports in (
+            (TANS11_WASM, TANS11_REQUIRED_EXPORTS),
+            (LIE_SO3_WASM, LIE_SO3_REQUIRED_EXPORTS),
+        ):
+            rebuilt = out_dir / wasm_path.name
+            assert rebuilt.is_file()
+            r_info = verify_wasm_zero_imports(rebuilt.read_bytes())
+            c_info = verify_wasm_zero_imports(wasm_path.read_bytes())
+            assert r_info["imports"] == 0 and r_info["has_simd128"] is True
+            assert r_info["bytes"] <= MAX_WASM_BYTES
+            assert set(r_info["exports"]) == set(c_info["exports"])
+            for exp in req_exports:
+                assert exp in r_info["exports"]
 
 
 def test_xeno_tans11_wasm_roundtrip_and_c99_parity(native_tans11_so: ctypes.CDLL) -> None:

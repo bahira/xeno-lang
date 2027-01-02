@@ -120,7 +120,8 @@ def dice_bole_lib(tmp_path_factory: pytest.TempPathFactory):
     assert verify_facts_receipt(facts)["valid"]
     assert facts["summary"]["zero_alloc_exports"] == 6
     assert facts["summary"]["zero_io_exports"] == 6
-    assert facts["summary"]["pure_exports"] == 6
+    # M009: 3 array-output kernels write params, so 3/6 scalar exports are inferred @pure.
+    assert facts["summary"]["pure_exports"] == 3
 
     cc_res = subprocess.run(
         [

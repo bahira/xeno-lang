@@ -69,7 +69,8 @@ def anchorkv_lib(tmp_path_factory: pytest.TempPathFactory):
     assert verify_facts_receipt(facts)["valid"]
     assert facts["summary"]["zero_alloc_exports"] == 4
     assert facts["summary"]["zero_io_exports"] == 4
-    assert facts["summary"]["pure_exports"] == 4
+    # M009: anchorkv_plan_dp_i32 writes output array params, so 3/4 exports are inferred @pure.
+    assert facts["summary"]["pure_exports"] == 3
 
     cc_res = subprocess.run(
         [
