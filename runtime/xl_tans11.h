@@ -153,7 +153,7 @@ static inline size_t xl_tans11_bound(size_t len)
     return total;
 }
 
-static void xl_tans11_norm(const uint32_t cnt[256], uint16_t norm[256])
+static inline void xl_tans11_norm(const uint32_t cnt[256], uint16_t norm[256])
 {
     uint64_t tot = 0u;
     uint32_t sym;
@@ -563,7 +563,7 @@ static inline int xl_tans11_compress_with_scratch(
         pad_buf, cnt, norm, ts, et, enc, sc, sc_cap);
 }
 
-static int xl_tans11_compress(
+static inline int xl_tans11_compress(
     const uint8_t *src,
     size_t len,
     uint8_t *out,
@@ -742,6 +742,9 @@ static inline int xl_tans11_decompress_core(
         st[lane] = (uint32_t)(hv & 0x7FFu);
         bp[lane] = (uint32_t)((hv >> 11) & 7u);
     }
+    if (cur_off != payload_len) {
+        return XL_TANS11_EINVAL;
+    }
 
     for (sym = 0u; sym < 256u; sym++) {
         uint16_t idx;
@@ -896,6 +899,9 @@ static inline int xl_tans11_decompress_with_scratch(
         return XL_TANS11_EINVAL;
     }
     if (orig_len == 0u) {
+        if (comp_len != XL_TANS11_HDR_BYTES) {
+            return XL_TANS11_EINVAL;
+        }
         *out_len = 0u;
         return XL_TANS11_OK;
     }
@@ -931,6 +937,9 @@ static inline int xl_tans11_decompress_with_scratch(
     memset(in_buf + payload_len, 0, 16u);
 
     if (in_buf[0] == 0xFFu) {
+        if (payload_len != 2u) {
+            return XL_TANS11_EINVAL;
+        }
         memset(out, (int)in_buf[1], (size_t)orig_len);
         *out_len = (size_t)orig_len;
         return XL_TANS11_OK;
@@ -947,7 +956,7 @@ static inline int xl_tans11_decompress_with_scratch(
         norm, seen, ts, tbl, nsub, dec_buf);
 }
 
-static int xl_tans11_decompress(
+static inline int xl_tans11_decompress(
     const uint8_t *in_data,
     size_t in_len,
     uint8_t *out,
@@ -978,6 +987,9 @@ static int xl_tans11_decompress(
         return XL_TANS11_EINVAL;
     }
     if (orig_len == 0u) {
+        if (in_len != XL_TANS11_HDR_BYTES) {
+            return XL_TANS11_EINVAL;
+        }
         *out_len = 0u;
         return XL_TANS11_OK;
     }
@@ -998,6 +1010,10 @@ static int xl_tans11_decompress(
     memset(in_buf + payload_len, 0, 16u);
 
     if (in_buf[0] == 0xFFu) {
+        if (payload_len != 2u) {
+            free(in_buf);
+            return XL_TANS11_EINVAL;
+        }
         memset(out, (int)in_buf[1], (size_t)orig_len);
         *out_len = (size_t)orig_len;
         free(in_buf);

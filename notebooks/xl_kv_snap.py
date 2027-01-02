@@ -235,7 +235,7 @@ def _q4_pack_rows_np(src: np.ndarray, mu: np.ndarray | None, rot_block: int) -> 
     amax = np.minimum(np.abs(safe).max(axis=1), np.float32(65504.0))
     sc_f16 = amax.astype(np.float16)
     sc_f32 = sc_f16.astype(np.float32)
-    inv = np.where(np.isfinite(sc_f32) & (sc_f32 > np.float32(1e-12)), np.float32(1.0) / sc_f32, np.float32(0.0))
+    inv = np.where(np.isfinite(sc_f32) & (sc_f32 > np.float32(0.0)), np.float32(1.0) / sc_f32, np.float32(0.0))
 
     nibs = np.empty_like(blks, dtype=np.uint8)
     for b_i in range(n_blk):
@@ -285,45 +285,54 @@ def _q3_pack_rows_np(src: np.ndarray, mu: np.ndarray | None, rot_block: int) -> 
         work = _fwht_orthonorm_np(work, rot_block)
     blks = work.reshape(-1, _KVG_GROUP)
     n_blk = blks.shape[0]
-    safe = np.clip(np.where(np.isfinite(blks), blks, np.float32(0.0)), np.float32(-65504.0), np.float32(65504.0))
+    safe = np.where(np.isfinite(blks), blks.astype(np.float64), 0.0)
 
-    # Sequential float32 accumulation matches xl_kvg_q3_pack_block_f32 exactly.
+    # Sequential float64 amax-normalized accumulation matches xl_kvg_q3_pack_block_f32 exactly.
     out = np.zeros((n_blk, _Q3_BLK_BYTES), dtype=np.uint8)
-    inv64 = np.float32(1.0 / 64.0)
+    inv64 = 1.0 / 64.0
+    bounds_d = _Q3_BOUNDS.astype(np.float64)
+    levels_d = _Q3_LEVELS.astype(np.float64)
     for b_i in range(n_blk):
         row = safe[b_i]
-        sum_sq = np.float32(0.0)
+        amax = float(np.max(np.abs(row)))
+        inv_amax = (1.0 / amax) if amax > 0.0 else 0.0
+        sum_sq = 0.0
         for j in range(_KVG_GROUP):
-            v = row[j]
-            sum_sq = np.float32(sum_sq + np.float32(v * v))
-        sigma = np.float32(np.sqrt(np.float32(sum_sq * inv64)))
-        inv_s = np.float32(np.float32(1.0) / sigma) if (np.isfinite(sigma) and sigma > np.float32(1e-12)) else np.float32(0.0)
-        sum_xq = np.float32(0.0)
-        sum_q2 = np.float32(0.0)
+            vn = row[j] * inv_amax
+            sum_sq += vn * vn
+        sigma_n = float(np.sqrt(sum_sq * inv64))
+        inv_sn = (1.0 / sigma_n) if (np.isfinite(sigma_n) and sigma_n > 1.0e-300) else 0.0
+        sum_xq = 0.0
+        sum_q2 = 0.0
         ql = out[b_i, 2:18]
         qh = out[b_i, 18:26]
         for j in range(_KVG_GROUP):
-            v = row[j]
-            zv = np.float32(v * inv_s)
-            if zv >= _Q3_BOUNDS[3]:
-                if zv >= _Q3_BOUNDS[5]:
-                    code = 7 if zv >= _Q3_BOUNDS[6] else 6
+            vn = row[j] * inv_amax
+            zv = vn * inv_sn
+            if zv >= bounds_d[3]:
+                if zv >= bounds_d[5]:
+                    code = 7 if zv >= bounds_d[6] else 6
                 else:
-                    code = 5 if zv >= _Q3_BOUNDS[4] else 4
+                    code = 5 if zv >= bounds_d[4] else 4
             else:
-                if zv >= _Q3_BOUNDS[1]:
-                    code = 3 if zv >= _Q3_BOUNDS[2] else 2
+                if zv >= bounds_d[1]:
+                    code = 3 if zv >= bounds_d[2] else 2
                 else:
-                    code = 1 if zv >= _Q3_BOUNDS[0] else 0
-            lvl = _Q3_LEVELS[code]
-            sum_xq = np.float32(sum_xq + np.float32(v * lvl))
-            sum_q2 = np.float32(sum_q2 + np.float32(lvl * lvl))
+                    code = 1 if zv >= bounds_d[0] else 0
+            lvl = float(levels_d[code])
+            sum_xq += vn * lvl
+            sum_q2 += lvl * lvl
             ql[j >> 2] |= (code & 3) << ((j & 3) << 1)
             if code & 4:
                 qh[j >> 3] |= 1 << (j & 7)
-        step_d = np.float32(sum_xq / sum_q2) if (sum_q2 > np.float32(1e-12) and np.isfinite(sum_xq)) else np.float32(0.0)
-        step_d = np.clip(step_d if np.isfinite(step_d) else np.float32(0.0), np.float32(-65504.0), np.float32(65504.0))
-        d_f16 = np.float16(step_d)
+        step_d = (amax * (sum_xq / sum_q2)) if (amax > 0.0 and sum_q2 > 1.0e-12 and np.isfinite(sum_xq)) else 0.0
+        if not np.isfinite(step_d):
+            step_d = 0.0
+        if step_d > 65504.0:
+            step_d = 65504.0
+        elif step_d < -65504.0:
+            step_d = -65504.0
+        d_f16 = np.float16(np.float32(step_d))
         out[b_i, :2] = np.array([d_f16], dtype="<f2").view(np.uint8)
     return out.tobytes()
 

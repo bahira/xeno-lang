@@ -48,7 +48,7 @@ AD_DRIVER = r"""
 
 #define TCAP 256
 #define ADCAP 64
-#define ADNONE ((size_t)4294967295u)
+#define ADNONE SIZE_MAX
 
 typedef struct Tensor {
     size_t rows;

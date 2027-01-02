@@ -502,7 +502,7 @@ static inline void xl_kvg_q4_pack_block_f32(
     if (amax > 65504.0f) amax = 65504.0f;
     const uint16_t sc_f16 = xl_kvg_f32_to_f16(amax);
     const float sc = xl_kvg_f16_to_f32(sc_f16);
-    const float inv_sc = (isfinite(sc) && sc > 1.0e-12f) ? (1.0f / sc) : 0.0f;
+    const float inv_sc = (isfinite(sc) && sc > 0.0f) ? (1.0f / sc) : 0.0f;
 
     xl_kvg_wr_u16_le(out_blk, sc_f16);
     memset(out_blk + 2u, 0, XL_KVG_GROUP / 2u);
@@ -546,50 +546,55 @@ static inline void xl_kvg_q3_pack_block_f32(
          0.5005497f,  1.0499572f,  1.7479274f
     };
 
-    float sum_sq = 0.0f;
+    double amax = 0.0;
     for (uint32_t idx = 0u; idx < XL_KVG_GROUP; ++idx) {
-        float val = isfinite(in_blk[idx]) ? in_blk[idx] : 0.0f;
-        if (val > 65504.0f) val = 65504.0f;
-        else if (val < -65504.0f) val = -65504.0f;
-        sum_sq += val * val;
+        const double av = isfinite(in_blk[idx]) ? fabs((double)in_blk[idx]) : 0.0;
+        if (av > amax) amax = av;
     }
-    const float sigma = sqrtf(sum_sq * (1.0f / 64.0f));
-    const float inv_sigma = (isfinite(sigma) && sigma > 1.0e-12f) ? (1.0f / sigma) : 0.0f;
+    const double inv_amax = (amax > 0.0) ? (1.0 / amax) : 0.0;
+
+    double sum_sq = 0.0;
+    for (uint32_t idx = 0u; idx < XL_KVG_GROUP; ++idx) {
+        const double val_norm = isfinite(in_blk[idx]) ? ((double)in_blk[idx] * inv_amax) : 0.0;
+        sum_sq += val_norm * val_norm;
+    }
+    const double sigma_norm = sqrt(sum_sq * (1.0 / 64.0));
+    const double inv_sigma_norm = (isfinite(sigma_norm) && sigma_norm > 1.0e-300) ? (1.0 / sigma_norm) : 0.0;
 
     uint8_t *ql_ptr = out_blk + 2u;
     uint8_t *qh_ptr = out_blk + 18u;
     memset(ql_ptr, 0, XL_KVG_GROUP / 4u);
     memset(qh_ptr, 0, XL_KVG_GROUP / 8u);
 
-    float sum_xq = 0.0f;
-    float sum_q2 = 0.0f;
+    double sum_xq_norm = 0.0;
+    double sum_q2 = 0.0;
     for (uint32_t idx = 0u; idx < XL_KVG_GROUP; ++idx) {
-        float val = isfinite(in_blk[idx]) ? in_blk[idx] : 0.0f;
-        if (val > 65504.0f) val = 65504.0f;
-        else if (val < -65504.0f) val = -65504.0f;
-        const float zval = val * inv_sigma;
+        const double val_norm = isfinite(in_blk[idx]) ? ((double)in_blk[idx] * inv_amax) : 0.0;
+        const double zval = val_norm * inv_sigma_norm;
         uint32_t code = 0u;
-        if (zval >= BOUNDS[3]) {
+        if (zval >= (double)BOUNDS[3]) {
             code = 4u;
-            if (zval >= BOUNDS[5]) code = (zval >= BOUNDS[6]) ? 7u : 6u;
-            else if (zval >= BOUNDS[4]) code = 5u;
+            if (zval >= (double)BOUNDS[5]) code = (zval >= (double)BOUNDS[6]) ? 7u : 6u;
+            else if (zval >= (double)BOUNDS[4]) code = 5u;
         } else {
-            if (zval >= BOUNDS[1]) code = (zval >= BOUNDS[2]) ? 3u : 2u;
-            else if (zval >= BOUNDS[0]) code = 1u;
+            if (zval >= (double)BOUNDS[1]) code = (zval >= (double)BOUNDS[2]) ? 3u : 2u;
+            else if (zval >= (double)BOUNDS[0]) code = 1u;
         }
-        const float lvl = LEVELS[code];
-        sum_xq += val * lvl;
+        const double lvl = (double)LEVELS[code];
+        sum_xq_norm += val_norm * lvl;
         sum_q2 += lvl * lvl;
         ql_ptr[idx >> 2] |= (uint8_t)((code & 3u) << ((idx & 3u) << 1));
         if ((code & 4u) != 0u) {
             qh_ptr[idx >> 3] |= (uint8_t)(1u << (idx & 7u));
         }
     }
-    float step_d = (sum_q2 > 1.0e-12f && isfinite(sum_xq)) ? (sum_xq / sum_q2) : 0.0f;
-    if (!isfinite(step_d)) step_d = 0.0f;
-    if (step_d > 65504.0f) step_d = 65504.0f;
-    else if (step_d < -65504.0f) step_d = -65504.0f;
-    xl_kvg_wr_u16_le(out_blk, xl_kvg_f32_to_f16(step_d));
+    double step_d = (amax > 0.0 && sum_q2 > 1.0e-12 && isfinite(sum_xq_norm))
+                        ? (amax * (sum_xq_norm / sum_q2))
+                        : 0.0;
+    if (!isfinite(step_d)) step_d = 0.0;
+    if (step_d > 65504.0) step_d = 65504.0;
+    else if (step_d < -65504.0) step_d = -65504.0;
+    xl_kvg_wr_u16_le(out_blk, xl_kvg_f32_to_f16((float)step_d));
 }
 
 static inline void xl_kvg_q3_unpack_block_f32(
@@ -815,6 +820,29 @@ static inline void xl_kvg_xgv1_free(XlKvgXgv1Table *tbl) {
     memset(tbl, 0, sizeof(*tbl));
 }
 
+static inline int xl_kvg_cmp_i32(const void *lhs, const void *rhs) {
+    const int32_t va = *(const int32_t *)lhs;
+    const int32_t vb = *(const int32_t *)rhs;
+    return (va > vb) - (va < vb);
+}
+
+static inline int xl_kvg_has_dup_layer_ids(const int32_t *layer_ids, uint32_t n_rec) {
+    if (n_rec <= 1u) return 0;
+    int32_t *sorted = (int32_t *)malloc((size_t)n_rec * sizeof(int32_t));
+    if (!sorted) return -1;
+    memcpy(sorted, layer_ids, (size_t)n_rec * sizeof(int32_t));
+    qsort(sorted, (size_t)n_rec, sizeof(int32_t), xl_kvg_cmp_i32);
+    int dup = 0;
+    for (uint32_t idx = 1u; idx < n_rec; ++idx) {
+        if (sorted[idx] == sorted[idx - 1u]) {
+            dup = 1;
+            break;
+        }
+    }
+    free(sorted);
+    return dup;
+}
+
 static inline int xl_kvg_xgv1_serialize(
     const XlKvgXgv1Table *tbl,
     uint8_t             **out_buf,
@@ -825,6 +853,19 @@ static inline int xl_kvg_xgv1_serialize(
     if (tbl->n_records > 0u && !tbl->records) return -1;
     const uint32_t flags = tbl->flags & (XL_KVG_XGV1_FLAG_K | XL_KVG_XGV1_FLAG_V);
     if (tbl->flags != flags) return -1;
+    if (tbl->n_records > 0u && flags == 0u) return -1;
+
+    if (tbl->n_records > 1u) {
+        int32_t *lids = (int32_t *)malloc((size_t)tbl->n_records * sizeof(int32_t));
+        if (!lids) return -3;
+        for (uint32_t idx = 0u; idx < tbl->n_records; ++idx) {
+            lids[idx] = tbl->records[idx].layer_id;
+        }
+        const int dup = xl_kvg_has_dup_layer_ids(lids, tbl->n_records);
+        free(lids);
+        if (dup < 0) return -3;
+        if (dup > 0) return -2;
+    }
 
     size_t pay_len = 0u;
     for (uint32_t idx = 0u; idx < tbl->n_records; ++idx) {
@@ -901,6 +942,7 @@ static inline int xl_kvg_xgv1_deserialize(
     if (magic != XL_KVG_XGV1_MAGIC || version != XL_KVG_XGV1_VERSION) return -2;
     if (n_rec > XL_KVG_XGV1_MAX_REC) return -2;
     if ((flags & ~(XL_KVG_XGV1_FLAG_K | XL_KVG_XGV1_FLAG_V)) != 0u) return -2;
+    if (n_rec > 0u && flags == 0u) return -2;
     if ((size_t)pay_len != len - XL_KVG_XGV1_HDR_SZ) return -3;
 
     const uint32_t got_crc = (pay_len > 0u) ? xl_kvg_crc32c(0u, buf + XL_KVG_XGV1_HDR_SZ, pay_len) : 0u;
@@ -985,6 +1027,22 @@ static inline int xl_kvg_xgv1_deserialize(
     if (off != len) {
         xl_kvg_xgv1_free(out_tbl);
         return -5;
+    }
+    if (n_rec > 1u) {
+        int32_t *lids = (int32_t *)malloc((size_t)n_rec * sizeof(int32_t));
+        if (!lids) {
+            xl_kvg_xgv1_free(out_tbl);
+            return -6;
+        }
+        for (uint32_t idx = 0u; idx < n_rec; ++idx) {
+            lids[idx] = recs[idx].layer_id;
+        }
+        const int dup = xl_kvg_has_dup_layer_ids(lids, n_rec);
+        free(lids);
+        if (dup != 0) {
+            xl_kvg_xgv1_free(out_tbl);
+            return (dup < 0) ? -6 : -5;
+        }
     }
     return 0;
 }

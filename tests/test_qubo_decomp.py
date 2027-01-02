@@ -288,3 +288,59 @@ def test_invalid_arg_guards(solver):
     assert solver.solve_ising(h_nan, j1, n=1)["rc"] == -1
     assert solver.solve_ising(h2, j_inf, n=2)["rc"] == -1
     assert solver.solve_qubo(j_inf, n=2)["rc"] == -1
+
+
+def test_im017_tiny_coupling_exact_and_edge_tol_uncertified():
+    """Verify tiny edges stay coupled (num_comp=1) and cut edges force certified=0."""
+    c_src = r"""
+#include <math.h>
+#include <stdio.h>
+#include "xl_qubo_decomp.h"
+
+int main(void) {
+    xl_qubo_decomp_result_t res;
+    /* Scale 1e-16: J_01 = 5e-16, true optimum z=(+1,-1) or (-1,+1) => E = -5e-16 */
+    double h16[2] = {1e-16, 1e-16};
+    double j16[4] = {0.0, 5e-16, 5e-16, 0.0};
+    if (xl_qubo_decomp_solve_ising(h16, j16, 2, 16, 2, 0, &res) != XL_QUBO_DECOMP_OK) return 1;
+    if (res.num_components != 1 || res.certified != 1) return 2;
+    if (res.best_mask[0] != 1ULL && res.best_mask[0] != 2ULL) return 3;
+    if (fabs(res.best_energy - (-5e-16)) > 1e-28) return 4;
+
+    /* Scale 1e-18: still exact single component */
+    double h18[2] = {1e-18, 1e-18};
+    double j18[4] = {0.0, 5e-18, 5e-18, 0.0};
+    if (xl_qubo_decomp_solve_ising(h18, j18, 2, 16, 2, 0, &res) != XL_QUBO_DECOMP_OK) return 5;
+    if (res.num_components != 1 || res.certified != 1) return 6;
+    if (fabs(res.best_energy - (-5e-18)) > 1e-30) return 7;
+
+    /* Explicit edge_tol cutting non-zero edge must set certified=0 */
+    if (xl_qubo_decomp_solve_ising_tol(h16, j16, 2, 16, 2, 0, 1e-15, &res) != XL_QUBO_DECOMP_OK) return 8;
+    if (res.num_components != 2 || res.certified != 0) return 9;
+
+    /* Negative or NaN edge_tol rejected */
+    if (xl_qubo_decomp_solve_ising_tol(h16, j16, 2, 16, 2, 0, -1.0, &res) != XL_QUBO_DECOMP_EINVAL) return 10;
+    if (xl_qubo_decomp_solve_ising_tol(h16, j16, 2, 16, 2, 0, NAN, &res) != XL_QUBO_DECOMP_EINVAL) return 11;
+    if (xl_qubo_decomp_solve_qubo_tol(j16, 2, 16, 2, 0, 1e-15, &res) != XL_QUBO_DECOMP_OK) return 12;
+    if (res.num_components != 2 || res.certified != 0) return 13;
+
+    puts("IM017_OK");
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="xl_qubo_im017_") as tmp_dir:
+        src = Path(tmp_dir) / "im017.c"
+        exe = Path(tmp_dir) / "im017"
+        src.write_text(c_src, encoding="utf-8")
+        cc = subprocess.run(
+            [
+                "gcc", "-std=c99", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                f"-I{qs.RUNTIME_DIR}", str(src), "-lm", "-o", str(exe),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert cc.returncode == 0, cc.stderr
+        run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert "IM017_OK" in run.stdout

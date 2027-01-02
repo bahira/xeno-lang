@@ -134,6 +134,10 @@ fn tensor_matmul(out: &Tensor, a: &Tensor, b: &Tensor) -> bool {
 fn tensor_softmax(out: &Tensor, a: &Tensor) -> bool {
   if a.rows == 0 || a.cols == 0 { return false }
   if a.cols > TCAP / a.rows { return false }
+  let total_n: usize = a.rows * a.cols
+  for k in 0..total_n {
+    if (bits_f32(a.data[k]) & 0x7F800000) == 0x7F800000 { return false }
+  }
   out.rows = a.rows
   out.cols = a.cols
   for r in 0..a.rows {

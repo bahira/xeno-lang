@@ -394,3 +394,86 @@ console.log(JSON.stringify(out));
         assert abs(res["eval_qubo"] - case["c99_best_qubo"]) <= 1e-12, (
             f"{case['scenario']}: eval={res['eval_qubo']} vs c99={case['c99_best_qubo']}"
         )
+
+
+def test_im019_im077_so3_validation_overflow_and_large_angle() -> None:
+    c_src = r"""
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "xl_se3_planner.h"
+
+int main(void) {
+    xl_se3_pose_t bad_pose, p_out;
+    xl_se3_twist_t tw, tw_out;
+    xl_se3_plan_cfg_t cfg;
+    double q_mat[4];
+    double const_offset = 0.0;
+
+    /* IM019: R = 0, R = diag(-1,-1,-1), R = 2*I must return XL_SE3_EINVAL */
+    memset(&bad_pose, 0, sizeof(bad_pose));
+    if (xl_se3_log(&bad_pose, &tw_out) != XL_SE3_EINVAL) return 1;
+
+    xl_se3_identity(&bad_pose);
+    bad_pose.rot[0] = -1.0;
+    bad_pose.rot[4] = -1.0;
+    bad_pose.rot[8] = -1.0;
+    if (xl_se3_log(&bad_pose, &tw_out) != XL_SE3_EINVAL) return 2;
+
+    xl_se3_identity(&bad_pose);
+    bad_pose.rot[0] = 2.0;
+    bad_pose.rot[4] = 2.0;
+    bad_pose.rot[8] = 2.0;
+    if (xl_se3_log(&bad_pose, &tw_out) != XL_SE3_EINVAL) return 3;
+
+    /* IM077: const_offset overflow (dw=1e200, mt=1e100) must return XL_SE3_EINVAL */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.horizon = 2;
+    cfg.duty_weight = 1e200;
+    cfg.m_target = 1e100;
+    if (xl_se3_compile_qubo(&cfg, q_mat, &const_offset) != XL_SE3_EINVAL) return 4;
+
+    /* IM077: ||omega|| > 1e6 rejected cleanly; large allowed angle keeps ortho_err <= 1e-12 */
+    memset(&tw, 0, sizeof(tw));
+    tw.omega[0] = 1e8;
+    tw.omega[1] = 1.0;
+    tw.omega[2] = 0.0;
+    if (xl_se3_exp(&tw, &p_out) != XL_SE3_EINVAL) return 5;
+
+    tw.omega[0] = 1e5;
+    tw.omega[1] = 1.0;
+    tw.omega[2] = 0.0;
+    tw.vel[0] = 0.3;
+    tw.vel[1] = -0.7;
+    tw.vel[2] = 1.2;
+    if (xl_se3_exp(&tw, &p_out) != XL_SE3_OK) return 6;
+    if (xl_se3_ortho_err(&p_out) > 1e-12) return 7;
+    if (fabs(xl_se3_det3(p_out.rot) - 1.0) > 1e-12) return 8;
+
+    /* Valid pi rotation roundtrip stays < 1e-12 */
+    memset(&tw, 0, sizeof(tw));
+    tw.omega[0] = 3.14159265358979323846;
+    if (xl_se3_exp(&tw, &p_out) != XL_SE3_OK) return 9;
+    if (xl_se3_log(&p_out, &tw_out) != XL_SE3_OK) return 10;
+    if (xl_se3_ortho_err(&p_out) > 1e-12) return 11;
+
+    puts("IM019_IM077_OK");
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="xl_se3_im019_") as tmp:
+        src = Path(tmp) / "im019_077.c"
+        exe = Path(tmp) / "im019_077"
+        src.write_text(c_src, encoding="utf-8")
+        cc = subprocess.run(
+            [
+                "gcc", "-std=c99", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                f"-I{RUNTIME_DIR}", str(src), "-lm", "-o", str(exe),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert cc.returncode == 0, cc.stderr
+        run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert "IM019_IM077_OK" in run.stdout

@@ -93,6 +93,7 @@ typedef struct {
     int iters;
     uint64_t blocks_opened;
     uint64_t blocks_total;
+    int converged;
 } xl_qm_quad_result_t;
 
 typedef struct {
@@ -111,8 +112,13 @@ static inline int xl_qm_mul_overflow_sz(size_t lhs, size_t rhs, size_t *out_prod
 static inline int xl_qm_cmp_ord_desc(const void *ptr_a, const void *ptr_b) {
     const xl_qm_block_ord_t *ord_a = (const xl_qm_block_ord_t *)ptr_a;
     const xl_qm_block_ord_t *ord_b = (const xl_qm_block_ord_t *)ptr_b;
-    if (ord_a->ub_val > ord_b->ub_val) return -1;
-    if (ord_a->ub_val < ord_b->ub_val) return 1;
+    int nan_a = isnan(ord_a->ub_val);
+    int nan_b = isnan(ord_b->ub_val);
+    if (nan_a != nan_b) return nan_a ? 1 : -1;
+    if (!nan_a) {
+        if (ord_a->ub_val > ord_b->ub_val) return -1;
+        if (ord_a->ub_val < ord_b->ub_val) return 1;
+    }
     if (ord_a->blk_idx < ord_b->blk_idx) return -1;
     if (ord_a->blk_idx > ord_b->blk_idx) return 1;
     return 0;
@@ -564,7 +570,7 @@ static inline int xl_qm_quad_dinkelbach_bb_ex(
     }
     if (n_terms > 0 && !terms) return -1;
     if (!isfinite(c_num) || !isfinite(c_den)) return -3;
-    if (c_den <= 0.0) return -2;
+    if (!(c_den >= DBL_MIN)) return -2;
 
     const int n_keys = idx->n_keys;
     const int dim = idx->dim;
@@ -677,6 +683,14 @@ static inline int xl_qm_quad_dinkelbach_bb_ex(
         ub_num[blk_idx] = xl_qm_up_signsafe(ub_tight, rel_slack, abs_slack) + c_num;
         pen_lb[blk_idx] = xl_qm_quad_block_penalty_lb(
             idx, blk_idx, n_terms, terms, row_norms, smax, mode) + c_den;
+        if (!isfinite(ub_num[blk_idx]) || !isfinite(pen_lb[blk_idx])) {
+            free(row_norms);
+            free(smax);
+            free(ub_num);
+            free(pen_lb);
+            free(ord);
+            return -3;
+        }
     }
 
     if (warm_blk < 0) {
@@ -727,14 +741,33 @@ static inline int xl_qm_quad_dinkelbach_bb_ex(
             init_den += dot * dot;
         }
     }
+    if (!isfinite(init_num) || !isfinite(init_den) || !(init_den >= DBL_MIN)) {
+        free(row_norms);
+        free(smax);
+        free(ub_num);
+        free(pen_lb);
+        free(ord);
+        return -3;
+    }
 
     double lam = init_num / init_den;
+    if (!isfinite(lam)) {
+        free(row_norms);
+        free(smax);
+        free(ub_num);
+        free(pen_lb);
+        free(ord);
+        return -3;
+    }
+    double max_abs_num = fabs(c_num);
+    if (fabs(init_num) > max_abs_num) max_abs_num = fabs(init_num);
     int best_idx = init_idx;
     double best_num = init_num;
     double best_den = init_den;
     double best_ratio = lam;
     uint64_t opened = 0;
     int iter = 0;
+    int converged = 0;
 
     for (iter = 0; iter < max_iters; ++iter) {
         for (int blk_idx = 0; blk_idx < n_blocks; ++blk_idx) {
@@ -742,7 +775,16 @@ static inline int xl_qm_quad_dinkelbach_bb_ex(
             /* Disable pruning safely when lam < 0 because -lam * pen_lb becomes positive. */
             if (lam >= 0.0) {
                 double raw_ub = ub_num[blk_idx] - lam * pen_lb[blk_idx];
-                ord[blk_idx].ub_val = xl_qm_up_signsafe(raw_ub, rel_slack, abs_slack);
+                double safe_ub = xl_qm_up_signsafe(raw_ub, rel_slack, abs_slack);
+                if (!isfinite(raw_ub) || !isfinite(safe_ub)) {
+                    free(row_norms);
+                    free(smax);
+                    free(ub_num);
+                    free(pen_lb);
+                    free(ord);
+                    return -3;
+                }
+                ord[blk_idx].ub_val = safe_ub;
             } else {
                 ord[blk_idx].ub_val = DBL_MAX;
             }
@@ -786,6 +828,15 @@ static inline int xl_qm_quad_dinkelbach_bb_ex(
                     }
                 }
                 double score = num - lam * den;
+                if (!isfinite(num) || !isfinite(den) || !(den >= DBL_MIN) || !isfinite(score)) {
+                    free(row_norms);
+                    free(smax);
+                    free(ub_num);
+                    free(pen_lb);
+                    free(ord);
+                    return -3;
+                }
+                if (fabs(num) > max_abs_num) max_abs_num = fabs(num);
                 if (!found_valid || score > best_sc || (score == best_sc && key_idx < iter_idx)) {
                     found_valid = 1;
                     best_sc = score;
@@ -797,15 +848,35 @@ static inline int xl_qm_quad_dinkelbach_bb_ex(
         }
 
         double next_lam = iter_num / iter_den;
+        if (!isfinite(next_lam)) {
+            free(row_norms);
+            free(smax);
+            free(ub_num);
+            free(pen_lb);
+            free(ord);
+            return -3;
+        }
         if (next_lam > best_ratio || (next_lam == best_ratio && iter_idx < best_idx)) {
             best_ratio = next_lam;
             best_idx = iter_idx;
             best_num = iter_num;
             best_den = iter_den;
         }
-        double tol = 1e-12;
-        if (fabs(lam) > 1.0) tol = 1e-12 * fabs(lam);
+        double num_scale = DBL_MIN;
+        if (c_den >= 1.0) {
+            num_scale = max_abs_num / c_den;
+        } else if (max_abs_num <= DBL_MAX * c_den) {
+            num_scale = max_abs_num / c_den;
+        } else {
+            num_scale = DBL_MAX;
+        }
+        double tol_scale = fabs(lam);
+        if (num_scale > tol_scale) tol_scale = num_scale;
+        if (DBL_MIN > tol_scale) tol_scale = DBL_MIN;
+        double tol = 1e-12 * tol_scale;
+        if (!isfinite(tol)) tol = 0.0;
         if (next_lam <= lam + tol) {
+            converged = 1;
             iter++;
             break;
         }
@@ -819,6 +890,7 @@ static inline int xl_qm_quad_dinkelbach_bb_ex(
     out_res->iters = iter;
     out_res->blocks_opened = opened;
     out_res->blocks_total = (uint64_t)n_blocks * (uint64_t)iter;
+    out_res->converged = converged;
 
     free(row_norms);
     free(smax);
@@ -944,23 +1016,31 @@ static inline int xl_qm_mmr_select(
     return 0;
 }
 
-/* Zero-rebuild k-step fractional quadratic MMR over an existing xl_qm_quad_index_t:
- *   step s picks argmax_t <q_num, k_t> / (sum_{r<s} <hat(k_r), k_t>^2 + c_den) */
-static inline int xl_qm_quad_mmr_topk(
+/* Zero-rebuild k-step fractional quadratic MMR with explicit max_iters:
+ *   step s picks argmax_t <q_num, k_t> / (sum_{r<s} <hat(k_r), k_t>^2 + c_den)
+ * Returns:
+ *    0 on success (all steps converged)
+ *   -1 invalid args / OOM
+ *   -2 c_den < DBL_MIN
+ *   -3 non-finite input or intermediate
+ *   -4 Dinkelbach failed to converge within max_iters */
+static inline int xl_qm_quad_mmr_topk_ex(
     const xl_qm_quad_index_t *idx,
     const float *q_num,
     int k_select,
     double c_den,
     xl_qm_lb_mode_t mode,
+    int max_iters,
     int *out_indices,
     double *out_ratios,
     uint64_t *out_blocks_opened
 ) {
-    if (!idx || !idx->keys || !q_num || !out_indices || k_select < 1 || k_select > idx->n_keys) {
+    if (!idx || !idx->keys || !q_num || !out_indices ||
+        k_select < 1 || k_select > idx->n_keys || max_iters <= 0) {
         return -1;
     }
     if (!isfinite(c_den)) return -3;
-    if (c_den <= 0.0) return -2;
+    if (!(c_den >= DBL_MIN)) return -2;
 
     const int dim = idx->dim;
     size_t sel_elems = 0;
@@ -984,11 +1064,16 @@ static inline int xl_qm_quad_mmr_topk(
         int rc = xl_qm_quad_dinkelbach_bb_ex(
             idx, q_num, 0.0,
             step > 0 ? 1 : 0, step > 0 ? &term : NULL,
-            c_den, mode, 24, excluded, &res);
+            c_den, mode, max_iters, excluded, &res);
         if (rc != 0) {
             free(mat_sel);
             free(excluded);
             return rc;
+        }
+        if (!res.converged) {
+            free(mat_sel);
+            free(excluded);
+            return -4;
         }
         excluded[res.best_idx] = 1u;
         out_indices[step] = res.best_idx;
@@ -1001,6 +1086,11 @@ static inline int xl_qm_quad_mmr_topk(
             double val = (double)picked[dim_idx];
             norm_sq += val * val;
         }
+        if (!isfinite(norm_sq)) {
+            free(mat_sel);
+            free(excluded);
+            return -3;
+        }
         float inv_norm = (float)(1.0 / sqrt(norm_sq + 1e-12));
         for (int dim_idx = 0; dim_idx < dim; ++dim_idx) {
             mat_sel[(size_t)step * (size_t)dim + (size_t)dim_idx] = picked[dim_idx] * inv_norm;
@@ -1011,6 +1101,21 @@ static inline int xl_qm_quad_mmr_topk(
     free(mat_sel);
     free(excluded);
     return 0;
+}
+
+/* Zero-rebuild k-step fractional quadratic MMR (default max_iters = 24). */
+static inline int xl_qm_quad_mmr_topk(
+    const xl_qm_quad_index_t *idx,
+    const float *q_num,
+    int k_select,
+    double c_den,
+    xl_qm_lb_mode_t mode,
+    int *out_indices,
+    double *out_ratios,
+    uint64_t *out_blocks_opened
+) {
+    return xl_qm_quad_mmr_topk_ex(
+        idx, q_num, k_select, c_den, mode, 24, out_indices, out_ratios, out_blocks_opened);
 }
 
 #ifdef __cplusplus

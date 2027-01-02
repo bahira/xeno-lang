@@ -35,6 +35,7 @@ extern "C" {
 #define XL_SE3_MAX_LATENT 64
 #define XL_SE3_OK 0
 #define XL_SE3_EINVAL -1
+#define XL_SE3_MAX_OMEGA_NORM 1e6
 
 typedef struct {
     double rot[9];   /* row-major 3x3 rotation matrix in SO(3) */
@@ -115,14 +116,23 @@ static inline void xl_se3_identity(xl_se3_pose_t *out) {
     out->rot[8] = 1.0;
 }
 
+static inline double xl_se3_det3(const double rot[9]) {
+    return rot[0] * (rot[4] * rot[8] - rot[5] * rot[7]) -
+           rot[1] * (rot[3] * rot[8] - rot[5] * rot[6]) +
+           rot[2] * (rot[3] * rot[7] - rot[4] * rot[6]);
+}
+
 /*
  * Exact FP64 SE(3) exponential map: exp([omega, vel]^).
- * Uses 5-term even Taylor expansions for theta < 0.1 (truncation < 2e-20)
- * and exact Rodrigues + left Jacobian V(omega) for theta >= 0.1.
+ * Rejects ||omega|| > XL_SE3_MAX_OMEGA_NORM (1e6) to prevent catastrophic angle
+ * precision loss in Rodrigues/trig evaluation. Uses 5-term even Taylor expansions
+ * for theta < 0.1 (truncation < 2e-20), unit axis u = omega / theta for
+ * theta >= 0.1, and cancellation-free diagonal sq_val = -(a_j^2 + a_k^2).
  */
 static inline int xl_se3_exp(const xl_se3_twist_t *xi, xl_se3_pose_t *out) {
     double wx, wy, wz, vx, vy, vz;
     double th, th2;
+    double axis[3];
     double coef_a, coef_b, coef_c;
     double skew[9];
     double cross1[3], cross2[3];
@@ -148,12 +158,18 @@ static inline int xl_se3_exp(const xl_se3_twist_t *xi, xl_se3_pose_t *out) {
     vel_in[2] = vz;
 
     th = hypot(hypot(wx, wy), wz);
+    if (!isfinite(th) || th > XL_SE3_MAX_OMEGA_NORM) {
+        return XL_SE3_EINVAL;
+    }
     th2 = th * th;
 
     if (th < 0.1) {
         double th4 = th2 * th2;
         double th6 = th4 * th2;
         double th8 = th4 * th4;
+        axis[0] = wx;
+        axis[1] = wy;
+        axis[2] = wz;
         coef_a = 1.0 - th2 / 6.0 + th4 / 120.0 - th6 / 5040.0 +
                  th8 / 362880.0;
         coef_b = 0.5 - th2 / 24.0 + th4 / 720.0 - th6 / 40320.0 +
@@ -164,35 +180,53 @@ static inline int xl_se3_exp(const xl_se3_twist_t *xi, xl_se3_pose_t *out) {
         double half = 0.5 * th;
         double sh = sin(half);
         double sn = sin(th);
-        coef_a = sn / th;
-        coef_b = (2.0 * sh * sh) / th2;
-        coef_c = (th - sn) / (th2 * th);
+        double inv_th = 1.0 / th;
+        axis[0] = wx * inv_th;
+        axis[1] = wy * inv_th;
+        axis[2] = wz * inv_th;
+        coef_a = sn;
+        coef_b = 2.0 * sh * sh;
+        coef_c = 1.0 - sn * inv_th;
     }
 
     skew[0] = 0.0;
-    skew[1] = -wz;
-    skew[2] = wy;
-    skew[3] = wz;
+    skew[1] = -axis[2];
+    skew[2] = axis[1];
+    skew[3] = axis[2];
     skew[4] = 0.0;
-    skew[5] = -wx;
-    skew[6] = -wy;
-    skew[7] = wx;
+    skew[5] = -axis[0];
+    skew[6] = -axis[1];
+    skew[7] = axis[0];
     skew[8] = 0.0;
 
     for (row = 0; row < 3; ++row) {
         for (col = 0; col < 3; ++col) {
             int idx = row * 3 + col;
             double delta = (row == col) ? 1.0 : 0.0;
-            double sq_val = xi->omega[row] * xi->omega[col] - th2 * delta;
+            double sq_val;
+            if (row == col) {
+                int j1 = (row + 1) % 3;
+                int j2 = (row + 2) % 3;
+                sq_val = -(axis[j1] * axis[j1] + axis[j2] * axis[j2]);
+            } else {
+                sq_val = axis[row] * axis[col];
+            }
             tmp.rot[idx] = delta + coef_a * skew[idx] + coef_b * sq_val;
         }
     }
 
-    xl_se3_cross3(xi->omega, vel_in, cross1);
-    xl_se3_cross3(xi->omega, cross1, cross2);
-    tmp.trans[0] = vx + coef_b * cross1[0] + coef_c * cross2[0];
-    tmp.trans[1] = vy + coef_b * cross1[1] + coef_c * cross2[1];
-    tmp.trans[2] = vz + coef_b * cross1[2] + coef_c * cross2[2];
+    xl_se3_cross3(axis, vel_in, cross1);
+    xl_se3_cross3(axis, cross1, cross2);
+    if (th < 0.1) {
+        tmp.trans[0] = vx + coef_b * cross1[0] + coef_c * cross2[0];
+        tmp.trans[1] = vy + coef_b * cross1[1] + coef_c * cross2[1];
+        tmp.trans[2] = vz + coef_b * cross1[2] + coef_c * cross2[2];
+    } else {
+        double v_coef_b = coef_b / th;
+        tmp.trans[0] = vx + v_coef_b * cross1[0] + coef_c * cross2[0];
+        tmp.trans[1] = vy + v_coef_b * cross1[1] + coef_c * cross2[1];
+        tmp.trans[2] = vz + v_coef_b * cross1[2] + coef_c * cross2[2];
+    }
 
     if (!xl_se3_all_finite(tmp.rot, 9u) || !xl_se3_all_finite(tmp.trans, 3u)) {
         return XL_SE3_EINVAL;
@@ -204,7 +238,8 @@ static inline int xl_se3_exp(const xl_se3_twist_t *xi, xl_se3_pose_t *out) {
 
 /*
  * Exact FP64 SE(3) logarithm map: log(T) -> [omega, vel].
- * Extracts unit quaternion via Shepperd's method (numerically stable near
+ * Validates R in SO(3) (||R^T R - I||_F <= 1e-6 and |det(R) - 1| <= 1e-6),
+ * extracts unit quaternion via Shepperd's method (numerically stable near
  * theta = 0 and theta = pi), then applies V^{-1}(omega) with a 5-term even
  * Taylor expansion for theta < 0.1.
  */
@@ -223,6 +258,28 @@ static inline int xl_se3_log(const xl_se3_pose_t *pose, xl_se3_twist_t *out) {
     if (!xl_se3_all_finite(pose->rot, 9u) ||
         !xl_se3_all_finite(pose->trans, 3u)) {
         return XL_SE3_EINVAL;
+    }
+    {
+        double det_r = xl_se3_det3(pose->rot);
+        double ortho_err = 0.0;
+        double sum_sq = 0.0;
+        int row, col, mid;
+        for (row = 0; row < 3; ++row) {
+            for (col = 0; col < 3; ++col) {
+                double gram = 0.0;
+                double diff;
+                for (mid = 0; mid < 3; ++mid) {
+                    gram += pose->rot[mid * 3 + row] * pose->rot[mid * 3 + col];
+                }
+                diff = gram - ((row == col) ? 1.0 : 0.0);
+                sum_sq += diff * diff;
+            }
+        }
+        ortho_err = sqrt(sum_sq);
+        if (!isfinite(ortho_err) || ortho_err > 1e-6 ||
+            !isfinite(det_r) || fabs(det_r - 1.0) > 1e-6) {
+            return XL_SE3_EINVAL;
+        }
     }
 
     rm = pose->rot;
@@ -505,6 +562,9 @@ static inline int xl_se3_compile_qubo(const xl_se3_plan_cfg_t *cfg,
     }
 
     *const_offset_out = dw * mt * mt;
+    if (!isfinite(*const_offset_out)) {
+        return XL_SE3_EINVAL;
+    }
     return XL_SE3_OK;
 }
 
@@ -661,6 +721,9 @@ static inline int xl_se3_plan_contacts(const xl_se3_plan_cfg_t *cfg,
     out->best_qubo = xl_se3_eval_qubo(out->q_mat, hz, qres.best_mask);
     out->const_offset = const_offset;
     out->best_obj = out->best_qubo + const_offset;
+    if (!isfinite(out->best_qubo) || !isfinite(out->best_obj)) {
+        return XL_SE3_EINVAL;
+    }
     out->best_ising_energy = qres.best_energy;
     out->nodes_visited = qres.nodes_visited;
     out->states_pruned = qres.states_pruned;

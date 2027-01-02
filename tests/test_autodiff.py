@@ -33,7 +33,7 @@ EXPORTS = {
     "tape_init", "ad_leaf", "ad_add", "ad_mul", "ad_matmul", "ad_sum",
     "ad_relu", "ad_softmax", "ad_silu", "ad_spear_silu", "ad_spear_sigmoid",
     "ad_add_row", "ad_scale", "ad_rmsnorm", "ad_cross_entropy",
-    "ad_backward", "ad_value", "ad_grad",
+    "ad_backward", "ad_backward_checked", "ad_value", "ad_grad",
 }
 
 DRIVER = r"""
@@ -81,6 +81,7 @@ _Static_assert(offsetof(ADNode, saved) == 3 * sizeof(size_t) + 2 * sizeof(Tensor
 _Static_assert(offsetof(Tape, nodes) == sizeof(size_t), "Tape.nodes drifted");
 
 /* exported by the compiled libraries */
+bool xl_tensor_softmax(Tensor *out, Tensor *a);
 void xl_tape_init(Tape *t);
 size_t xl_ad_leaf(Tape *t, Tensor *x);
 size_t xl_ad_add(Tape *t, size_t a, size_t b);
@@ -92,12 +93,14 @@ size_t xl_ad_softmax(Tape *t, size_t a);
 size_t xl_ad_silu(Tape *t, size_t a);
 size_t xl_ad_spear_silu(Tape *t, size_t a);
 size_t xl_ad_spear_sigmoid(Tape *t, size_t a);
+size_t xl_ad_cross_entropy(Tape *t, size_t logits, size_t targets);
 void xl_ad_backward(Tape *t);
+bool xl_ad_backward_checked(Tape *t);
 bool xl_ad_value(Tape *t, size_t i, Tensor *out);
 bool xl_ad_grad(Tape *t, size_t i, Tensor *out);
 
 /* ---------------- the forward graphs: loss(leaves) -> scalar node ----------
- * Each returns the loss node index, or (size_t)4294967295u on a tape failure. */
+ * Each returns the loss node index, or SIZE_MAX on a tape failure. */
 typedef size_t (*graph_fn)(Tape *t, const Tensor *leaves);
 
 static size_t g_add(Tape *t, const Tensor *p) {
@@ -188,7 +191,7 @@ static int grad_analytic(graph_fn g, const Tensor *leaves, int nl, Tensor *out) 
     static Tape t;
     xl_tape_init(&t);
     size_t loss = g(&t, leaves);
-    if (loss == (size_t)4294967295u) return 0;
+    if (loss == SIZE_MAX) return 0;
     xl_ad_backward(&t);
     for (int l = 0; l < nl; l++) {
         if (!xl_ad_grad(&t, (size_t)l, &out[l])) return 0;
@@ -213,12 +216,12 @@ static int grad_numeric(graph_fn g, const Tensor *leaves, int nl, Tensor *out, f
             xl_tape_init(&t);
             size_t lp = g(&t, work);
             Tensor vp;
-            if (lp == (size_t)4294967295u || !xl_ad_value(&t, lp, &vp)) return 0;
+            if (lp == SIZE_MAX || !xl_ad_value(&t, lp, &vp)) return 0;
             work[l].data[j] = keep - eps;
             xl_tape_init(&t);
             size_t lm = g(&t, work);
             Tensor vm;
-            if (lm == (size_t)4294967295u || !xl_ad_value(&t, lm, &vm)) return 0;
+            if (lm == SIZE_MAX || !xl_ad_value(&t, lm, &vm)) return 0;
             work[l].data[j] = keep;
             out[l].data[j] = (vp.data[0] - vm.data[0]) / (2.0f * eps);
         }
@@ -310,21 +313,72 @@ int main(void) {
     size_t b = xl_ad_leaf(&t, &y);
     size_t c = xl_ad_leaf(&t, &z);
     /* 2x3 + 2x3 is fine, 2x3 + 3x4 is not */
-    if (xl_ad_add(&t, a, b) == (size_t)4294967295u) { printf("FAIL ad_add rejected 2x3 + 2x3\n"); fails++; }
-    if (xl_ad_add(&t, a, c) != (size_t)4294967295u) { printf("FAIL ad_add accepted 2x3 + 3x4\n"); fails++; }
+    if (xl_ad_add(&t, a, b) == SIZE_MAX) { printf("FAIL ad_add rejected 2x3 + 2x3\n"); fails++; }
+    if (xl_ad_add(&t, a, c) != SIZE_MAX) { printf("FAIL ad_add accepted 2x3 + 3x4\n"); fails++; }
     /* 3x4 * 2x3 is not (4 != 2); 2x3 * 3x4 is */
-    if (xl_ad_matmul(&t, c, a) != (size_t)4294967295u) { printf("FAIL ad_matmul accepted 3x4 * 2x3\n"); fails++; }
-    if (xl_ad_matmul(&t, a, c) == (size_t)4294967295u) { printf("FAIL ad_matmul rejected 2x3 * 3x4\n"); fails++; }
-    if (xl_ad_sum(&t, 99) != (size_t)4294967295u) { printf("FAIL ad_sum accepted an out-of-range node\n"); fails++; }
+    if (xl_ad_matmul(&t, c, a) != SIZE_MAX) { printf("FAIL ad_matmul accepted 3x4 * 2x3\n"); fails++; }
+    if (xl_ad_matmul(&t, a, c) == SIZE_MAX) { printf("FAIL ad_matmul rejected 2x3 * 3x4\n"); fails++; }
+    if (xl_ad_sum(&t, 99) != SIZE_MAX) { printf("FAIL ad_sum accepted an out-of-range node\n"); fails++; }
     Tensor big;
     big.rows = 17; big.cols = 16;
     for (size_t i = 0; i < TCAP; i++) big.data[i] = 1.0f;
-    if (xl_ad_leaf(&t, &big) != (size_t)4294967295u) { printf("FAIL ad_leaf accepted 272 > TCAP\n"); fails++; }
+    if (xl_ad_leaf(&t, &big) != SIZE_MAX) { printf("FAIL ad_leaf accepted 272 > TCAP\n"); fails++; }
+
+    /* IM080: ad_backward_checked on empty, [2,2] root, and [1,1] root */
+    {
+        Tape tb;
+        Tensor m22;
+        init_t(&m22, 2, 2, 0.5f);
+        xl_tape_init(&tb);
+        if (xl_ad_backward_checked(&tb)) { printf("FAIL ad_backward_checked empty returned true\n"); fails++; }
+        size_t n22 = xl_ad_leaf(&tb, &m22);
+        if (xl_ad_backward_checked(&tb)) { printf("FAIL ad_backward_checked [2,2] returned true\n"); fails++; }
+        if (xl_ad_sum(&tb, n22) == SIZE_MAX) { printf("FAIL ad_sum failed\n"); fails++; }
+        if (!xl_ad_backward_checked(&tb)) { printf("FAIL ad_backward_checked [1,1] returned false\n"); fails++; }
+    }
+
+    /* IM080: ad_cross_entropy and tensor_softmax reject NaN, +inf, -inf */
+    {
+        float bad_vals[3] = { NAN, INFINITY, -INFINITY };
+        for (int bi = 0; bi < 3; bi++) {
+            Tape tc;
+            Tensor l_ok, l_bad, t_ok, t_bad, sm_out;
+            init_t(&l_ok, 1, 3, 0.1f);
+            init_t(&t_ok, 1, 3, 0.2f);
+            l_bad = l_ok; l_bad.data[1] = bad_vals[bi];
+            t_bad = t_ok; t_bad.data[2] = bad_vals[bi];
+            memset(&sm_out, 0, sizeof(sm_out));
+            sm_out.rows = 1; sm_out.cols = 1; sm_out.data[0] = 7.0f;
+            if (xl_tensor_softmax(&sm_out, &l_bad) || sm_out.rows != 1 || sm_out.data[0] != 7.0f) {
+                printf("FAIL tensor_softmax accepted non-finite %d\n", bi);
+                fails++;
+            }
+            xl_tape_init(&tc);
+            size_t il = xl_ad_leaf(&tc, &l_ok);
+            size_t ilb = xl_ad_leaf(&tc, &l_bad);
+            size_t it = xl_ad_leaf(&tc, &t_ok);
+            size_t itb = xl_ad_leaf(&tc, &t_bad);
+            size_t saved_n = tc.n;
+            if (xl_ad_cross_entropy(&tc, ilb, it) != SIZE_MAX || tc.n != saved_n) {
+                printf("FAIL ad_cross_entropy accepted non-finite logits %d\n", bi);
+                fails++;
+            }
+            if (xl_ad_cross_entropy(&tc, il, itb) != SIZE_MAX || tc.n != saved_n) {
+                printf("FAIL ad_cross_entropy accepted non-finite targets %d\n", bi);
+                fails++;
+            }
+            if (xl_ad_softmax(&tc, ilb) != SIZE_MAX || tc.n != saved_n) {
+                printf("FAIL ad_softmax accepted non-finite logits %d\n", bi);
+                fails++;
+            }
+        }
+    }
+
     /* fill to ADCAP, then one more must fail */
     int filled = 0;
-    while (t.n < ADCAP) { if (xl_ad_leaf(&t, &x) == (size_t)4294967295u) break; filled++; }
+    while (t.n < ADCAP) { if (xl_ad_leaf(&t, &x) == SIZE_MAX) break; filled++; }
     if (t.n != ADCAP) { printf("FAIL tape stopped at %zu nodes before ADCAP\n", t.n); fails++; }
-    if (xl_ad_leaf(&t, &x) != (size_t)4294967295u) { printf("FAIL ad_leaf accepted a node past ADCAP\n"); fails++; }
+    if (xl_ad_leaf(&t, &x) != SIZE_MAX) { printf("FAIL ad_leaf accepted a node past ADCAP\n"); fails++; }
 
     if (fails) { printf("FAILED %d checks\n", fails); return 1; }
     printf("autodiff: all gradchecks passed\n");
@@ -339,7 +393,7 @@ class TestAutodiff(unittest.TestCase):
         # the manifest covers the whole module graph: tensor's 23 exports plus ours
         names = {m["name"] for m in manifest}
         self.assertLessEqual(EXPORTS, names)
-        self.assertEqual(41, len(names))
+        self.assertEqual(42, len(names))
         with tempfile.TemporaryDirectory() as d:
             c = os.path.join(d, "autodiff.c")
             drv = os.path.join(d, "main.c")

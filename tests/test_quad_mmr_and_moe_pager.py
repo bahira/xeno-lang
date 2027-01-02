@@ -346,6 +346,46 @@ int run_self_test_and_bench(void) {
         float keys_inf[4] = { 1.0f, INFINITY, 0.0f, 1.0f };
         xl_qm_quad_index_t bad_idx;
         if (xl_qm_quad_index_build(&bad_idx, keys_inf, 2, 2, 2) != -3) return 84;
+
+        /* IM018: subnormal c_den=1e-320 rejected (-2); small valid c_den=1e-6 picks best_idx=1 */
+        float keys_im[4] = { 1.0f, 0.0f, 2.0f, 0.0f };
+        float q_im[2] = { 1.0f, 0.0f };
+        xl_qm_quad_index_t idx_im;
+        if (xl_qm_quad_index_build(&idx_im, keys_im, 2, 2, 1) != 0) return 85;
+        if (xl_qm_quad_dinkelbach_bb(&idx_im, q_im, 0.0, 0, NULL, 1e-320, XL_QM_LB_DISK_SVD, 24, &res) != -2) return 86;
+        if (xl_qm_quad_dinkelbach_bb(&idx_im, q_im, 0.0, 0, NULL, 1e-6, XL_QM_LB_DISK_SVD, 24, &res) != 0) return 87;
+        if (res.best_idx != 1 || !isfinite(res.best_ratio) || res.converged != 1) return 88;
+        xl_qm_quad_index_free(&idx_im);
+
+        /* IM076: 1e-13 small-scale with quadratic penalty converges to exact brute-force optimum */
+        float keys_sm[6] = { 1e-13f, 0.0f, 9e-13f, 0.0f, 4e-13f, 3e-13f };
+        float mat_sm[2] = { 1.0f, 0.0f };
+        float q_sm[2] = { 1.0f, 0.0f };
+        xl_qm_quad_term_t term_sm = { 1, mat_sm };
+        xl_qm_quad_index_t idx_sm;
+        if (xl_qm_quad_index_build(&idx_sm, keys_sm, 3, 2, 1) != 0) return 89;
+        int bf_sm = -1;
+        double bf_sm_r = 0.0;
+        brute_quad(keys_sm, 3, 2, q_sm, 0.0, 1, &term_sm, 1.0, NULL, &bf_sm, &bf_sm_r);
+        if (xl_qm_quad_dinkelbach_bb(&idx_sm, q_sm, 0.0, 1, &term_sm, 1.0, XL_QM_LB_DISK_SVD, 24, &res) != 0) return 95;
+        if (res.best_idx != bf_sm || res.converged != 1 || fabs(res.best_ratio - bf_sm_r) > 1e-24) return 96;
+        xl_qm_quad_index_free(&idx_sm);
+
+        /* IM076: non-trivial instance with max_iters=1 reports converged == 0 and mmr_topk_ex returns -4 */
+        float keys_nc[8] = { 10.0f, 0.0f, 1.0f, 0.0f, 0.05f, 0.0f, 20.0f, 0.0f };
+        float mat_nc[2] = { 1.0f, 0.0f };
+        float q_nc[2] = { 1.0f, 0.0f };
+        xl_qm_quad_term_t term_nc = { 1, mat_nc };
+        xl_qm_quad_index_t idx_nc;
+        if (xl_qm_quad_index_build(&idx_nc, keys_nc, 4, 2, 1) != 0) return 97;
+        /* warm_blk picks key 3 (20,0) with ratio 20/401 ~ 0.0499; true opt is key 1 (1,0) ratio 0.5 -> needs >1 iter */
+        if (xl_qm_quad_dinkelbach_bb(&idx_nc, q_nc, 0.0, 1, &term_nc, 1.0, XL_QM_LB_DISK_SVD, 1, &res) != 0) return 98;
+        if (res.converged != 0) return 99;
+        /* Also test xl_qm_quad_mmr_topk_ex max_iters=1 propagation on multi-step selection */
+        int idx_out_nc[2] = { -1, -1 };
+        int rc_nc = xl_qm_quad_mmr_topk_ex(&idx_nc, q_nc, 2, 1.0, XL_QM_LB_DISK_SVD, 1, idx_out_nc, NULL, NULL);
+        if (rc_nc != -4) return 100;
+        xl_qm_quad_index_free(&idx_nc);
     }
 
     xl_qm_quad_index_free(&idx);

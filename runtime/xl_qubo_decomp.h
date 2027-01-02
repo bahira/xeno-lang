@@ -20,7 +20,7 @@ extern "C" {
 #define XL_QUBO_DECOMP_EINVAL (-1)
 #define XL_QUBO_DECOMP_MIN_BLOCK 4
 #define XL_QUBO_DECOMP_MAX_BLOCK 24
-#define XL_QUBO_DECOMP_EDGE_EPS 1e-15
+#define XL_QUBO_DECOMP_EDGE_EPS 0.0
 #define XL_QUBO_DECOMP_ACCEPT_EPS 1e-12
 #define XL_QUBO_DECOMP_LS_RESTARTS 16
 
@@ -531,8 +531,12 @@ static inline int xl_qubo_decomp_solve_ising_impl(
     int block_size,
     int max_sweeps,
     uint64_t max_nodes_per_block,
+    double edge_tol,
     xl_qubo_decomp_result_t *out) {
     if (!h || !mat || !out || n <= 0 || n > XL_QUBO_DECOMP_MAX_N) {
+        return XL_QUBO_DECOMP_EINVAL;
+    }
+    if (!isfinite(edge_tol) || edge_tol < 0.0) {
         return XL_QUBO_DECOMP_EINVAL;
     }
 
@@ -547,8 +551,6 @@ static inline int xl_qubo_decomp_solve_ising_impl(
         }
     }
 
-    /* Threshold equivalent to |J_sym_ij + J_sym_ji| > 1e-15 without overflow. */
-    double sym_edge_thresh = 0.5 * XL_QUBO_DECOMP_EDGE_EPS;
     for (int i = 0; i < n; i++) {
         for (int j = i + 1; j < n; j++) {
             double sym = xl_qubo_decomp_sym_entry(mat, n, half_scale, i, j);
@@ -560,9 +562,13 @@ static inline int xl_qubo_decomp_solve_ising_impl(
 
     memset(out, 0, sizeof(*out));
     uint8_t visited[XL_QUBO_DECOMP_MAX_N];
+    int comp_id[XL_QUBO_DECOMP_MAX_N];
     int queue[XL_QUBO_DECOMP_MAX_N];
     int comp_nodes[XL_QUBO_DECOMP_MAX_N];
     memset(visited, 0, (size_t)n);
+    for (int i = 0; i < n; i++) {
+        comp_id[i] = -1;
+    }
 
     int all_certified = 1;
     int num_components = 0;
@@ -578,6 +584,7 @@ static inline int xl_qubo_decomp_solve_ising_impl(
         int q_tail = 0;
         int comp_len = 0;
         visited[root] = 1u;
+        comp_id[root] = num_components;
         queue[q_tail++] = root;
 
         while (q_head < q_tail) {
@@ -589,8 +596,9 @@ static inline int xl_qubo_decomp_solve_ising_impl(
                 }
                 double sym = xl_qubo_decomp_sym_entry(
                     mat, n, half_scale, u_idx, v_idx);
-                if (fabs(sym) > sym_edge_thresh) {
+                if (fabs(sym) > edge_tol) {
                     visited[v_idx] = 1u;
+                    comp_id[v_idx] = num_components;
                     queue[q_tail++] = v_idx;
                 }
             }
@@ -649,6 +657,21 @@ static inline int xl_qubo_decomp_solve_ising_impl(
         }
     }
 
+    if (edge_tol > 0.0 && all_certified) {
+        for (int i = 0; i < n && all_certified; i++) {
+            for (int j = i + 1; j < n; j++) {
+                if (comp_id[i] != comp_id[j]) {
+                    double sym = xl_qubo_decomp_sym_entry(
+                        mat, n, half_scale, i, j);
+                    if (fabs(sym) > 0.0) {
+                        all_certified = 0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     double full_energy = xl_qubo_decomp_eval_energy_scaled(
         h, mat, n, half_scale, out->best_mask);
     if (!isfinite(full_energy)) {
@@ -664,6 +687,20 @@ static inline int xl_qubo_decomp_solve_ising_impl(
     return XL_QUBO_DECOMP_OK;
 }
 
+static inline int xl_qubo_decomp_solve_ising_tol(
+    const double *h,
+    const double *j_mat,
+    int n,
+    int block_size,
+    int max_sweeps,
+    uint64_t max_nodes_per_block,
+    double edge_tol,
+    xl_qubo_decomp_result_t *out) {
+    return xl_qubo_decomp_solve_ising_impl(
+        h, j_mat, n, 0.5, block_size, max_sweeps, max_nodes_per_block,
+        edge_tol, out);
+}
+
 static inline int xl_qubo_decomp_solve_ising(
     const double *h,
     const double *j_mat,
@@ -673,7 +710,8 @@ static inline int xl_qubo_decomp_solve_ising(
     uint64_t max_nodes_per_block,
     xl_qubo_decomp_result_t *out) {
     return xl_qubo_decomp_solve_ising_impl(
-        h, j_mat, n, 0.5, block_size, max_sweeps, max_nodes_per_block, out);
+        h, j_mat, n, 0.5, block_size, max_sweeps, max_nodes_per_block,
+        XL_QUBO_DECOMP_EDGE_EPS, out);
 }
 
 /* Exact QUBO-to-Ising reduction matching xl_qubo_bnb.h verbatim:
@@ -681,14 +719,18 @@ static inline int xl_qubo_decomp_solve_ising(
  *   J_ij = 0.25 * Q_ij + 0.25 * Q_ji  (i != j)
  *   h_i  = -0.5 * Q_ii - sum_{j != i} J_ij
  * Minimizes x^T Q x = sum_i Q_ii x_i + sum_{i<j} (Q_ij + Q_ji) x_i x_j. */
-static inline int xl_qubo_decomp_solve_qubo(
+static inline int xl_qubo_decomp_solve_qubo_tol(
     const double *q_mat,
     int n,
     int block_size,
     int max_sweeps,
     uint64_t max_nodes_per_block,
+    double edge_tol,
     xl_qubo_decomp_result_t *out) {
     if (!q_mat || !out || n <= 0 || n > XL_QUBO_DECOMP_MAX_N) {
+        return XL_QUBO_DECOMP_EINVAL;
+    }
+    if (!isfinite(edge_tol) || edge_tol < 0.0) {
         return XL_QUBO_DECOMP_EINVAL;
     }
 
@@ -722,7 +764,7 @@ static inline int xl_qubo_decomp_solve_qubo(
 
     int rc = xl_qubo_decomp_solve_ising_impl(
         h_vec, q_mat, n, 0.25, block_size, max_sweeps,
-        max_nodes_per_block, out);
+        max_nodes_per_block, edge_tol, out);
     if (rc != XL_QUBO_DECOMP_OK) {
         return rc;
     }
@@ -744,6 +786,18 @@ static inline int xl_qubo_decomp_solve_qubo(
     }
     out->best_qubo = qubo_val;
     return XL_QUBO_DECOMP_OK;
+}
+
+static inline int xl_qubo_decomp_solve_qubo(
+    const double *q_mat,
+    int n,
+    int block_size,
+    int max_sweeps,
+    uint64_t max_nodes_per_block,
+    xl_qubo_decomp_result_t *out) {
+    return xl_qubo_decomp_solve_qubo_tol(
+        q_mat, n, block_size, max_sweeps, max_nodes_per_block,
+        XL_QUBO_DECOMP_EDGE_EPS, out);
 }
 
 #ifdef __cplusplus

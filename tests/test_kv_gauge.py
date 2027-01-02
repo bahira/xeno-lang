@@ -276,6 +276,72 @@ static int test_xgv1_hostile(void) {
     if (xl_kvg_xgv1_serialize(&ov_tbl, &buf, &blen) == 0) return 1;
     ov_rec.n_kv = XL_KVG_XGV1_MAX_DIM + 1u;
     if (xl_kvg_xgv1_serialize(&ov_tbl, &buf, &blen) == 0) return 1;
+
+    /* IM079: flags == 0 with n_records > 0 must be rejected in serialize & deserialize */
+    XlKvgXgv1Record empty_f_rec = {0, 2u, 64u, NULL, NULL};
+    XlKvgXgv1Table empty_f_tbl = {1u, 0u, &empty_f_rec};
+    if (xl_kvg_xgv1_serialize(&empty_f_tbl, &buf, &blen) >= 0) return 1;
+    {
+        uint8_t raw[XL_KVG_XGV1_HDR_SZ + XL_KVG_XGV1_REC_HDR];
+        memset(raw, 0, sizeof(raw));
+        xl_kvg_wr_u32_le(raw + 0u, XL_KVG_XGV1_MAGIC);
+        xl_kvg_wr_u32_le(raw + 4u, XL_KVG_XGV1_VERSION);
+        xl_kvg_wr_u32_le(raw + 8u, 1u);
+        xl_kvg_wr_u32_le(raw + 12u, 0u);
+        xl_kvg_wr_u32_le(raw + 16u, XL_KVG_XGV1_REC_HDR);
+        xl_kvg_wr_u32_le(raw + XL_KVG_XGV1_HDR_SZ + 0u, 0u);
+        xl_kvg_wr_u32_le(raw + XL_KVG_XGV1_HDR_SZ + 4u, 2u);
+        xl_kvg_wr_u32_le(raw + XL_KVG_XGV1_HDR_SZ + 8u, 64u);
+        xl_kvg_wr_u32_le(raw + 20u, xl_kvg_crc32c(0u, raw + XL_KVG_XGV1_HDR_SZ, XL_KVG_XGV1_REC_HDR));
+        if (xl_kvg_xgv1_deserialize(raw, sizeof(raw), &parsed) >= 0) return 1;
+    }
+
+    /* IM079: duplicate layer_id must be rejected in serialize & deserialize */
+    XlKvgXgv1Record dup_recs[2] = {
+        {7, 2u, 64u, mk, mv},
+        {7, 2u, 64u, mk, mv}
+    };
+    XlKvgXgv1Table dup_tbl = {2u, XL_KVG_XGV1_FLAG_K | XL_KVG_XGV1_FLAG_V, dup_recs};
+    if (xl_kvg_xgv1_serialize(&dup_tbl, &buf, &blen) >= 0) return 1;
+    {
+        XlKvgXgv1Record ok_recs[2] = {
+            {7, 2u, 64u, mk, mv},
+            {8, 2u, 64u, mk, mv}
+        };
+        XlKvgXgv1Table ok_tbl = {2u, XL_KVG_XGV1_FLAG_K | XL_KVG_XGV1_FLAG_V, ok_recs};
+        if (xl_kvg_xgv1_serialize(&ok_tbl, &buf, &blen) != 0) return 1;
+        /* Patch second record layer_id to 7 and recompute payload CRC32C */
+        const size_t rec1_off = XL_KVG_XGV1_HDR_SZ + XL_KVG_XGV1_REC_HDR + 2u * sizeof(mk);
+        xl_kvg_wr_u32_le(buf + rec1_off, 7u);
+        xl_kvg_wr_u32_le(buf + 20u, xl_kvg_crc32c(0u, buf + XL_KVG_XGV1_HDR_SZ, blen - XL_KVG_XGV1_HDR_SZ));
+        if (xl_kvg_xgv1_deserialize(buf, blen, &parsed) >= 0) return 1;
+        free(buf);
+    }
+
+    /* IM079: Q3 large-scale (> 65504) preserves relative ratios instead of flattening */
+    {
+        float hi[64], hi_out[64];
+        uint8_t hi_q3[XL_KVG_Q3_BLK_BYTES];
+        for (int idx = 0; idx < 64; ++idx) {
+            hi[idx] = (idx < 32) ? 1e5f : 2e5f;
+        }
+        xl_kvg_q3_pack_block_f32(hi, hi_q3);
+        xl_kvg_q3_unpack_block_f32(hi_q3, hi_out);
+        if (!(hi_out[32] > hi_out[0] * 1.1f)) return 1;
+        for (int idx = 0; idx < 64; ++idx) {
+            if (!isfinite(hi_out[idx])) return 1;
+        }
+        /* Tiny 1e-23f block produces distinct 3-bit codes (no sum_sq underflow) */
+        float tiny[64];
+        uint8_t tiny_q3[XL_KVG_Q3_BLK_BYTES];
+        for (int idx = 0; idx < 64; ++idx) {
+            tiny[idx] = (idx < 32) ? -1e-23f : 2e-23f;
+        }
+        xl_kvg_q3_pack_block_f32(tiny, tiny_q3);
+        const uint32_t c0 = (uint32_t)(tiny_q3[2] & 3u) | (((uint32_t)(tiny_q3[18] & 1u)) << 2);
+        const uint32_t c32 = (uint32_t)(tiny_q3[10] & 3u) | (((uint32_t)(tiny_q3[22] & 1u)) << 2);
+        if (!(c32 > c0)) return 1;
+    }
     return 0;
 }
 

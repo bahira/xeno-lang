@@ -22,7 +22,11 @@
 import tensor
 
 const ADCAP: usize = 64          // tape nodes (fixed capacity)
-const ADNONE: usize = 4294967295  // "no node": a failed push, never a valid index
+
+// "no node" sentinel: SIZE_MAX on both 32-bit (WASM32) and 64-bit targets.
+fn ad_none() -> usize {
+  return usize(0) - usize(1)
+}
 
 const OP_LEAF: u32 = 0
 const OP_ADD: u32 = 1
@@ -62,10 +66,10 @@ fn tape_init(t: &Tape) -> void {
 }
 
 // Append a node for `op` over parents a, b with an out shape of rows x cols.
-// Fails (ADNONE) when the tape is full or the shape does not fit a Tensor.
+// Fails (ad_none()) when the tape is full or the shape does not fit a Tensor.
 fn tape_push(t: &Tape, op: u32, a: usize, b: usize, rows: usize, cols: usize) -> usize {
-  if t.n >= ADCAP { return ADNONE }
-  if (rows > 0 && cols > TCAP / rows) { return ADNONE }
+  if t.n >= ADCAP { return ad_none() }
+  if (rows > 0 && cols > TCAP / rows) { return ad_none() }
   let i: usize = t.n
   t.nodes[i].op = op
   t.nodes[i].a = a
@@ -88,28 +92,28 @@ fn tape_push(t: &Tape, op: u32, a: usize, b: usize, rows: usize, cols: usize) ->
 
 @export
 fn ad_leaf(t: &Tape, x: &Tensor) -> usize {
-  let i: usize = tape_push(t, OP_LEAF, ADNONE, ADNONE, x.rows, x.cols)
-  if i == ADNONE { return ADNONE }
+  let i: usize = tape_push(t, OP_LEAF, ad_none(), ad_none(), x.rows, x.cols)
+  if i == ad_none() { return ad_none() }
   for j in 0..(x.rows * x.cols) { t.nodes[i].val.data[j] = x.data[j] }
   return i
 }
 
 @export
 fn ad_add(t: &Tape, a: usize, b: usize) -> usize {
-  if a >= t.n || b >= t.n { return ADNONE }
-  if !tensor_same(&t.nodes[a].val, &t.nodes[b].val) { return ADNONE }
+  if a >= t.n || b >= t.n { return ad_none() }
+  if !tensor_same(&t.nodes[a].val, &t.nodes[b].val) { return ad_none() }
   let i: usize = tape_push(t, OP_ADD, a, b, t.nodes[a].val.rows, t.nodes[a].val.cols)
-  if i == ADNONE { return ADNONE }
+  if i == ad_none() { return ad_none() }
   tensor_add(&t.nodes[i].val, &t.nodes[a].val, &t.nodes[b].val)
   return i
 }
 
 @export
 fn ad_mul(t: &Tape, a: usize, b: usize) -> usize {
-  if a >= t.n || b >= t.n { return ADNONE }
-  if !tensor_same(&t.nodes[a].val, &t.nodes[b].val) { return ADNONE }
+  if a >= t.n || b >= t.n { return ad_none() }
+  if !tensor_same(&t.nodes[a].val, &t.nodes[b].val) { return ad_none() }
   let i: usize = tape_push(t, OP_MUL, a, b, t.nodes[a].val.rows, t.nodes[a].val.cols)
-  if i == ADNONE { return ADNONE }
+  if i == ad_none() { return ad_none() }
   tensor_mul(&t.nodes[i].val, &t.nodes[a].val, &t.nodes[b].val)
   return i
 }
@@ -117,10 +121,10 @@ fn ad_mul(t: &Tape, a: usize, b: usize) -> usize {
 // out[M][N] = a[M][K] * b[K][N]
 @export
 fn ad_matmul(t: &Tape, a: usize, b: usize) -> usize {
-  if a >= t.n || b >= t.n { return ADNONE }
-  if t.nodes[a].val.cols != t.nodes[b].val.rows { return ADNONE }
+  if a >= t.n || b >= t.n { return ad_none() }
+  if t.nodes[a].val.cols != t.nodes[b].val.rows { return ad_none() }
   let i: usize = tape_push(t, OP_MATMUL, a, b, t.nodes[a].val.rows, t.nodes[b].val.cols)
-  if i == ADNONE { return ADNONE }
+  if i == ad_none() { return ad_none() }
   tensor_matmul(&t.nodes[i].val, &t.nodes[a].val, &t.nodes[b].val)
   return i
 }
@@ -128,18 +132,18 @@ fn ad_matmul(t: &Tape, a: usize, b: usize) -> usize {
 // Sum a whole tensor to a 1 x 1 node.
 @export
 fn ad_sum(t: &Tape, a: usize) -> usize {
-  if a >= t.n { return ADNONE }
-  let i: usize = tape_push(t, OP_SUM, a, ADNONE, 1, 1)
-  if i == ADNONE { return ADNONE }
+  if a >= t.n { return ad_none() }
+  let i: usize = tape_push(t, OP_SUM, a, ad_none(), 1, 1)
+  if i == ad_none() { return ad_none() }
   t.nodes[i].val.data[0] = tensor_sum(&t.nodes[a].val)
   return i
 }
 
 @export
 fn ad_relu(t: &Tape, a: usize) -> usize {
-  if a >= t.n { return ADNONE }
-  let i: usize = tape_push(t, OP_RELU, a, ADNONE, t.nodes[a].val.rows, t.nodes[a].val.cols)
-  if i == ADNONE { return ADNONE }
+  if a >= t.n { return ad_none() }
+  let i: usize = tape_push(t, OP_RELU, a, ad_none(), t.nodes[a].val.rows, t.nodes[a].val.cols)
+  if i == ad_none() { return ad_none() }
   tensor_relu(&t.nodes[i].val, &t.nodes[a].val)
   return i
 }
@@ -147,15 +151,15 @@ fn ad_relu(t: &Tape, a: usize) -> usize {
 // Softmax per row. The output is saved: dS = S * (dY - sum(dY * S)).
 @export
 fn ad_softmax(t: &Tape, a: usize) -> usize {
-  if a >= t.n { return ADNONE }
+  if a >= t.n { return ad_none() }
   let rows: usize = t.nodes[a].val.rows
   let cols: usize = t.nodes[a].val.cols
-  if rows == 0 || cols == 0 { return ADNONE }
-  let i: usize = tape_push(t, OP_SOFTMAX, a, ADNONE, rows, cols)
-  if i == ADNONE { return ADNONE }
+  if rows == 0 || cols == 0 { return ad_none() }
+  let i: usize = tape_push(t, OP_SOFTMAX, a, ad_none(), rows, cols)
+  if i == ad_none() { return ad_none() }
   if !tensor_softmax(&t.nodes[i].val, &t.nodes[a].val) {
     t.n -= 1
-    return ADNONE
+    return ad_none()
   }
   t.nodes[i].saved.rows = t.nodes[i].val.rows
   t.nodes[i].saved.cols = t.nodes[i].val.cols
@@ -167,9 +171,9 @@ fn ad_softmax(t: &Tape, a: usize) -> usize {
 
 @export
 fn ad_silu(t: &Tape, a: usize) -> usize {
-  if a >= t.n { return ADNONE }
-  let i: usize = tape_push(t, OP_SILU, a, ADNONE, t.nodes[a].val.rows, t.nodes[a].val.cols)
-  if i == ADNONE { return ADNONE }
+  if a >= t.n { return ad_none() }
+  let i: usize = tape_push(t, OP_SILU, a, ad_none(), t.nodes[a].val.rows, t.nodes[a].val.cols)
+  if i == ad_none() { return ad_none() }
   let n: usize = t.nodes[a].val.rows * t.nodes[a].val.cols
   for j in 0..n { t.nodes[i].val.data[j] = silu_fast(t.nodes[a].val.data[j]) }
   return i
@@ -178,9 +182,9 @@ fn ad_silu(t: &Tape, a: usize) -> usize {
 // SPEAR algebraic fast-slots for zero-transcendental forward + backward passes
 @export
 fn ad_spear_silu(t: &Tape, a: usize) -> usize {
-  if a >= t.n { return ADNONE }
-  let i: usize = tape_push(t, OP_SPEAR_SILU, a, ADNONE, t.nodes[a].val.rows, t.nodes[a].val.cols)
-  if i == ADNONE { return ADNONE }
+  if a >= t.n { return ad_none() }
+  let i: usize = tape_push(t, OP_SPEAR_SILU, a, ad_none(), t.nodes[a].val.rows, t.nodes[a].val.cols)
+  if i == ad_none() { return ad_none() }
   let n: usize = t.nodes[a].val.rows * t.nodes[a].val.cols
   for j in 0..n { t.nodes[i].val.data[j] = spear_fast_silu(t.nodes[a].val.data[j]) }
   return i
@@ -188,9 +192,9 @@ fn ad_spear_silu(t: &Tape, a: usize) -> usize {
 
 @export
 fn ad_spear_sigmoid(t: &Tape, a: usize) -> usize {
-  if a >= t.n { return ADNONE }
-  let i: usize = tape_push(t, OP_SPEAR_SIGMOID, a, ADNONE, t.nodes[a].val.rows, t.nodes[a].val.cols)
-  if i == ADNONE { return ADNONE }
+  if a >= t.n { return ad_none() }
+  let i: usize = tape_push(t, OP_SPEAR_SIGMOID, a, ad_none(), t.nodes[a].val.rows, t.nodes[a].val.cols)
+  if i == ad_none() { return ad_none() }
   let n: usize = t.nodes[a].val.rows * t.nodes[a].val.cols
   for j in 0..n { t.nodes[i].val.data[j] = spear_fast_sigmoid(t.nodes[a].val.data[j]) }
   return i
@@ -199,13 +203,13 @@ fn ad_spear_sigmoid(t: &Tape, a: usize) -> usize {
 // Row broadcast add: out[M, N] = a[M, N] + b[1, N].
 @export
 fn ad_add_row(t: &Tape, a: usize, b: usize) -> usize {
-  if a >= t.n || b >= t.n { return ADNONE }
+  if a >= t.n || b >= t.n { return ad_none() }
   let M: usize = t.nodes[a].val.rows
   let N: usize = t.nodes[a].val.cols
-  if M == 0 || N == 0 { return ADNONE }
-  if t.nodes[b].val.rows != 1 || t.nodes[b].val.cols != N { return ADNONE }
+  if M == 0 || N == 0 { return ad_none() }
+  if t.nodes[b].val.rows != 1 || t.nodes[b].val.cols != N { return ad_none() }
   let i: usize = tape_push(t, OP_ADD_ROW, a, b, M, N)
-  if i == ADNONE { return ADNONE }
+  if i == ad_none() { return ad_none() }
   for r in 0..M {
     let base: usize = r * N
     for c in 0..N {
@@ -218,14 +222,14 @@ fn ad_add_row(t: &Tape, a: usize, b: usize) -> usize {
 // Scalar multiplication: out = a * s (scale stored in saved.data[0]).
 @export
 fn ad_scale(t: &Tape, a: usize, s: f32) -> usize {
-  if a >= t.n { return ADNONE }
+  if a >= t.n { return ad_none() }
   let rows: usize = t.nodes[a].val.rows
   let cols: usize = t.nodes[a].val.cols
-  let i: usize = tape_push(t, OP_SCALE, a, ADNONE, rows, cols)
-  if i == ADNONE { return ADNONE }
+  let i: usize = tape_push(t, OP_SCALE, a, ad_none(), rows, cols)
+  if i == ad_none() { return ad_none() }
   if !tensor_scale(&t.nodes[i].val, &t.nodes[a].val, s) {
     t.n -= 1
-    return ADNONE
+    return ad_none()
   }
   t.nodes[i].saved.rows = 1
   t.nodes[i].saved.cols = 1
@@ -236,15 +240,15 @@ fn ad_scale(t: &Tape, a: usize, s: f32) -> usize {
 // Row-wise RMSNorm: x[M, N], w[1, N], eps > 0 finite. inv_rms[r] saved in saved.data[r].
 @export
 fn ad_rmsnorm(t: &Tape, x: usize, w: usize, eps: f32) -> usize {
-  if x >= t.n || w >= t.n { return ADNONE }
+  if x >= t.n || w >= t.n { return ad_none() }
   let M: usize = t.nodes[x].val.rows
   let N: usize = t.nodes[x].val.cols
-  if M == 0 || N == 0 { return ADNONE }
-  if t.nodes[w].val.rows != 1 || t.nodes[w].val.cols != N { return ADNONE }
+  if M == 0 || N == 0 { return ad_none() }
+  if t.nodes[w].val.rows != 1 || t.nodes[w].val.cols != N { return ad_none() }
   let eps_u: u32 = bits_f32(eps)
-  if !(eps > 0.0) || (eps_u & 0x7F800000) == 0x7F800000 { return ADNONE }
+  if !(eps > 0.0) || (eps_u & 0x7F800000) == 0x7F800000 { return ad_none() }
   let i: usize = tape_push(t, OP_RMSNORM, x, w, M, N)
-  if i == ADNONE { return ADNONE }
+  if i == ad_none() { return ad_none() }
   t.nodes[i].saved.rows = M
   t.nodes[i].saved.cols = 1
   for r in 0..M {
@@ -267,13 +271,21 @@ fn ad_rmsnorm(t: &Tape, x: usize, w: usize, eps: f32) -> usize {
 //   logits[M, V], targets[M, V] -> scalar [1, 1]. Softmax p stored in saved.data.
 @export
 fn ad_cross_entropy(t: &Tape, logits: usize, targets: usize) -> usize {
-  if logits >= t.n || targets >= t.n { return ADNONE }
-  if !tensor_same(&t.nodes[logits].val, &t.nodes[targets].val) { return ADNONE }
+  if logits >= t.n || targets >= t.n { return ad_none() }
+  if !tensor_same(&t.nodes[logits].val, &t.nodes[targets].val) { return ad_none() }
   let M: usize = t.nodes[logits].val.rows
   let V: usize = t.nodes[logits].val.cols
-  if M == 0 || V == 0 { return ADNONE }
+  if M == 0 || V == 0 { return ad_none() }
+  let n_elem: usize = M * V
+  for k in 0..n_elem {
+    let zb: u32 = bits_f32(t.nodes[logits].val.data[k])
+    let tb: u32 = bits_f32(t.nodes[targets].val.data[k])
+    if (zb & 0x7F800000) == 0x7F800000 || (tb & 0x7F800000) == 0x7F800000 {
+      return ad_none()
+    }
+  }
   let i: usize = tape_push(t, OP_CROSS_ENTROPY, logits, targets, 1, 1)
-  if i == ADNONE { return ADNONE }
+  if i == ad_none() { return ad_none() }
   t.nodes[i].saved.rows = M
   t.nodes[i].saved.cols = V
   let total: f64 = 0.0
@@ -300,7 +312,12 @@ fn ad_cross_entropy(t: &Tape, logits: usize, targets: usize) -> usize {
       total += f64(t.nodes[targets].val.data[base + c]) * neg_log_p
     }
   }
-  t.nodes[i].val.data[0] = f32(total / f64(M))
+  let loss_f32: f32 = f32(total / f64(M))
+  if (bits_f32(loss_f32) & 0x7F800000) == 0x7F800000 {
+    t.n -= 1
+    return ad_none()
+  }
+  t.nodes[i].val.data[0] = loss_f32
   return i
 }
 
@@ -472,8 +489,8 @@ fn ad_backward_node(t: &Tape, i: usize) -> void {
 // The last node must be the scalar loss. All adjoints are zeroed first, so the
 // call is repeatable on the same tape.
 @export
-fn ad_backward(t: &Tape) -> void {
-  if t.n == 0 { return }
+fn ad_backward_checked(t: &Tape) -> bool {
+  if t.n == 0 { return false }
   for q in 0..t.n {
     for j in 0..(t.nodes[q].adj.rows * t.nodes[q].adj.cols) {
       t.nodes[q].adj.data[j] = 0.0
@@ -482,7 +499,7 @@ fn ad_backward(t: &Tape) -> void {
   let last: usize = t.n - 1
   if t.nodes[last].val.rows != 1 || t.nodes[last].val.cols != 1 ||
      t.nodes[last].adj.rows != 1 || t.nodes[last].adj.cols != 1 {
-    return
+    return false
   }
   t.nodes[last].adj.data[0] = 1.0
   let i: usize = t.n
@@ -490,6 +507,14 @@ fn ad_backward(t: &Tape) -> void {
     i -= 1
     ad_backward_node(t, i)
   }
+  return true
+}
+
+@export
+fn ad_backward(t: &Tape) -> void {
+  let ok: bool = ad_backward_checked(t)
+  if ok { return }
+  return
 }
 
 // ------------------------------------------------------------------ queries
