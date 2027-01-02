@@ -52,17 +52,34 @@ def _edwards_add(
     return ((e * f) % _Q, (g * h) % _Q, (f * g) % _Q, (e * h) % _Q)
 
 
+def _cselect_point(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+    bit: int,
+) -> tuple[int, int, int, int]:
+    """Branchless point select: returns `a` when bit == 0, `b` when bit == 1."""
+    mask = -bit
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    return (
+        ((x1 ^ x2) & mask) ^ x1,
+        ((y1 ^ y2) & mask) ^ y1,
+        ((z1 ^ z2) & mask) ^ z1,
+        ((t1 ^ t2) & mask) ^ t1,
+    )
+
+
 def _scalarmult(
     p: tuple[int, int, int, int], e: int
 ) -> tuple[int, int, int, int]:
     res = _NEUTRAL_EXT
     cur = p
     k = e
-    while k > 0:
-        if k & 1:
-            res = _edwards_add(res, cur)
+    rounds = max(256, k.bit_length())
+    for i in range(rounds):
+        added = _edwards_add(res, cur)
+        res = _cselect_point(res, added, (k >> i) & 1)
         cur = _edwards_add(cur, cur)
-        k >>= 1
     return res
 
 

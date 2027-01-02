@@ -28,7 +28,10 @@ __all__ = [
     "optimize_vertical",
     "score_verifiable_edge",
     "plan_se3_receipt",
+    "receipt_sha256",
     "verify_receipt",
+    "verify_receipt_chain",
+    "compile_linear_inequality_qubo",
 ]
 
 _VERTICAL_SCHEMA = "xl.mind.vertical.receipt.v1"
@@ -58,6 +61,13 @@ def _sha256_hex(obj: Any) -> str:
     return hashlib.sha256(_canonical_json_bytes(obj)).hexdigest()
 
 
+def receipt_sha256(receipt: dict[str, Any]) -> str:
+    """Return lowercase SHA-256 hex digest of the canonical JSON of a full receipt dict."""
+    if not isinstance(receipt, dict):
+        raise ValueError("receipt must be a dict")
+    return _sha256_hex(receipt)
+
+
 def _is_hex_string(val: Any, expected_len: int) -> bool:
     return (
         isinstance(val, str)
@@ -83,6 +93,28 @@ def _sign_digest_hex(digest_hex: str, sign_seed_hex: str) -> dict[str, str]:
         "alg": "ed25519",
         "public_key_hex": pub.hex(),
         "signature_hex": sig.hex(),
+    }
+
+
+def _build_chain_field(
+    prev_receipt_sha256: str | None,
+    chain_index: int | None,
+) -> dict[str, Any] | None:
+    if prev_receipt_sha256 is None and chain_index is None:
+        return None
+    idx = 0 if chain_index is None else _require_int(chain_index, "chain_index")
+    if idx < 0:
+        raise ValueError(f"chain_index must be >= 0, got {idx}")
+    prev_hex: str | None = None
+    if prev_receipt_sha256 is not None:
+        if not _is_hex_string(prev_receipt_sha256, 64):
+            raise ValueError(
+                "prev_receipt_sha256 must be 64 hexadecimal characters or None"
+            )
+        prev_hex = prev_receipt_sha256.lower()
+    return {
+        "index": idx,
+        "prev_receipt_sha256": prev_hex,
     }
 
 
@@ -287,6 +319,80 @@ def _bounded_slack_weights(cap: int) -> list[int]:
     return weights
 
 
+def compile_linear_inequality_qubo(
+    coeffs: Sequence[int],
+    rhs: int,
+    penalty: float = 10.0,
+) -> dict[str, Any]:
+    """Compile `sum_i coeffs[i] * x_i <= rhs` (`x_i in {0, 1}`) into a symmetric QUBO penalty.
+
+    Returns `Q` and `const_offset` satisfying, for `z = [x..., s...]`:
+      `z^T Q z + const_offset == penalty * (sum_i coeffs[i] * x_i + sum_j w_j * s_j - rhs)^2`
+    with minimal binary slack weights over `[0, rhs - sum(a_i for a_i < 0)]`, or a zero
+    matrix with `n_slack = 0` when trivially satisfied. Raises `ValueError` if infeasible.
+    """
+    if isinstance(coeffs, (str, bytes, bytearray)) or not isinstance(coeffs, Sequence):
+        raise ValueError("coeffs must be a sequence of integers")
+    a = [_require_int(c, f"coeffs[{i}]") for i, c in enumerate(coeffs)]
+    b = _require_int(rhs, "rhs")
+    pen = _require_real(penalty, "penalty")
+    if pen <= 0.0:
+        raise ValueError(f"penalty must be > 0, got {pen}")
+
+    n_decision = len(a)
+    sum_neg = sum(c for c in a if c < 0)
+    sum_pos = sum(c for c in a if c > 0)
+    slack_max = b - sum_neg
+    if slack_max < 0:
+        raise ValueError(
+            f"Linear inequality is infeasible: min possible LHS ({sum_neg}) > rhs ({b})"
+        )
+
+    if sum_pos <= b:
+        return {
+            "Q": [[0.0] * n_decision for _ in range(n_decision)],
+            "const_offset": 0.0,
+            "n_decision": n_decision,
+            "n_slack": 0,
+            "slack_weights": [],
+            "slack_max": slack_max,
+        }
+
+    slack_weights = _bounded_slack_weights(slack_max)
+    n_slack = len(slack_weights)
+    all_coeffs = a + slack_weights
+    n_total = n_decision + n_slack
+    q_mat = [[0.0] * n_total for _ in range(n_total)]
+
+    for u, cu in enumerate(all_coeffs):
+        diag = pen * float(cu * cu - 2 * b * cu)
+        if not math.isfinite(diag):
+            raise ValueError("Non-finite QUBO diagonal entry produced")
+        q_mat[u][u] = 0.0 if diag == 0.0 else diag
+        for v in range(u + 1, n_total):
+            off = pen * float(cu * all_coeffs[v])
+            if not math.isfinite(off):
+                raise ValueError("Non-finite QUBO off-diagonal entry produced")
+            val = 0.0 if off == 0.0 else off
+            q_mat[u][v] = val
+            q_mat[v][u] = val
+
+    const_offset = pen * float(b * b)
+    if not math.isfinite(const_offset):
+        raise ValueError("Non-finite QUBO const_offset produced")
+    if const_offset == 0.0:
+        const_offset = 0.0
+
+    return {
+        "Q": q_mat,
+        "const_offset": const_offset,
+        "n_decision": n_decision,
+        "n_slack": n_slack,
+        "slack_weights": slack_weights,
+        "slack_max": slack_max,
+    }
+
+
 def _eval_objective_and_audit(
     bits: Sequence[int],
     ids: Sequence[str],
@@ -447,6 +553,7 @@ def _solve_vertical(
     sectors: list[str | None] | None = None,
     max_per_sector: int | None = None,
     sector_slack_groups: list[tuple[list[int], int, list[int]]] | None = None,
+    chain: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     n = len(ids)
     groups = sector_slack_groups or []
@@ -603,6 +710,8 @@ def _solve_vertical(
         },
         "certified": certified,
     }
+    if chain is not None:
+        payload["chain"] = chain
 
     decision_sha256 = _sha256_hex(payload)
     receipt = dict(payload)
@@ -631,8 +740,11 @@ def optimize_portfolio(
     block_size: int = 20,
     max_sweeps: int = 6,
     sign_seed_hex: str | None = None,
+    prev_receipt_sha256: str | None = None,
+    chain_index: int | None = None,
 ) -> dict[str, Any]:
     """Optimize discrete asset selection via exact/decomposed QUBO with audit receipt."""
+    chain = _build_chain_field(prev_receipt_sha256, chain_index)
     ids, values, sectors, id_to_idx, canon_items = _validate_items(
         assets, value_field="expected_return", item_label="assets", allow_sector=True
     )
@@ -705,6 +817,7 @@ def optimize_portfolio(
         sectors=sectors,
         max_per_sector=eff_mps,
         sector_slack_groups=sector_slack_groups,
+        chain=chain,
     )
 
 
@@ -720,8 +833,11 @@ def optimize_placement(
     block_size: int = 20,
     max_sweeps: int = 6,
     sign_seed_hex: str | None = None,
+    prev_receipt_sha256: str | None = None,
+    chain_index: int | None = None,
 ) -> dict[str, Any]:
     """Optimize discrete job placement under anti-affinity and pairwise cost."""
+    chain = _build_chain_field(prev_receipt_sha256, chain_index)
     ids, values, _, id_to_idx, canon_items = _validate_items(
         jobs, value_field="priority", item_label="jobs", allow_sector=False
     )
@@ -764,6 +880,7 @@ def optimize_placement(
         max_sweeps=ms,
         sign_seed_hex=sign_seed_hex,
         input_payload=input_payload,
+        chain=chain,
     )
 
 
@@ -780,8 +897,11 @@ def optimize_scheduling(
     block_size: int = 20,
     max_sweeps: int = 6,
     sign_seed_hex: str | None = None,
+    prev_receipt_sha256: str | None = None,
+    chain_index: int | None = None,
 ) -> dict[str, Any]:
     """Optimize discrete shift scheduling under conflicts and pairwise fatigue."""
+    chain = _build_chain_field(prev_receipt_sha256, chain_index)
     ids, values, _, id_to_idx, canon_items = _validate_items(
         shifts, value_field="coverage_score", item_label="shifts", allow_sector=False
     )
@@ -825,6 +945,7 @@ def optimize_scheduling(
         max_sweeps=ms,
         sign_seed_hex=sign_seed_hex,
         input_payload=input_payload,
+        chain=chain,
     )
 
 
@@ -861,10 +982,13 @@ def score_verifiable_edge(
     wasm_path: str | Path | None = None,
     tamper: str = "none",
     sign_seed_hex: str | None = None,
+    prev_receipt_sha256: str | None = None,
+    chain_index: int | None = None,
 ) -> dict[str, Any]:
     """Wrap `pot_verify_wasm` into a canonical digest-anchored score receipt."""
     if sign_seed_hex is not None:
         _validate_seed_hex(sign_seed_hex)
+    chain = _build_chain_field(prev_receipt_sha256, chain_index)
 
     pot_res = pot_verify_wasm(wasm_path=wasm_path, tamper=tamper)
     payload: dict[str, Any] = {
@@ -889,6 +1013,8 @@ def score_verifiable_edge(
     }
     if "live" in pot_res:
         payload["live"] = pot_res["live"]
+    if chain is not None:
+        payload["chain"] = chain
 
     receipt_sha256 = _sha256_hex(payload)
     receipt = dict(payload)
@@ -905,10 +1031,13 @@ def plan_se3_receipt(
     max_nodes: int = 0,
     latent_dim: int = 24,
     sign_seed_hex: str | None = None,
+    prev_receipt_sha256: str | None = None,
+    chain_index: int | None = None,
 ) -> dict[str, Any]:
     """Wrap `plan_se3_contacts` into a canonical digest-anchored SE(3) receipt."""
     if sign_seed_hex is not None:
         _validate_seed_hex(sign_seed_hex)
+    chain = _build_chain_field(prev_receipt_sha256, chain_index)
 
     se3_res = plan_se3_contacts(
         scenario=scenario,
@@ -957,6 +1086,8 @@ def plan_se3_receipt(
             "wasm_parity_ready": True,
         },
     }
+    if chain is not None:
+        payload["chain"] = chain
 
     receipt_sha256 = _sha256_hex(payload)
     receipt = dict(payload)
@@ -1448,5 +1579,96 @@ def verify_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         "schema": schema,
         "digest_ok": digest_ok,
         "signature_ok": sig_ok,
+        "errors": errors,
+    }
+
+
+def verify_receipt_chain(receipts: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Verify a tamper-evident Merkle chain of receipts across any supported schemas."""
+    if isinstance(receipts, (str, bytes, bytearray)) or not isinstance(receipts, Sequence):
+        return {
+            "ok": False,
+            "length": 0,
+            "chain_head_sha256": None,
+            "results": [],
+            "errors": ["receipts must be a sequence of receipt dicts"],
+        }
+    n = len(receipts)
+    if n == 0:
+        return {
+            "ok": False,
+            "length": 0,
+            "chain_head_sha256": None,
+            "results": [],
+            "errors": ["receipt chain must be non-empty"],
+        }
+
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    zero_hash = "0" * 64
+
+    for i, receipt in enumerate(receipts):
+        vr = verify_receipt(receipt)
+        results.append(vr)
+        if not vr["ok"]:
+            detail = "; ".join(vr["errors"]) if vr["errors"] else "verification failed"
+            errors.append(f"receipt[{i}] failed verification: {detail}")
+        if not isinstance(receipt, dict):
+            continue
+
+        chain = receipt.get("chain")
+        if not isinstance(chain, dict):
+            errors.append(f"receipt[{i}] missing valid 'chain' dict")
+            continue
+
+        idx = chain.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx != i:
+            errors.append(f"receipt[{i}].chain.index={idx!r} != expected {i}")
+
+        if "prev_receipt_sha256" not in chain:
+            errors.append(f"receipt[{i}].chain missing 'prev_receipt_sha256'")
+            continue
+        prev = chain.get("prev_receipt_sha256")
+
+        if i == 0:
+            if prev is not None and not (isinstance(prev, str) and hmac.compare_digest(prev, zero_hash)):
+                errors.append(
+                    "receipt[0].chain.prev_receipt_sha256 must be None or 64 zero hex chars"
+                )
+        else:
+            if not isinstance(prev, str) or not _is_hex_string(prev, 64):
+                errors.append(
+                    f"receipt[{i}].chain.prev_receipt_sha256 must be 64 hex chars"
+                )
+                continue
+            prev_receipt = receipts[i - 1]
+            if not isinstance(prev_receipt, dict):
+                errors.append(f"receipt[{i - 1}] must be a dict to compute chain link")
+                continue
+            try:
+                expected_prev = receipt_sha256(prev_receipt)
+            except (TypeError, ValueError) as exc:
+                errors.append(f"receipt[{i - 1}] canonical hash failed: {exc}")
+                continue
+            if not hmac.compare_digest(prev, expected_prev):
+                errors.append(
+                    f"receipt[{i}].chain.prev_receipt_sha256 mismatch "
+                    f"(expected {expected_prev}, got {prev})"
+                )
+
+    ok = len(errors) == 0
+    head_sha256: str | None = None
+    if ok and isinstance(receipts[-1], dict):
+        try:
+            head_sha256 = receipt_sha256(receipts[-1])
+        except (TypeError, ValueError) as exc:
+            errors.append(f"receipt[{n - 1}] canonical hash failed: {exc}")
+            ok = False
+
+    return {
+        "ok": ok,
+        "length": n,
+        "chain_head_sha256": head_sha256,
+        "results": results,
         "errors": errors,
     }

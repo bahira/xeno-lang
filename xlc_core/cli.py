@@ -34,7 +34,7 @@ from .propcheck import check_xl_properties
 from .superspear import lower_superspear_to_xl
 from .wasm import has_wasm_toolchain, verify_wasm_zero_imports
 
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 SUBCOMMANDS = {"build", "run", "check", "test", "cert", "info", "fmt", "bench", "init", "doctor"}
 
 
@@ -416,63 +416,92 @@ def _print_prop_report(prop_report: dict[str, Any]) -> int:
 
 
 def _cmd_fmt(args: argparse.Namespace) -> int:
-    if args.indent <= 0:
-        raise XLError(f"xlc fmt: --indent must be >= 1, got {args.indent}")
-    if args.check and args.write:
-        raise XLError("xlc fmt: --check and --write cannot be used together")
-    targets = list(args.files) if args.files else ["-"]
-    expanded: list[str] = []
-    for t in targets:
-        if t == "-":
-            expanded.append("-")
-            continue
-        p = Path(t)
-        if p.is_dir():
-            expanded.extend(str(f) for f in sorted(p.rglob("*.xl")))
-        else:
-            expanded.append(t)
+    json_mode = bool(getattr(args, "json", False))
+    try:
+        if args.indent <= 0:
+            raise XLError(f"xlc fmt: --indent must be >= 1, got {args.indent}")
+        if args.check and args.write:
+            raise XLError("xlc fmt: --check and --write cannot be used together")
+        targets = list(args.files) if args.files else ["-"]
+        expanded: list[str] = []
+        for t in targets:
+            if t == "-":
+                expanded.append("-")
+                continue
+            p = Path(t)
+            if p.is_dir():
+                expanded.extend(str(f) for f in sorted(p.rglob("*.xl")))
+            else:
+                expanded.append(t)
 
-    any_diff = False
-    for target in expanded:
-        if target == "-":
-            orig = sys.stdin.read()
+        any_diff = False
+        file_reports: list[dict[str, Any]] = []
+        for target in expanded:
+            if target == "-":
+                orig = sys.stdin.read()
+                formatted = format_document(orig, indent_size=args.indent)
+                changed = formatted != orig
+                if changed:
+                    any_diff = True
+                if json_mode:
+                    file_reports.append({"path": "<stdin>", "changed": changed})
+                    continue
+                if args.diff:
+                    d = diff_document(orig, formatted, path="<stdin>")
+                    if d:
+                        sys.stdout.write(d)
+                if args.check:
+                    if changed:
+                        print("xlc fmt: <stdin>: needs formatting", file=sys.stderr)
+                elif not args.diff:
+                    sys.stdout.write(formatted)
+                continue
+
+            p = Path(target)
+            orig = p.read_text(encoding="utf-8")
             formatted = format_document(orig, indent_size=args.indent)
             changed = formatted != orig
             if changed:
                 any_diff = True
+            if json_mode:
+                if args.write and changed:
+                    p.write_text(formatted, encoding="utf-8")
+                file_reports.append({"path": target, "changed": changed})
+                continue
             if args.diff:
-                d = diff_document(orig, formatted, path="<stdin>")
+                d = diff_document(orig, formatted, path=target)
                 if d:
                     sys.stdout.write(d)
             if args.check:
                 if changed:
-                    print("xlc fmt: <stdin>: needs formatting", file=sys.stderr)
+                    print(f"xlc fmt: {target}: needs formatting", file=sys.stderr)
+            elif args.write:
+                if changed:
+                    p.write_text(formatted, encoding="utf-8")
             elif not args.diff:
                 sys.stdout.write(formatted)
-            continue
 
-        p = Path(target)
-        orig = p.read_text(encoding="utf-8")
-        formatted = format_document(orig, indent_size=args.indent)
-        changed = formatted != orig
-        if changed:
-            any_diff = True
-        if args.diff:
-            d = diff_document(orig, formatted, path=target)
-            if d:
-                sys.stdout.write(d)
-        if args.check:
-            if changed:
-                print(f"xlc fmt: {target}: needs formatting", file=sys.stderr)
-        elif args.write:
-            if changed:
-                p.write_text(formatted, encoding="utf-8")
-        elif not args.diff:
-            sys.stdout.write(formatted)
-
-    if args.check and any_diff:
+        ok = not (args.check and any_diff)
+        if json_mode:
+            print(json.dumps({
+                "schema": "xl.fmt.v1",
+                "ok": ok,
+                "check": bool(args.check),
+                "files": file_reports,
+            }, indent=2))
+        return 0 if ok else 1
+    except (XLError, OSError) as ex:
+        if not json_mode:
+            raise
+        msg = ex.msg if isinstance(ex, XLError) else str(ex)
+        print(json.dumps({
+            "schema": "xl.fmt.v1",
+            "ok": False,
+            "check": bool(args.check),
+            "files": [],
+            "error": msg,
+        }, indent=2))
         return 1
-    return 0
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
@@ -729,35 +758,62 @@ def _cmd_run(
 def _cmd_test(args: argparse.Namespace, sources: dict[str, str]) -> int:
     import xlc as xlc_mod
 
-    inc = _resolve_include_dirs(args.include_dir)
-    pub = _read_pubkey_arg(args.cert_pubkey)
-    vcerts = _load_certs(
-        args.cert_json,
-        expected_pubkey=pub,
-        require_signature=args.require_cert_sig,
-    )
-    cflags = shlex.split(args.cflags) if args.cflags else default_simd_flags()
-    prop_report = check_xl_properties(
-        xlc_mod,
-        args.input,
-        is_path=True,
-        runs=args.prop_runs,
-        seed=args.prop_seed,
-        include_dirs=inc,
-        certs=vcerts or None,
-        expected_pubkey=pub,
-        require_signature=args.require_cert_sig,
-        bounds_check=args.bounds_check,
-        cc=_detect_cc(args.cc),
-        cflags=cflags,
-        runtime_dir=str(find_runtime_dir()),
-        include_special_floats=args.prop_special_floats,
-        sources=sources,
-    )
-    if args.prop_json:
-        with open(args.prop_json, "w", encoding="utf-8") as pf:
-            json.dump(prop_report, pf, indent=2)
-    return _print_prop_report(prop_report)
+    json_mode = bool(getattr(args, "json", False))
+    try:
+        inc = _resolve_include_dirs(args.include_dir)
+        pub = _read_pubkey_arg(args.cert_pubkey)
+        vcerts = _load_certs(
+            args.cert_json,
+            expected_pubkey=pub,
+            require_signature=args.require_cert_sig,
+        )
+        cflags = shlex.split(args.cflags) if args.cflags else default_simd_flags()
+        prop_report = check_xl_properties(
+            xlc_mod,
+            args.input,
+            is_path=True,
+            runs=args.prop_runs,
+            seed=args.prop_seed,
+            include_dirs=inc,
+            certs=vcerts or None,
+            expected_pubkey=pub,
+            require_signature=args.require_cert_sig,
+            bounds_check=args.bounds_check,
+            cc=_detect_cc(args.cc),
+            cflags=cflags,
+            runtime_dir=str(find_runtime_dir()),
+            include_special_floats=args.prop_special_floats,
+            sources=sources,
+        )
+        if args.prop_json:
+            with open(args.prop_json, "w", encoding="utf-8") as pf:
+                json.dump(prop_report, pf, indent=2)
+        if json_mode:
+            ok = prop_report["status"] == "PASS"
+            print(json.dumps({
+                "schema": "xl.test.v1",
+                "ok": ok,
+                "total": prop_report["total_props"],
+                "passed": prop_report["passed_props"],
+                "failed": prop_report["failed_props"],
+                "cases": prop_report["results"],
+            }, indent=2))
+            return 0 if ok else 1
+        return _print_prop_report(prop_report)
+    except (XLError, OSError, ValueError) as ex:
+        if not json_mode:
+            raise
+        msg = ex.msg if isinstance(ex, XLError) else str(ex)
+        print(json.dumps({
+            "schema": "xl.test.v1",
+            "ok": False,
+            "total": 0,
+            "passed": 0,
+            "failed": 1,
+            "cases": [],
+            "error": msg,
+        }, indent=2))
+        return 1
 
 
 def _run_legacy(
@@ -1116,6 +1172,7 @@ def main(
                 ap.add_argument("--require-cert-sig", action="store_true")
                 ap.add_argument("--cc")
                 ap.add_argument("--cflags")
+                ap.add_argument("--json", action="store_true", help="emit structured JSON test result")
                 parsed = ap.parse_args(args_list[1:])
                 return _cmd_test(parsed, sources)
             if sub == "build":
@@ -1158,6 +1215,7 @@ def main(
                 ap.add_argument("--diff", action="store_true", help="print unified diff of formatting changes")
                 ap.add_argument("-w", "--write", action="store_true", help="write formatted output back in place")
                 ap.add_argument("--indent", type=int, default=4, help="indentation width in spaces (default: 4)")
+                ap.add_argument("--json", action="store_true", help="emit structured JSON formatting report")
                 parsed = ap.parse_args(args_list[1:])
                 return _cmd_fmt(parsed)
             if sub == "bench":

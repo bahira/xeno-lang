@@ -1,6 +1,6 @@
 {
   "name": "xl-mind-mcp",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",
@@ -23,7 +23,10 @@
     "xl_mind_lie_rollout",
     "xl_mind_pot_verify",
     "xl_mind_plan_se3",
-    "xl_mind_check_xl"
+    "xl_mind_check_xl",
+    "xl_mind_verify_wasm",
+    "xl_mind_verify_chain",
+    "xl_mind_conformal_predict"
   ],
   "resources": [
     "xl-mind://info",

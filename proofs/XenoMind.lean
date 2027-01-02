@@ -14,6 +14,9 @@ Sections:
   4. `Proof-of-Thought v2` `F_{2^61-1}` Freivalds Bilinear Completeness
   5. `SE(3)` Rigid-Body Group & Isometric Action
   6. `XPv4` AABB Exact Pruning & `Q8H` Walsh-Hadamard Orthogonality
+  7. Binary Slack-Bit Cardinality Decomposition Completeness
+     (mirroring `xlc_core/verticals.py::_bounded_slack_weights`)
+  8. Tropical Semiring Laws & 2×2 Symplectic Shear Determinant-1 Area Conservation
 -/
 
 namespace XenoMind
@@ -1379,6 +1382,347 @@ theorem fwht4_linearity_scale (k : Int) (v : Vec4) :
     fwht4 (scale4 k v) = scale4 k (fwht4 v) := by
   rcases v with ⟨a, b, c, d⟩
   simp only [fwht4, fwht2, scale4, Int.mul_add, Int.mul_sub]
+
+/-! ## Section 7: Binary Slack-Bit Cardinality Decomposition Completeness -/
+
+/-- Fueled binary slack-weight generator mirroring `xlc_core/verticals.py::_bounded_slack_weights`.
+While `p ≤ rem`, emits `p`, subtracts `p` from `rem`, and doubles `p`;
+if a positive remainder remains, appends it as the final slack weight. -/
+def slackWeightsFuel : Nat → Nat → Nat → List Nat
+  | 0, _, rem => if rem > 0 then [rem] else []
+  | fuel + 1, p, rem =>
+    if p ≤ rem then
+      p :: slackWeightsFuel fuel (2 * p) (rem - p)
+    else if rem > 0 then
+      [rem]
+    else
+      []
+
+/-- Exact binary slack-bit decomposition for capacity `m`. -/
+def slackWeights (m : Nat) : List Nat :=
+  slackWeightsFuel m 1 m
+
+/-- Sum of a list of natural-number weights. -/
+def listSum : List Nat → Nat
+  | [] => 0
+  | w :: ws => w + listSum ws
+
+/-- Binary subset-sum representability: `k` is a sum of a subset of `ws`. -/
+def canRepresent : List Nat → Nat → Prop
+  | [], k => k = 0
+  | w :: ws, k => canRepresent ws k ∨ (w ≤ k ∧ canRepresent ws (k - w))
+
+/-- Contiguous interval coverage predicate: `ws` represents every `v ≤ bound`. -/
+def CoversUpTo (ws : List Nat) (bound : Nat) : Prop :=
+  ∀ v : Nat, v ≤ bound → canRepresent ws v
+
+/-- Geometric sequence `[start, 2*start, ..., 2^(len-1)*start]`. -/
+def pow2List : Nat → Nat → List Nat
+  | _, 0 => []
+  | start, len + 1 => start :: pow2List (2 * start) len
+
+/-- Standard binary prefix `[1, 2, ..., 2^(k-1)]`. -/
+def pow2Weights (k : Nat) : List Nat :=
+  pow2List 1 k
+
+private theorem slackWeightsFuel_sum : ∀ (fuel p rem : Nat),
+    listSum (slackWeightsFuel fuel p rem) = rem
+  | 0, _, rem => by
+    unfold slackWeightsFuel
+    split
+    · simp [listSum]
+    · simp [listSum]; omega
+  | fuel + 1, p, rem => by
+    unfold slackWeightsFuel
+    split
+    · rename_i hpr
+      simp only [listSum]
+      rw [slackWeightsFuel_sum fuel (2 * p) (rem - p)]
+      omega
+    · split
+      · simp [listSum]
+      · simp [listSum]; omega
+
+/-- Exactness of total slack weight: `listSum (slackWeights m) = m`. -/
+theorem slack_weights_sum_eq (m : Nat) : listSum (slackWeights m) = m :=
+  slackWeightsFuel_sum m 1 m
+
+/-- Every representable target is bounded above by the total weight sum. -/
+theorem canRepresent_le_listSum : ∀ (ws : List Nat) (v : Nat),
+    canRepresent ws v → v ≤ listSum ws
+  | [], v, h => by
+    simp only [canRepresent] at h
+    simp only [listSum]
+    omega
+  | w :: ws, v, h => by
+    simp only [listSum]
+    rcases h with hskip | ⟨hw, htake⟩
+    · have ih := canRepresent_le_listSum ws v hskip
+      omega
+    · have ih := canRepresent_le_listSum ws (v - w) htake
+      omega
+
+/-- Soundness bound: any value representable by `slackWeights m` satisfies `v ≤ m`. -/
+theorem slack_weights_bounded (m v : Nat) (h : canRepresent (slackWeights m) v) :
+    v ≤ m := by
+  have hle := canRepresent_le_listSum (slackWeights m) v h
+  rw [slack_weights_sum_eq m] at hle
+  exact hle
+
+/-- Subset-sum closure under list concatenation. -/
+theorem canRepresent_append : ∀ (ws1 ws2 : List Nat) (a b : Nat),
+    canRepresent ws1 a → canRepresent ws2 b → canRepresent (ws1 ++ ws2) (a + b)
+  | [], ws2, a, b, h1, h2 => by
+    simp only [canRepresent] at h1
+    subst h1
+    simpa using h2
+  | w :: ws1, ws2, a, b, h1, h2 => by
+    simp only [List.cons_append, canRepresent]
+    rcases h1 with hskip | ⟨hw, htake⟩
+    · exact Or.inl (canRepresent_append ws1 ws2 a b hskip h2)
+    · refine Or.inr ⟨by omega, ?_⟩
+      have heq : a + b - w = (a - w) + b := by omega
+      rw [heq]
+      exact canRepresent_append ws1 ws2 (a - w) b htake h2
+
+/-- Single-step completeness extension: appending `w ≤ S + 1` extends coverage from `[0, S]` to `[0, S + w]`. -/
+private theorem covers_append_singleton (ws : List Nat) (S w : Nat)
+    (hcov : CoversUpTo ws S) (hw : w ≤ S + 1) :
+    CoversUpTo (ws ++ [w]) (S + w) := by
+  intro v hv
+  by_cases hvs : v ≤ S
+  · have h1 := hcov v hvs
+    have h2 : canRepresent [w] 0 := Or.inl rfl
+    simpa using canRepresent_append ws [w] v 0 h1 h2
+  · have hwv : w ≤ v := by omega
+    have h1 := hcov (v - w) (by omega)
+    have h2 : canRepresent [w] w := Or.inr ⟨Nat.le_refl w, by simp [canRepresent]⟩
+    have happ := canRepresent_append ws [w] (v - w) w h1 h2
+    have heq : (v - w) + w = v := by omega
+    rw [heq] at happ
+    exact happ
+
+private theorem covers_pow2List :
+    ∀ (len : Nat) (acc : List Nat) (S p : Nat),
+      p = S + 1 →
+      CoversUpTo acc S →
+      CoversUpTo (acc ++ pow2List p len) (S + p * (2 ^ len - 1))
+  | 0, acc, S, p, _, hcov => by
+    simpa [pow2List] using hcov
+  | len + 1, acc, S, p, hp, hcov => by
+    have hcov' : CoversUpTo (acc ++ [p]) (S + p) :=
+      covers_append_singleton acc S p hcov (by omega)
+    have hih := covers_pow2List len (acc ++ [p]) (S + p) (2 * p) (by omega) hcov'
+    have hpow : 1 ≤ 2 ^ len := Nat.one_le_two_pow
+    have heq_list : (acc ++ [p]) ++ pow2List (2 * p) len = acc ++ pow2List p (len + 1) := by
+      simp [pow2List, List.append_assoc]
+    have heq_bound : S + p + 2 * p * (2 ^ len - 1) = S + p * (2 ^ (len + 1) - 1) := by
+      have hsub1 : 2 ^ (len + 1) - 1 = 1 + 2 * (2 ^ len - 1) := by
+        have hstep : 2 ^ (len + 1) = 2 ^ len * 2 := Nat.pow_succ 2 len
+        omega
+      rw [hsub1, Nat.mul_add, Nat.mul_one]
+      have hassoc : p * (2 * (2 ^ len - 1)) = 2 * p * (2 ^ len - 1) := by
+        rw [← Nat.mul_assoc, Nat.mul_comm p 2]
+      rw [hassoc, Nat.add_assoc]
+    rw [heq_list, heq_bound] at hih
+    exact hih
+
+/-- Binary prefix completeness: powers `[1, 2, ..., 2^(k-1)]` represent every `v ≤ 2^k - 1`. -/
+theorem binary_prefix_complete (k v : Nat) (hv : v ≤ 2 ^ k - 1) :
+    canRepresent (pow2Weights k) v := by
+  have h0 : CoversUpTo [] 0 := fun u hu => by
+    have : u = 0 := by omega
+    subst this
+    rfl
+  have hcov := covers_pow2List k [] 0 1 rfl h0
+  simpa [pow2Weights] using hcov v (by simpa using hv)
+
+private theorem covers_slackWeightsFuel :
+    ∀ (fuel : Nat) (acc : List Nat) (S p rem : Nat),
+      p = S + 1 →
+      rem ≤ fuel →
+      CoversUpTo acc S →
+      CoversUpTo (acc ++ slackWeightsFuel fuel p rem) (S + rem)
+  | 0, acc, S, _, rem, _, hfuel, hcov => by
+    have hr : rem = 0 := by omega
+    subst hr
+    simpa [slackWeightsFuel] using hcov
+  | fuel + 1, acc, S, p, rem, hp, hfuel, hcov => by
+    unfold slackWeightsFuel
+    split
+    · rename_i hpr
+      have hcov' : CoversUpTo (acc ++ [p]) (S + p) :=
+        covers_append_singleton acc S p hcov (by omega)
+      have hih := covers_slackWeightsFuel fuel (acc ++ [p]) (S + p) (2 * p) (rem - p)
+        (by omega) (by omega) hcov'
+      have heq1 : (acc ++ [p]) ++ slackWeightsFuel fuel (2 * p) (rem - p) =
+                  acc ++ (p :: slackWeightsFuel fuel (2 * p) (rem - p)) := by
+        simp [List.append_assoc]
+      have heq2 : S + p + (rem - p) = S + rem := by omega
+      rw [heq1, heq2] at hih
+      exact hih
+    · rename_i hnpr
+      split
+      · exact covers_append_singleton acc S rem hcov (by omega)
+      · rename_i hnrem
+        have hr : rem = 0 := by omega
+        subst hr
+        simpa using hcov
+
+/-- Completeness of binary slack-bit decomposition: every `k ≤ m` is representable by `slackWeights m`. -/
+theorem slack_weights_complete (m k : Nat) (hk : k ≤ m) :
+    canRepresent (slackWeights m) k := by
+  have h0 : CoversUpTo [] 0 := fun u hu => by
+    have : u = 0 := by omega
+    subst this
+    rfl
+  have hcov := covers_slackWeightsFuel m [] 0 1 m rfl (Nat.le_refl m) h0
+  simpa [slackWeights] using hcov k (by simpa using hk)
+
+/-! ## Section 8: Tropical Semiring Laws & 2×2 Symplectic Shear Area Conservation -/
+
+/-! ### 8A. Tropical `(min, +)` Semiring on `Int` -/
+
+/-- Tropical addition on `Int`: `min a b`. -/
+def tropAdd (a b : Int) : Int := min a b
+
+/-- Tropical multiplication on `Int`: `a + b`. -/
+def tropMul (a b : Int) : Int := a + b
+
+/-- Commutativity of tropical addition: `min a b = min b a`. -/
+theorem tropical_add_comm (a b : Int) : tropAdd a b = tropAdd b a := by
+  simp only [tropAdd, Int.min_def]
+  split <;> split <;> omega
+
+/-- Associativity of tropical addition: `min (min a b) c = min a (min b c)`. -/
+theorem tropical_add_assoc (a b c : Int) :
+    tropAdd (tropAdd a b) c = tropAdd a (tropAdd b c) := by
+  simp only [tropAdd, Int.min_def]
+  repeat (first | split | omega)
+
+/-- Idempotence of tropical addition: `min a a = a`. -/
+theorem tropical_add_idem (a : Int) : tropAdd a a = a := by
+  simp only [tropAdd, Int.min_def]
+  split <;> omega
+
+/-- Associativity of tropical multiplication: `(a + b) + c = a + (b + c)`. -/
+theorem tropical_mul_assoc (a b c : Int) :
+    tropMul (tropMul a b) c = tropMul a (tropMul b c) := by
+  unfold tropMul
+  omega
+
+/-- Commutativity of tropical multiplication: `a + b = b + a`. -/
+theorem tropical_mul_comm (a b : Int) : tropMul a b = tropMul b a := by
+  unfold tropMul
+  omega
+
+/-- Left distributivity: `a + min b c = min (a + b) (a + c)`. -/
+theorem tropical_left_distrib (a b c : Int) :
+    tropMul a (tropAdd b c) = tropAdd (tropMul a b) (tropMul a c) := by
+  simp only [tropAdd, tropMul, Int.min_def]
+  split <;> split <;> omega
+
+/-- Right distributivity: `min a b + c = min (a + c) (b + c)`. -/
+theorem tropical_right_distrib (a b c : Int) :
+    tropMul (tropAdd a b) c = tropAdd (tropMul a c) (tropMul b c) := by
+  simp only [tropAdd, tropMul, Int.min_def]
+  split <;> split <;> omega
+
+/-- Monotonicity of Floyd-Warshall tropical relaxation `min d (b + c)`. -/
+theorem tropical_triangle_monotone (d1 d2 b1 b2 c1 c2 : Int)
+    (hd : d1 ≤ d2) (hb : b1 ≤ b2) (hc : c1 ≤ c2) :
+    tropAdd d1 (tropMul b1 c1) ≤ tropAdd d2 (tropMul b2 c2) := by
+  simp only [tropAdd, tropMul, Int.min_def]
+  split <;> split <;> omega
+
+/-! ### 8B. 2×2 Symplectic Shear Determinant-1 Area Conservation -/
+
+/-- 2×2 integer matrix representing a linearized phase-space map on `(q, p)`. -/
+structure Mat2 where
+  a : Int
+  b : Int
+  c : Int
+  d : Int
+
+/-- 2×2 integer identity matrix. -/
+def Mat2.id : Mat2 := ⟨1, 0, 0, 1⟩
+
+/-- 2×2 integer matrix multiplication. -/
+def Mat2.mul (M N : Mat2) : Mat2 :=
+  ⟨M.a * N.a + M.b * N.c, M.a * N.b + M.b * N.d,
+   M.c * N.a + M.d * N.c, M.c * N.b + M.d * N.d⟩
+
+/-- Determinant `a*d - b*c` (signed phase-space area factor). -/
+def Mat2.det (M : Mat2) : Int :=
+  M.a * M.d - M.b * M.c
+
+/-- Drift shear `(q, p) ↦ (q + dt * p, p)`. -/
+def driftShear (dt : Int) : Mat2 := ⟨1, dt, 0, 1⟩
+
+/-- Kick shear `(q, p) ↦ (q, p + k * q)`. -/
+def kickShear (k : Int) : Mat2 := ⟨1, 0, k, 1⟩
+
+/-- Störmer-Verlet drift-kick-drift step matrix. -/
+def verletStep (dt k : Int) : Mat2 :=
+  Mat2.mul (driftShear dt) (Mat2.mul (kickShear k) (driftShear dt))
+
+/-- Composition of a sequence of 2×2 phase-space transfer matrices. -/
+def mat2Compose : List Mat2 → Mat2
+  | [] => Mat2.id
+  | M :: Ms => Mat2.mul M (mat2Compose Ms)
+
+private theorem int_mul4_swap_mid (x y z w : Int) :
+    (x * y) * (z * w) = (x * z) * (y * w) := by
+  rw [Int.mul_assoc, Int.mul_assoc, Int.mul_left_comm y z w]
+
+/-- Multiplicativity of the 2×2 determinant: `det (M N) = det M * det N`. -/
+theorem mat2_det_mul (M N : Mat2) :
+    (Mat2.mul M N).det = M.det * N.det := by
+  rcases M with ⟨a1, b1, c1, d1⟩
+  rcases N with ⟨a2, b2, c2, d2⟩
+  simp only [Mat2.mul, Mat2.det, Int.add_mul, Int.mul_add, Int.sub_mul, Int.mul_sub]
+  have h1 : (a1 * a2) * (c1 * b2) = (a1 * b2) * (c1 * a2) := by
+    rw [int_mul4_swap_mid a1 a2 c1 b2, int_mul4_swap_mid a1 b2 c1 a2,
+        Int.mul_assoc, Int.mul_assoc, Int.mul_comm a2 b2]
+  have h2 : (b1 * c2) * (d1 * d2) = (b1 * d2) * (d1 * c2) := by
+    rw [int_mul4_swap_mid b1 c2 d1 d2, int_mul4_swap_mid b1 d2 d1 c2,
+        Int.mul_assoc, Int.mul_assoc, Int.mul_comm c2 d2]
+  have h3 : (a1 * a2) * (d1 * d2) = (a1 * d1) * (a2 * d2) :=
+    int_mul4_swap_mid a1 a2 d1 d2
+  have h4 : (b1 * c2) * (c1 * b2) = (b1 * c1) * (b2 * c2) := by
+    rw [int_mul4_swap_mid b1 c2 c1 b2, Int.mul_comm c2 b2]
+  have h5 : (a1 * b2) * (d1 * c2) = (a1 * d1) * (b2 * c2) :=
+    int_mul4_swap_mid a1 b2 d1 c2
+  have h6 : (b1 * d2) * (c1 * a2) = (b1 * c1) * (a2 * d2) := by
+    rw [int_mul4_swap_mid b1 d2 c1 a2, Int.mul_comm d2 a2]
+  rw [h1, h2, h3, h4, h5, h6]
+  omega
+
+/-- Every drift shear preserves phase-space area (`det = 1`). -/
+theorem driftShear_det_one (dt : Int) : (driftShear dt).det = 1 := by
+  simp [driftShear, Mat2.det]
+
+/-- Every kick shear preserves phase-space area (`det = 1`). -/
+theorem kickShear_det_one (k : Int) : (kickShear k).det = 1 := by
+  simp [kickShear, Mat2.det]
+
+/-- Every Störmer-Verlet drift-kick-drift step preserves phase-space area (`det = 1`). -/
+theorem verlet_step_det_one (dt k : Int) : (verletStep dt k).det = 1 := by
+  rw [verletStep, mat2_det_mul, mat2_det_mul, driftShear_det_one, kickShear_det_one]
+  rfl
+
+/-- Composition of any finite sequence of area-preserving steps preserves `det = 1`. -/
+theorem symplectic_composition_det_one :
+    ∀ (steps : List Mat2), (∀ M ∈ steps, M.det = 1) → (mat2Compose steps).det = 1
+  | [], _ => by decide
+  | M :: Ms, h => by
+    simp only [mat2Compose]
+    rw [mat2_det_mul]
+    have hM : M.det = 1 := h M (List.mem_cons.mpr (Or.inl rfl))
+    have hMs : (mat2Compose Ms).det = 1 :=
+      symplectic_composition_det_one Ms (fun N hN => h N (List.mem_cons.mpr (Or.inr hN)))
+    rw [hM, hMs]
+    rfl
 
 end XenoMind
 

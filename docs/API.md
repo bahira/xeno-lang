@@ -106,17 +106,24 @@ Reusable stdlib modules shipped under `share/xl/lib/`:
 ## `libxl` - the versioned runtime library
 
 `lib/xl.h` (whole API of `runtime/xl_runtime.h`, header-only) plus
-`XL_VERSION_MAJOR/MINOR/PATCH`, `XL_VERSION`, `XL_VERSION_STRING "2.7.0"`,
+`XL_VERSION_MAJOR/MINOR/PATCH`, `XL_VERSION`, `XL_VERSION_STRING "2.8.0"`,
 `xl_version()` and `xl_version_string()`. Static archive: `python lib/build_libxl.py`
 -> `lib/build/libxl.a`.
 
-## `xlc_core.facts`, `xlc_core.propcheck`, `xlc_core.jit`
+## `lib/tropical.xl` & `lib/symplectic.xl` (`v2.8.0`)
+
+`@export @no_alloc @no_io` C99 + freestanding 0-import WASM32 SIMD128 stdlib modules (with `@pure` on read-only `hamiltonian_oscillator_energy_f64`, complying with `M009` no-param-writes purity):
+- `lib/tropical.xl`: `tropical_min_plus_mm_f32`, `tropical_max_plus_mm_f32`, `tropical_viterbi_step_f32`, `tropical_floyd_warshall_f32`.
+- `lib/symplectic.xl`: `hamiltonian_oscillator_energy_f64`, `symplectic_verlet_oscillator_f64`, `symplectic_yoshida4_oscillator_f64`, `symplectic_kepler_step_f64`.
+
+## `xlc_core.facts`, `xlc_core.propcheck`, `xlc_core.jit`, `xlc_core.paths`
 
 | Module | Public API | Role |
 |---|---|---|
 | `xlc_core.facts` | `canonical_sha256`, `sign_facts_receipt`, `verify_facts_receipt`, `build_facts_report` | Assembles and signs `xlc.facts.v1` JSON reports (`receipt_sha256`) compatible with `xeno-audit-cli --verify-receipt` |
 | `xlc_core.propcheck` | `PROP_SCALAR_CTYPES`, `shrink_args`, `check_kernel_property`, `check_xl_properties` | Deterministic boundary + random property runner for `@prop` kernels with counterexample shrinking and signed `xlc.propcheck.v1` receipts |
-| `xlc_core.jit` | `compile_and_load`, `jit` | Inline XL compilation to content-hashed `.so` + zero-dependency `ctypes` wrapper (module, `fn=...`, or `@xlc.jit` decorator mode; cache under `$TMPDIR/xl_jit_cache` or `cache_dir=...`) |
+| `xlc_core.jit` | `compile_and_load`, `jit`, `cache_stats`, `clear_cache` | Inline XL compilation to content-hashed `.so` + bounded thread-safe LRU `_MEM_CACHE` (`XL_JIT_MEM_CACHE_MAX`, default `128`) + cache telemetry/eviction |
+| `xlc_core.paths` | `find_runtime_dir`, `find_lib_dir`, `find_assets_dir`, `find_proofs_dir`, `detect_cpu_isa` | Repo + installed wheel (`share/xl/{runtime,lib,assets,proofs,mcp}`) discovery and x86/ARM ISA capability detection |
 
 ## Algebraic Jewels (`v2.0.0`, Parts 1 & 2 — C99, freestanding WASM32, CUDA)
 
@@ -138,21 +145,23 @@ Built-in primitives adapted clean-room from [`bahira/xeno-algebraic-jewels`](htt
 | `up_signsafe / down_signsafe(x, eta_rel, delta_abs) -> f64` | Sign-safe upper / lower rounding bounds (`f32` in WGSL) | C99, WASM32, CUDA, WGSL |
 | `box_dot_ub / box_abs_lb(q, L, U, dim) -> f64` | Sound upper bound on $\langle q, x\rangle$ and lower bound on $|\langle q, x\rangle|$ over $[L, U]$ | C99, WASM32, CUDA |
 
-## XENO-MIND runtime & receipt APIs (`2.7.0`)
+## XENO-MIND runtime & receipt APIs (`2.8.0`)
 
 | Surface | API / Schema | Status & notes |
 |---|---|---|
-| `xlc_core.verticals` | `plan_se3_receipt(...)`, `verify_receipt(...)` (`xl.mind.se3.receipt.v1`) | Live since `2.6.1`: canonical sorted-JSON SHA-256 (`receipt_sha256`), optional RFC 8032 Ed25519 signature, `_check_se3_consistency` (mirrors `xl.mind.vertical.receipt.v1` and `xl.mind.score.receipt.v1`) |
-| `xlc_core.verticals` | `optimize_portfolio(..., max_per_sector=M)` | `2.7.0` supports `max_per_sector=1` and exact binary slack-bit cardinality encoding for `max_per_sector > 1` |
-| `runtime/xl_tans11.h` | `xl_tans11_*_with_scratch(...)` | Live in `2.7.0`: zero-malloc caller-owned scratch variants for GPR-only `tANS-11` (`xl_tans11_compress` / `xl_tans11_decompress` remain ABI-compatible) |
-| `xlc_core.mcp_mind` | `xl_mind_check_xl`, `xl-mind://lean-proofs`, `se3_motion_audit` | Live in `2.7.0`: 12th MCP tool, 4th resource, and 3rd prompt (see [`docs/MCP.md`](MCP.md)) |
+| `xlc_core.ed25519` | `keygen`, `sign`, `verify` | `2.8.0`: branchless constant-time `_cselect_point` + fixed `max(256, k.bit_length())` rounds + `hmac.compare_digest` |
+| `xlc_core.verticals` | `receipt_sha256`, `verify_receipt_chain`, `compile_linear_inequality_qubo`, `plan_se3_receipt` (`xl.mind.se3.receipt.v1`), `optimize_portfolio(..., max_per_sector=M)` | `2.8.0`: tamper-evident Merkle receipt chains across all 5 emitters (`prev_receipt_sha256`, `chain_index`), signed integer inequality QUBO compiler, plus `max_per_sector >= 1` slack-bit encoding |
+| `xlc_core.wasm` | `verify_wasm_zero_imports`, `has_wasm_toolchain` | `2.8.0`: u32 LEB128 overflow guard, `has_start_section`, `duplicate_exports`, `memory_limits`, `wasm-ld-21`/`22` |
+| `docs/assets/*.wasm` | `xeno_tans11.wasm` (`9,711 B`), `xeno_lie_so3.wasm` (`9,315 B`) | `2.8.0`: freestanding 0-import WASM32 SIMD128 engines (`6` total) rebuilt deterministically by `tools/build_extra_wasm.py --check` |
+| `xlc_core.mcp_mind` | `xl_mind_verify_wasm`, `xl_mind_verify_chain`, `xl_mind_conformal_predict`, `xl_mind_check_xl`, `xl-mind://lean-proofs`, `se3_motion_audit` | `2.8.0`: 15 MCP tools (`outputSchema`/`structuredContent`), 4 resources + 2 URI templates, 3 prompts, JSON depth DoS guard, `M051` allowlist & 16 MiB cap (see [`docs/MCP.md`](MCP.md)) |
+| `runtime/xl_tans11.h` | `xl_tans11_*_with_scratch(...)` | Live since `2.7.0`: zero-malloc caller-owned scratch variants for GPR-only `tANS-11` |
 
 ## Caveats
 
 - Extracted from the `fn` lines on 2026-12-14, re-audited against `lib/*.xl` on
-  2026-12-15, and extended with v2.0.0 Algebraic Jewels, `xlc_core.{facts,propcheck,jit}`,
-  `lib/kan.xl`, `lib/ternlog.xl`, `lib/nn.xl`, `lib/quant.xl` on 2026-12-28, and
-  XENO-MIND `2.7.0` notes on 2027-01-02.
+  2026-12-15, extended with v2.0.0 Algebraic Jewels, `lib/kan.xl`, `lib/ternlog.xl`,
+  `lib/nn.xl`, `lib/quant.xl` on 2026-12-28, and updated for `2.8.0` (`lib/tropical.xl`,
+  `lib/symplectic.xl`, Merkle chains, constant-time Ed25519, conformal MCP) on 2027-01-02.
 - `lib/xpv4.xl` and `lib/xeno.xl` have fixed compile-time shapes: changing
   `D`/`ROWS`/`K`/`N` means editing the constants (the Python bindings do it
   programmatically).

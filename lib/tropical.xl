@@ -1,0 +1,114 @@
+// lib/tropical.xl — Clean-room tropical semiring (min-plus / max-plus) kernels
+// for shortest paths, Viterbi dynamic programming, and tropical matrix multiply.
+//
+// SPDX-License-Identifier: MIT
+//
+// XL expresses runtime buffer extents via dynamic-shape `usize` parameters bound
+// to row-major arrays (compiling to flat C99 pointers and 0-import WASM32).
+
+// Min-plus matrix multiply: out[i, j] = min_{p=0..k-1} (a[i, p] + b[p, j]).
+// Semiring additive identity is +inf; no-op when m, k, or n is 0.
+@export
+@no_alloc
+@no_io
+fn tropical_min_plus_mm_f32(
+  a: f32[m][k],
+  b: f32[k][n],
+  out: f32[m][n],
+  m: usize,
+  k: usize,
+  n: usize
+) -> void {
+  if m == 0 || k == 0 || n == 0 { return }
+  for i in 0..m {
+    for j in 0..n {
+      let best: f32 = a[i, 0] + b[0, j]
+      for p in 1..k {
+        let cand: f32 = a[i, p] + b[p, j]
+        if cand < best {
+          best = cand
+        }
+      }
+      out[i, j] = best
+    }
+  }
+}
+
+// Max-plus matrix multiply: out[i, j] = max_{p=0..k-1} (a[i, p] + b[p, j]).
+// Semiring additive identity is -inf; no-op when m, k, or n is 0.
+@export
+@no_alloc
+@no_io
+fn tropical_max_plus_mm_f32(
+  a: f32[m][k],
+  b: f32[k][n],
+  out: f32[m][n],
+  m: usize,
+  k: usize,
+  n: usize
+) -> void {
+  if m == 0 || k == 0 || n == 0 { return }
+  for i in 0..m {
+    for j in 0..n {
+      let best: f32 = a[i, 0] + b[0, j]
+      for p in 1..k {
+        let cand: f32 = a[i, p] + b[p, j]
+        if cand > best {
+          best = cand
+        }
+      }
+      out[i, j] = best
+    }
+  }
+}
+
+// Single max-plus Viterbi DP step over s states:
+//   out[j]        = max_{i=0..s-1} (prev[i] + trans[i, j]) + emit[j]
+//   argmax_out[j] = argmax_{i=0..s-1} (prev[i] + trans[i, j])
+// Ties break deterministically to the smallest predecessor index i.
+@export
+@no_alloc
+@no_io
+fn tropical_viterbi_step_f32(
+  prev: f32[s],
+  trans: f32[s][s],
+  emit: f32[s],
+  out: f32[s],
+  argmax_out: i32[s],
+  s: usize
+) -> void {
+  if s == 0 { return }
+  for j in 0..s {
+    let best: f32 = prev[0] + trans[0, j]
+    let best_i: i32 = 0
+    for i in 1..s {
+      let cand: f32 = prev[i] + trans[i, j]
+      if cand > best {
+        best = cand
+        best_i = i32(i)
+      }
+    }
+    out[j] = best + emit[j]
+    argmax_out[j] = best_i
+  }
+}
+
+// In-place Floyd-Warshall all-pairs shortest paths (min-plus Kleene closure).
+// Precondition: no negative-weight cycles; unreachable edges hold +inf.
+@export
+@no_alloc
+@no_io
+fn tropical_floyd_warshall_f32(dist: f32[n][n], n: usize) -> void {
+  if n == 0 { return }
+  for k in 0..n {
+    for i in 0..n {
+      let dik: f32 = dist[i, k]
+      for j in 0..n {
+        let cand: f32 = dik + dist[k, j]
+        if cand < dist[i, j] {
+          dist[i, j] = cand
+        }
+      }
+    }
+  }
+}

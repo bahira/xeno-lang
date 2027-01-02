@@ -12,7 +12,7 @@ if ! command -v nvcc >/dev/null 2>&1; then
     done
 fi
 
-echo "=== DGX Spark CUDA Bench: xeno-lang (XL v2.7.0) ==="
+echo "=== DGX Spark CUDA Bench: xeno-lang (XL v2.8.0) ==="
 echo "Host: $(uname -m) | $(uname -sr)"
 if command -v nvidia-smi >/dev/null 2>&1; then
     nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version --format=csv,noheader

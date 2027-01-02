@@ -58,7 +58,7 @@ xl-mind pot --wasm docs/assets/xeno_pot_v2.wasm --tamper none --json
 Pure Python 3.10+ stdlib server (`xlc_core/mcp_mind.py`, `xl_mind_mcp.py`, also `xl-mind mcp`) supporting NDJSON and `Content-Length` framing, batch arrays, and notification suppression.
 
 ```bash
-xl-mind-mcp --self-test     # handshake + 11 tools + doctor + NQ=4 exact check
+xl-mind-mcp --self-test     # handshake + 15 tools + templates + depth guard + NQ=4 check
 xl-mind mcp-config          # print client JSON config
 ```
 
@@ -73,9 +73,9 @@ xl-mind mcp-config          # print client JSON config
 }
 ```
 
-- **12 tools in `2.7.0`**: `xl_mind_info`, `xl_mind_doctor`, `xl_mind_solve_qubo`, `xl_mind_optimize_vertical`, `xl_mind_verify_receipt`, `xl_mind_tans_compress`, `xl_mind_tans_decompress`, `xl_mind_tans_cycle_check`, `xl_mind_lie_rollout`, `xl_mind_pot_verify`, `xl_mind_plan_se3`, `xl_mind_check_xl`.
-- **4 resources in `2.7.0`**: `xl-mind://info`, `xl-mind://doctor`, `xl-mind://headers`, `xl-mind://lean-proofs`.
-- **3 prompts in `2.7.0`**: `neuro_symbolic_qubo_audit`, `verifiable_edge_scorer`, `se3_motion_audit`.
+- **15 tools in `2.8.0`**: `xl_mind_info`, `xl_mind_doctor`, `xl_mind_solve_qubo`, `xl_mind_optimize_vertical`, `xl_mind_verify_receipt`, `xl_mind_tans_compress`, `xl_mind_tans_decompress`, `xl_mind_tans_cycle_check`, `xl_mind_lie_rollout`, `xl_mind_pot_verify`, `xl_mind_plan_se3`, `xl_mind_check_xl`, `xl_mind_verify_wasm`, `xl_mind_verify_chain`, `xl_mind_conformal_predict`.
+- **4 resources + 2 URI templates in `2.8.0`**: `xl-mind://info`, `xl-mind://doctor`, `xl-mind://headers`, `xl-mind://lean-proofs` (`xl-mind://header/{name}`, `xl-mind://stdlib/{mod}`).
+- **3 prompts in `2.8.0`**: `neuro_symbolic_qubo_audit`, `verifiable_edge_scorer`, `se3_motion_audit`.
 - **Registry manifests**: [`mcp-server.json`](../mcp-server.json), [`smithery.yaml`](../smithery.yaml) (stdio `xl-mind-mcp`).
 
 ## Auditable Verticals & SE(3) Receipts (`xlc_core/verticals.py`, `xl-mind vertical|se3`)

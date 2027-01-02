@@ -2,7 +2,7 @@
 
 `xlc` ships both the single-command legacy interface and structured subcommands (`build`, `run`, `check`, `test`, `fmt`, `bench`, `cert`, `info`, plus `init` and `doctor`), alongside `xlc-gpu`, `xl-lsp`, `xl-mind`, and `xl-mind-mcp`.
 
-Current release: `2.7.0`.
+Current release: `2.8.0`.
 
 ## Environment & toolchain check
 
@@ -36,22 +36,23 @@ Runs `Parser.parse_all()` + `Checker.check_all()` and reports **all** syntax, ty
 ## Property-based kernel testing (`xlc test` / `--check-props`)
 
 ```bash
-xlc test module.xl [-I dir ...] [--prop-runs 200] [--prop-seed 20261228] [--prop-json prop.json] \
+xlc test module.xl [-I dir ...] [--json] [--prop-runs 200] [--prop-seed 20261228] [--prop-json prop.json] \
     [--bounds-check] [--cert-json cert.json ...] [--cert-pubkey hex_or_path] [--require-cert-sig]
 ```
 
-Compiles `@prop` kernels (scalars as well as static and dynamic arrays with linked `usize` dims) strictly inside a temporary directory and runs deterministic SIMD-tail-stratified random + boundary trials with two-stage counterexample shrinking (dims then elements). With `--prop-json`, writes a signed `xlc.propcheck.v1` receipt (`receipt_sha256`).
+Compiles `@prop` kernels (scalars as well as static and dynamic arrays with linked `usize` dims) strictly inside a temporary directory and runs deterministic SIMD-tail-stratified random + boundary trials with two-stage counterexample shrinking (dims then elements). `--json` prints a structured `xl.test.v1` report (`ok`, `total`, `passed`, `failed`, `cases`) to `stdout`; with `--prop-json`, writes a signed `xlc.propcheck.v1` receipt (`receipt_sha256`).
 
 ## Canonical formatting (`xlc fmt`)
 
 ```bash
-xlc fmt [files... | -] [--check] [--diff] [-w | --write] [--indent 4]
+xlc fmt [files... | -] [--check] [--diff] [--json] [-w | --write] [--indent 4]
 ```
 
 Applies the canonical idempotent XL formatter (`xlc_core.fmt.format_document`, shared with `xl-lsp`), preserving `//` and `/* */` comments and string literals verbatim:
 - Default (no flags): prints formatted output to `stdout` (accepts `-` or empty args for `stdin`).
 - `--check`: exits `1` if any file would be reformatted, `0` if already formatted.
 - `--diff`: prints a unified diff of formatting changes.
+- `--json`: prints a structured `xl.fmt.v1` report (`ok`, `check`, `files: [{path, changed}]`) to `stdout`.
 - `-w` / `--write`: rewrites files in place.
 - `--indent N`: indentation width in spaces (default `4`).
 
@@ -149,7 +150,7 @@ xl-mind-mcp --print-config   # print copy-pasteable mcpServers JSON
 xl-mind-mcp                  # run stdio server
 ```
 
-See [`docs/MCP.md`](MCP.md) for tools (12 tools incl. `xl_mind_check_xl`), resources, prompts, client configs, and security notes.
+See [`docs/MCP.md`](MCP.md) for tools (15 tools incl. `xl_mind_verify_wasm`, `xl_mind_verify_chain`, `xl_mind_conformal_predict`, `xl_mind_check_xl`), resources & templates, prompts, client configs, and security notes.
 
 ## Legacy compilation flags
 

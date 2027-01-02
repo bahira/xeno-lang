@@ -11,6 +11,8 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -21,7 +23,67 @@ from .lexer import lex
 from .parser import Parser
 from .paths import default_c_flags, find_lib_dir, find_runtime_dir
 
-_MEM_CACHE: dict[str, Any] = {}
+_DEFAULT_MEM_CACHE_MAX = 128
+
+
+def _mem_cache_max() -> int:
+    raw = os.environ.get("XL_JIT_MEM_CACHE_MAX")
+    if raw is None or raw.strip() == "":
+        return _DEFAULT_MEM_CACHE_MAX
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _DEFAULT_MEM_CACHE_MAX
+
+
+_CACHE_LOCK = threading.RLock()
+_MEM_CACHE: OrderedDict[str, Any] = OrderedDict()
+_CACHE_HITS = 0
+_CACHE_MISSES = 0
+_CACHE_EVICTIONS = 0
+
+
+def _drop_sys_module(cache_id: str, mod: Any) -> None:
+    mod_name = cache_id.rsplit(":", 1)[-1]
+    if sys.modules.get(mod_name) is mod:
+        sys.modules.pop(mod_name, None)
+
+
+def cache_stats() -> dict[str, int]:
+    """Return in-memory JIT LRU cache occupancy and counter statistics."""
+    with _CACHE_LOCK:
+        return {
+            "entries": len(_MEM_CACHE),
+            "max_entries": _mem_cache_max(),
+            "hits": _CACHE_HITS,
+            "misses": _CACHE_MISSES,
+            "evictions": _CACHE_EVICTIONS,
+        }
+
+
+def clear_cache(*, clear_disk: bool = False, cache_dir: Optional[str | Path] = None) -> int:
+    """Clear the in-memory JIT cache (and optionally disk cache contents).
+
+    Returns the number of evicted in-memory entries.
+    """
+    global _CACHE_HITS, _CACHE_MISSES, _CACHE_EVICTIONS
+    with _CACHE_LOCK:
+        removed = len(_MEM_CACHE)
+        for cache_id, mod in list(_MEM_CACHE.items()):
+            _drop_sys_module(cache_id, mod)
+        _MEM_CACHE.clear()
+        _CACHE_HITS = 0
+        _CACHE_MISSES = 0
+        _CACHE_EVICTIONS = 0
+    if clear_disk:
+        base_dir = Path(cache_dir) if cache_dir is not None else (Path(tempfile.gettempdir()) / "xl_jit_cache")
+        if base_dir.is_dir():
+            for child in list(base_dir.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink(missing_ok=True)
+    return removed
 
 
 def _sha256_file(path: Path) -> str:
@@ -187,9 +249,15 @@ def compile_and_load(
     mod_name = f"_xl_jit_{key}"
     py_path = mod_dir / f"{mod_name}.py"
 
+    global _CACHE_HITS, _CACHE_MISSES, _CACHE_EVICTIONS
     cache_id = f"{mod_dir.resolve()}:{mod_name}"
-    if cache_id in _MEM_CACHE:
-        return _MEM_CACHE[cache_id]
+    with _CACHE_LOCK:
+        cached = _MEM_CACHE.get(cache_id)
+        if cached is not None:
+            _MEM_CACHE.move_to_end(cache_id)
+            _CACHE_HITS += 1
+            return cached
+        _CACHE_MISSES += 1
 
     if not py_path.is_file():
         tmp_dir = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=str(base_dir)))
@@ -222,14 +290,30 @@ def compile_and_load(
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
 
-    spec = importlib.util.spec_from_file_location(mod_name, py_path)
-    if spec is None or spec.loader is None:
-        raise XLError(f"xlc.jit: failed to load generated module {py_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
-    _MEM_CACHE[cache_id] = mod
-    return mod
+    with _CACHE_LOCK:
+        existing = _MEM_CACHE.get(cache_id)
+        if existing is not None:
+            _MEM_CACHE.move_to_end(cache_id)
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, py_path)
+        if spec is None or spec.loader is None:
+            raise XLError(f"xlc.jit: failed to load generated module {py_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            if sys.modules.get(mod_name) is mod:
+                sys.modules.pop(mod_name, None)
+            raise
+        _MEM_CACHE[cache_id] = mod
+        _MEM_CACHE.move_to_end(cache_id)
+        max_entries = _mem_cache_max()
+        while len(_MEM_CACHE) > max_entries:
+            evicted_id, evicted_mod = _MEM_CACHE.popitem(last=False)
+            _CACHE_EVICTIONS += 1
+            _drop_sys_module(evicted_id, evicted_mod)
+        return mod
 
 
 def jit(

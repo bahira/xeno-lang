@@ -4,12 +4,12 @@
 
 | Version | Supported |
 |---|---|
-| 2.7.x | yes |
+| 2.8.x | yes |
 | 2.6.x | no |
 | 2.5.x | no |
 | 2.4.x and older | no |
 
-Security fixes are developed against the latest 2.7.x release (`2.7.0`, matching
+Security fixes are developed against the latest 2.8.x release (`2.8.0`, matching
 `xlc --version`). Users should upgrade before reporting issues against older
 releases.
 

@@ -1,0 +1,151 @@
+// lib/symplectic.xl — Clean-room FP64 Hamiltonian / symplectic integrators:
+// harmonic oscillator energy, Störmer-Verlet (2nd-order), Yoshida-4 (4th-order
+// triple-Verlet), and 2D Kepler Störmer-Verlet (angular momentum conserving).
+//
+// SPDX-License-Identifier: MIT
+//
+// XL expresses runtime buffer extents via dynamic-shape `usize` parameters bound
+// to arrays (compiling to flat C99 pointers and 0-import WASM32 SIMD128).
+
+// Total Hamiltonian H = sum_{i=0..n-1} 0.5 * (p[i]^2 + omega2 * q[i]^2).
+@export
+@pure
+@no_alloc
+@no_io
+fn hamiltonian_oscillator_energy_f64(
+  q: f64[n],
+  p: f64[n],
+  omega2: f64,
+  n: usize
+) -> f64 {
+  if n == 0 { return 0.0 }
+  let energy: f64 = 0.0
+  for i in 0..n {
+    let qi: f64 = q[i]
+    let pi: f64 = p[i]
+    energy += 0.5 * (pi * pi + omega2 * qi * qi)
+  }
+  return energy
+}
+
+// 2nd-order Störmer-Verlet (drift-kick-drift) for n decoupled harmonic oscillators:
+//   q += (dt/2) * p;  p -= dt * omega2 * q;  q += (dt/2) * p
+// Each shear preserves phase-space area (det = 1).
+@export
+@no_alloc
+@no_io
+fn symplectic_verlet_oscillator_f64(
+  q: f64[n],
+  p: f64[n],
+  omega2: f64,
+  dt: f64,
+  steps: i64,
+  n: usize
+) -> void {
+  if n == 0 || steps <= 0 { return }
+  let half_dt: f64 = 0.5 * dt
+  let kick_c: f64 = dt * omega2
+  for i in 0..n {
+    let qi: f64 = q[i]
+    let pi: f64 = p[i]
+    let s: i64 = 0
+    while s < steps {
+      qi += half_dt * pi
+      pi -= kick_c * qi
+      qi += half_dt * pi
+      s += 1
+    }
+    q[i] = qi
+    p[i] = pi
+  }
+}
+
+// 4th-order Yoshida triple-Verlet composition for n decoupled harmonic oscillators:
+//   w1 = 1 / (2 - 2^(1/3)),   w0 = -2^(1/3) / (2 - 2^(1/3))
+//   c1 = c4 = w1 / 2,         c2 = c3 = (w0 + w1) / 2
+//   d1 = d3 = w1,             d2 = w0
+@export
+@no_alloc
+@no_io
+fn symplectic_yoshida4_oscillator_f64(
+  q: f64[n],
+  p: f64[n],
+  omega2: f64,
+  dt: f64,
+  steps: i64,
+  n: usize
+) -> void {
+  if n == 0 || steps <= 0 { return }
+  let cbrt2: f64 = 1.2599210498948732
+  let denom: f64 = 2.0 - cbrt2
+  let w1: f64 = 1.0 / denom
+  let w0: f64 = -cbrt2 / denom
+  let c1: f64 = 0.5 * w1
+  let c2: f64 = 0.5 * (w0 + w1)
+  let d1: f64 = w1
+  let d2: f64 = w0
+
+  let a1: f64 = c1 * dt
+  let a2: f64 = c2 * dt
+  let b1: f64 = d1 * dt * omega2
+  let b2: f64 = d2 * dt * omega2
+
+  for i in 0..n {
+    let qi: f64 = q[i]
+    let pi: f64 = p[i]
+    let s: i64 = 0
+    while s < steps {
+      qi += a1 * pi
+      pi -= b1 * qi
+      qi += a2 * pi
+      pi -= b2 * qi
+      qi += a2 * pi
+      pi -= b1 * qi
+      qi += a1 * pi
+      s += 1
+    }
+    q[i] = qi
+    p[i] = pi
+  }
+}
+
+// 2D Kepler Störmer-Verlet (kick-drift-kick) under H = 0.5*|p|^2 - mu/|q|.
+// Conserves angular momentum Lz = q[0]*p[1] - q[1]*p[0] to floating-point rounding.
+// Halts early if |q|^2 is non-positive or non-finite.
+@export
+@no_alloc
+@no_io
+fn symplectic_kepler_step_f64(
+  q: f64[2],
+  p: f64[2],
+  mu: f64,
+  dt: f64,
+  steps: i64
+) -> void {
+  if steps <= 0 { return }
+  let qx: f64 = q[0]
+  let qy: f64 = q[1]
+  let px: f64 = p[0]
+  let py: f64 = p[1]
+  let half_dt: f64 = 0.5 * dt
+  let s: i64 = 0
+  while s < steps {
+    let r2: f64 = qx * qx + qy * qy
+    if !(r2 > 0.0) { break }
+    let ir3: f64 = mu / (r2 * sqrt(r2))
+    px -= half_dt * ir3 * qx
+    py -= half_dt * ir3 * qy
+    qx += dt * px
+    qy += dt * py
+    let r2_next: f64 = qx * qx + qy * qy
+    if !(r2_next > 0.0) { break }
+    let ir3_next: f64 = mu / (r2_next * sqrt(r2_next))
+    px -= half_dt * ir3_next * qx
+    py -= half_dt * ir3_next * qy
+    s += 1
+  }
+  q[0] = qx
+  q[1] = qy
+  p[0] = px
+  p[1] = py
+}

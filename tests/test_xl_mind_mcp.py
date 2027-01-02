@@ -34,6 +34,9 @@ EXPECTED_TOOLS = {
     "xl_mind_pot_verify",
     "xl_mind_plan_se3",
     "xl_mind_check_xl",
+    "xl_mind_verify_wasm",
+    "xl_mind_verify_chain",
+    "xl_mind_conformal_predict",
 }
 
 EXPECTED_RESOURCES = {
@@ -191,7 +194,7 @@ def test_stdio_ndjson_framing_batch_and_errors():
     assert r_init["id"] == 1
     assert r_init["result"]["protocolVersion"] == "2025-06-18"
     assert r_init["result"]["serverInfo"]["name"] == "xl-mind-mcp"
-    assert r_init["result"]["serverInfo"]["version"] == "2.7.0"
+    assert r_init["result"]["serverInfo"]["version"] == "2.8.0"
     assert set(r_init["result"]["capabilities"].keys()) == {"tools", "resources", "prompts"}
 
     assert r_ping == {"jsonrpc": "2.0", "id": 2, "result": {}}
@@ -524,7 +527,7 @@ def test_cli_print_config_and_self_test():
     summary = json.loads(st_proc.stdout)
     assert summary["ok"] is True
     assert summary["protocol_version"] == "2025-06-18"
-    assert summary["tool_count"] == 12
+    assert summary["tool_count"] == 15
     assert summary["doctor_ok"] is True
     assert summary["qubo_ok"] is True
 
@@ -536,7 +539,7 @@ def test_tool_plan_se3_and_errors():
     t_list = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert isinstance(t_list, dict)
     tools = t_list["result"]["tools"]
-    assert len(tools) == 12
+    assert len(tools) == 15
     by_name = {t["name"]: t for t in tools}
     assert "xl_mind_plan_se3" in by_name
     schema = by_name["xl_mind_plan_se3"]["inputSchema"]

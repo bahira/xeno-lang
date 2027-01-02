@@ -1564,12 +1564,23 @@ def _pack_mat_q8h(mat: np.ndarray, group: int, wq: np.ndarray, ws: np.ndarray, q
     inv_g = 1.0 / float(group)
     for r0 in range(0, M, chunk_rows):
         r1 = min(M, r0 + chunk_rows)
-        rot = _fwht_unnorm_f64(mat[r0:r1], group)
+        chunk = mat[r0:r1]
+        if not np.isfinite(chunk).all():
+            cg = chunk.reshape((r1 - r0) * ng, group).copy()
+            bad = ~np.isfinite(cg).all(axis=1)
+            cg[bad] = 0.0
+            chunk = cg.reshape(r1 - r0, N)
+        rot = _fwht_unnorm_f64(chunk, group)
         rg = rot.reshape((r1 - r0) * ng, group)
-        amax = np.abs(rg).max(axis=1)
-        sc_raw = np.where(amax > 0.0, amax / 127.0, 1.0)
-        q = np.clip(np.rint(rg / sc_raw[:, None]), -127.0, 127.0).astype(np.int8)
-        sc = np.where(amax > 0.0, sc_raw * inv_g, 0.0).astype(np.float32)
+        rg_clean = np.where(np.isfinite(rg), rg, 0.0)
+        amax = np.abs(rg_clean).max(axis=1)
+        raw_sc = amax / 127.0
+        valid = np.isfinite(raw_sc) & (raw_sc > 0.0)
+        sc_raw = np.where(valid, raw_sc, 1.0)
+        q_f = np.clip(np.rint(rg_clean / sc_raw[:, None]), -127.0, 127.0)
+        q_f = np.where(np.isfinite(q_f), q_f, 0.0)
+        q = q_f.astype(np.int8)
+        sc = np.where(valid, sc_raw * inv_g, 0.0).astype(np.float32)
         wq[qoff + r0 * N:qoff + r1 * N] = q.ravel()
         ws[soff + r0 * ng:soff + r1 * ng] = sc
 

@@ -134,7 +134,7 @@ def run_demo() -> dict[str, Any]:
             {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "xl-mind-audit-demo", "version": "2.7.0"},
+                "clientInfo": {"name": "xl-mind-audit-demo", "version": "2.8.0"},
             },
         )
         server_info = init_res.get("serverInfo", {})

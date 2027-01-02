@@ -3,20 +3,20 @@
 
 Zero-dependency stdio MCP `2025-06-18` JSON-RPC 2.0 server bundled with `xl-lang`. Auto-detects and echoes NDJSON (`\n`-delimited) or `Content-Length` framing; diagnostics go strictly to stderr.
 
-- **Package:** `xl-lang==2.7.0` (Python `>=3.10`, `dependencies = []`)
-- **Server:** `xl-mind-mcp` v`2.7.0` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
+- **Package:** `xl-lang==2.8.0` (Python `>=3.10`, `dependencies = []`)
+- **Server:** `xl-mind-mcp` v`2.8.0` | **Protocol:** `2025-06-18` | **Transport:** `stdio`
 - **Source:** [`xlc_core/mcp_mind.py`](../xlc_core/mcp_mind.py), [`xl_mind_mcp.py`](../xl_mind_mcp.py), [`xlc_core/verticals.py`](../xlc_core/verticals.py)
 - **Manifest:** [`mcp-server.json`](../mcp-server.json), [`smithery.yaml`](../smithery.yaml)
 
 ## Install & Verify
 
 ```bash
-pip install xl-lang==2.7.0
+pip install xl-lang==2.8.0
 xl-mind-mcp --self-test
 xl-mind-mcp --print-config
 ```
 
-`--self-test` executes an in-process `initialize` handshake, checks `tools/list` (12 tools), runs `xl_mind_doctor`, and solves an `NQ=4` Ising instance verified against brute force.
+`--self-test` executes an in-process `initialize` handshake, checks `tools/list` (15 tools with `outputSchema`), `resources/templates/list`, depth DoS guard (`-32602`), `structuredContent`, runs `xl_mind_doctor`, and solves an `NQ=4` Ising instance verified against brute force.
 
 ## Client Configurations
 
@@ -77,7 +77,7 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 
 ## Capabilities
 
-### Tools (12)
+### Tools (15)
 
 | Tool | Purpose | Key Arguments |
 | --- | --- | --- |
@@ -93,8 +93,13 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 | `xl_mind_pot_verify` | Verify freestanding 0-import WASM32 SIMD128 Proof-of-Thought binary (with tamper check & optional signing) | optional `wasm_path`, `tamper` (`none`/`logit`/`weight`/`state`/`nonce`), `sign_seed_hex` |
 | `xl_mind_plan_se3` | Plan certified hybrid SE(3) Lie transport + QUBO contact schedule with Block-SO(3) latent state and optional `xl.mind.se3.receipt.v1` receipt | optional `scenario` (`quadruped_gait`/`drone_6dof_dock`/`arm_grasp`), `horizon` (`1..24`), `switch_penalty`, `max_nodes`, `latent_dim` (`0..64`), `emit_receipt`, `sign_seed_hex` |
 | `xl_mind_check_xl` | Multi-error `.xl` syntax, type, purity, and capability checker over MCP | `.xl` source `source`, optional `filename` |
+| `xl_mind_verify_wasm` | Adversarial WASM zero-import, `0xFD` SIMD128, start-section, duplicate-export, memory-limit & SHA-256 auditor | `path` or `wasm_base64` (`<= 4 MiB`) |
+| `xl_mind_verify_chain` | Verify Merkle-linked decision receipt chains (`prev_receipt_sha256`, monotonic `chain.index`, Ed25519 signatures) | `receipts` |
+| `xl_mind_conformal_predict` | Pure-stdlib exact `Fraction` finite-sample split-conformal prediction quantile & optional signed `xl.mind.conformal.receipt.v1` | `calibration_scores`, `alpha`, optional `candidate_scores`, `point_prediction`, `sign`, `sign_seed_hex` |
 
-### Resources (4)
+All 15 tools expose MCP `2025-06-18` `outputSchema` definitions and return both `content` (text JSON) and `structuredContent` on success. Incoming JSON-RPC requests enforce an iterative nesting-depth DoS guard (`<= 64`, returning `-32602`).
+
+### Resources (4) & Resource Templates (2)
 
 | URI | MIME Type | Contents |
 | --- | --- | --- |
@@ -102,6 +107,8 @@ Add to your Antigravity MCP config (`mcp_config.json`):
 | `xl-mind://doctor` | `application/json` | Live self-test diagnostics across core C headers and optional WASM assets |
 | `xl-mind://headers` | `application/json` | Installed `share/xl/runtime/*.h` headers with byte sizes and SHA-256 digests |
 | `xl-mind://lean-proofs` | `application/json` | Machine-checked Lean 4 proof manifest/status from `proofs/XenoMind.lean` |
+| `xl-mind://header/{name}` | `text/plain` | Individual bundled `runtime/*.h` header via `resources/templates/list` (path-traversal blocked) |
+| `xl-mind://stdlib/{mod}` | `text/plain` | Individual bundled `lib/*.xl` stdlib module via `resources/templates/list` (path-traversal blocked) |
 
 ### Prompts (3)
 
@@ -168,7 +175,7 @@ For listing on **Smithery**, **PulseMCP**, or **`modelcontextprotocol/servers`**
 ```json
 {
   "name": "xl-mind-mcp",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "protocolVersion": "2025-06-18",
   "package": "xl-lang",
   "transport": "stdio",

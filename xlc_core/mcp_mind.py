@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Sequence
 
 from xlc_core import mind
-from xlc_core.paths import find_runtime_dir
+from xlc_core.paths import find_lib_dir, find_proofs_dir, find_runtime_dir
 
 __all__ = [
     "PROTOCOL_VERSION",
@@ -29,6 +30,7 @@ __all__ = [
     "SERVER_VERSION",
     "TOOLS",
     "RESOURCES",
+    "RESOURCE_TEMPLATES",
     "PROMPTS",
     "McpMindServer",
     "print_client_config",
@@ -38,7 +40,7 @@ __all__ = [
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "xl-mind-mcp"
-SERVER_VERSION = "2.7.0"
+SERVER_VERSION = "2.8.0"
 
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
@@ -55,7 +57,9 @@ _MAX_BLOCK_SIZE = 64
 _MAX_SWEEPS = 1000
 _MAX_NODES = 100_000_000
 _MAX_LIE_STEPS = 10_000
+_MAX_JSON_DEPTH = 64
 _MAX_WASM_BYTES = 16 * 1024 * 1024
+_MAX_VERIFY_WASM_B64_BYTES = 4 * 1024 * 1024  # 4 MiB decoded guard for xl_mind_verify_wasm base64
 _SIGN_SEED_ENV = "XL_MIND_ED25519_SEED_HEX"
 _ALLOW_WASM_DIRS_ENV = "XL_MIND_ALLOW_WASM_DIRS"
 _VALID_DOMAINS = ("portfolio", "placement", "scheduling")
@@ -251,8 +255,11 @@ def _decode_b64(val: Any, name: str) -> bytes:
 
 
 def _default_allow_wasm_dirs() -> tuple[Path, ...]:
+    from xlc_core.paths import find_assets_dir
+
     dirs: list[Path] = [
         (mind._repo_root() / "docs" / "assets").resolve(strict=False),
+        find_assets_dir().resolve(strict=False),
         mind._cache_dir().resolve(strict=False),
     ]
     raw_env = os.environ.get(_ALLOW_WASM_DIRS_ENV, "")
@@ -261,7 +268,11 @@ def _default_allow_wasm_dirs() -> tuple[Path, ...]:
             entry = entry.strip()
             if entry:
                 dirs.append(Path(entry).expanduser().resolve(strict=False))
-    return tuple(dirs)
+    dedup: list[Path] = []
+    for d in dirs:
+        if d not in dedup:
+            dedup.append(d)
+    return tuple(dedup)
 
 
 def _validate_wasm_path(
@@ -292,6 +303,27 @@ def _resolve_sign_seed_hex(args: dict[str, Any]) -> str | None:
     if env_seed:
         return env_seed.strip()
     return None
+
+
+def _check_json_depth(obj: Any, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    """Reject JSON values nested deeper than `max_depth` containers (iterative DoS guard)."""
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum of {max_depth}")
+            for val in cur.values():
+                if isinstance(val, (dict, list)):
+                    stack.append((val, next_depth))
+        elif isinstance(cur, list):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum of {max_depth}")
+            for val in cur:
+                if isinstance(val, (dict, list)):
+                    stack.append((val, next_depth))
 
 
 def _rpc_result(msg_id: Any, result: Any) -> dict[str, Any]:
@@ -326,6 +358,17 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {},
             "additionalProperties": False,
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "version": {"type": "string"},
+                "xpv4_abi": {"type": "string"},
+                "runtime_dir": {"type": "string"},
+                "cache_dir": {"type": "string"},
+            },
+            "required": ["name", "xpv4_abi"],
+        },
     },
     {
         "name": "xl_mind_doctor",
@@ -334,6 +377,15 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {},
             "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "checks": {"type": "object"},
+                "elapsed_ms": {"type": "number"},
+            },
+            "required": ["ok"],
         },
     },
     {
@@ -355,6 +407,19 @@ TOOLS: list[dict[str, Any]] = [
                 {"required": ["Q"]},
             ],
             "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "certified": {"type": "boolean"},
+                "best_mask": {"type": "integer"},
+                "best_bits": {"type": "array"},
+                "best_energy": {"type": "number"},
+                "best_qubo": {"type": "number"},
+                "nodes_visited": {"type": "integer"},
+                "solver": {"type": "string"},
+            },
+            "required": ["certified"],
         },
     },
     {
@@ -380,6 +445,16 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["domain", "payload"],
             "additionalProperties": False,
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "schema": {"type": "string"},
+                "certified": {"type": "boolean"},
+                "audit": {"type": "object"},
+                "receipt_sha256": {"type": "string"},
+            },
+            "required": ["schema", "certified"],
+        },
     },
     {
         "name": "xl_mind_verify_receipt",
@@ -391,6 +466,17 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["receipt"],
             "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "schema": {"type": ["string", "null"]},
+                "digest_ok": {"type": "boolean"},
+                "signature_ok": {"type": ["boolean", "null"]},
+                "errors": {"type": "array"},
+            },
+            "required": ["ok"],
         },
     },
     {
@@ -404,6 +490,16 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["data_b64"],
             "additionalProperties": False,
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "compressed_b64": {"type": "string"},
+                "in_bytes": {"type": "integer"},
+                "out_bytes": {"type": "integer"},
+                "ratio": {"type": "number"},
+            },
+            "required": ["compressed_b64", "in_bytes", "out_bytes", "ratio"],
+        },
     },
     {
         "name": "xl_mind_tans_decompress",
@@ -415,6 +511,15 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["compressed_b64"],
             "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "data_b64": {"type": "string"},
+                "in_bytes": {"type": "integer"},
+                "out_bytes": {"type": "integer"},
+            },
+            "required": ["data_b64", "in_bytes", "out_bytes"],
         },
     },
     {
@@ -442,6 +547,16 @@ TOOLS: list[dict[str, Any]] = [
             ],
             "additionalProperties": False,
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "is_cycle": {"type": "boolean"},
+                "best_lag": {"type": ["integer", "null"]},
+                "best_ratio": {"type": ["number", "null"]},
+                "threshold": {"type": "number"},
+            },
+            "required": ["is_cycle"],
+        },
     },
     {
         "name": "xl_mind_lie_rollout",
@@ -455,6 +570,16 @@ TOOLS: list[dict[str, Any]] = [
                 "backtrack": {"type": "boolean"},
             },
             "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "dim": {"type": "integer"},
+                "steps": {"type": "integer"},
+                "norm_drift": {"type": "number"},
+                "backtrack_l2": {"type": ["number", "null"]},
+            },
+            "required": ["norm_drift"],
         },
     },
     {
@@ -474,6 +599,20 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "zero_imports": {"type": "boolean"},
+                "has_simd128": {"type": "boolean"},
+                "schema": {"type": "string"},
+                "receipt_sha256": {"type": "string"},
+            },
+            "oneOf": [
+                {"required": ["ok"]},
+                {"required": ["schema", "receipt_sha256"]},
+            ],
         },
     },
     {
@@ -498,6 +637,17 @@ TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "scenario": {"type": "string"},
+                "horizon": {"type": "integer"},
+                "certified": {"type": "boolean"},
+                "schema": {"type": "string"},
+                "receipt_sha256": {"type": "string"},
+            },
+            "required": ["certified"],
+        },
     },
     {
         "name": "xl_mind_check_xl",
@@ -510,6 +660,119 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["source"],
             "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "error_count": {"type": "integer"},
+                "errors": {"type": "array"},
+                "exports": {"type": "array"},
+                "structs": {"type": "array"},
+            },
+            "required": ["ok", "error_count", "errors", "exports", "structs"],
+        },
+    },
+    {
+        "name": "xl_mind_verify_wasm",
+        "description": "Audit a WASM32 binary (path or base64, max 4 MiB) for zero imports, SIMD128 opcodes, start section, duplicate exports, memory limits, and SHA-256.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "wasm_base64": {"type": "string"},
+            },
+            "oneOf": [
+                {"required": ["path"]},
+                {"required": ["wasm_base64"]},
+            ],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "sha256": {"type": "string"},
+                "bytes": {"type": "integer"},
+                "version": {"type": "integer"},
+                "imports": {"type": "integer"},
+                "exports": {"type": "array", "items": {"type": "string"}},
+                "has_simd128": {"type": "boolean"},
+                "has_start_section": {"type": "boolean"},
+                "duplicate_exports": {"type": "array", "items": {"type": "string"}},
+                "memory_limits": {"type": "array"},
+            },
+            "required": [
+                "ok",
+                "sha256",
+                "bytes",
+                "version",
+                "imports",
+                "exports",
+                "has_simd128",
+                "has_start_section",
+                "duplicate_exports",
+                "memory_limits",
+            ],
+        },
+    },
+    {
+        "name": "xl_mind_verify_chain",
+        "description": "Verify a tamper-evident Merkle receipt chain via xlc_core.verticals.verify_receipt_chain.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receipts": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["receipts"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "length": {"type": "integer"},
+                "chain_head_sha256": {"type": ["string", "null"]},
+                "results": {"type": "array"},
+                "errors": {"type": "array"},
+            },
+            "required": ["ok", "length", "chain_head_sha256", "results", "errors"],
+        },
+    },
+    {
+        "name": "xl_mind_conformal_predict",
+        "description": "Compute exact finite-sample split-conformal quantile/set/interval using Fraction arithmetic, with optional Ed25519 receipt signing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "calibration_scores": _NUMBER_ARRAY,
+                "alpha": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                "candidate_scores": _NUMBER_ARRAY,
+                "point_prediction": {"type": "number"},
+                "sign": {"type": "boolean"},
+                "sign_seed_hex": {"type": "string"},
+            },
+            "required": ["calibration_scores", "alpha"],
+            "additionalProperties": False,
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "n_cal": {"type": "integer"},
+                "alpha": {"type": "number"},
+                "alpha_exact": {"type": "string"},
+                "target_coverage": {"type": "number"},
+                "k": {"type": "integer"},
+                "unbounded": {"type": "boolean"},
+                "q_hat": {"type": ["number", "null"]},
+                "schema": {"type": "string"},
+                "receipt_sha256": {"type": "string"},
+                "signature": {"type": "object"},
+            },
+            "required": ["n_cal", "alpha", "alpha_exact", "k", "unbounded", "q_hat"],
         },
     },
 ]
@@ -542,6 +805,21 @@ RESOURCES: list[dict[str, Any]] = [
         "name": "XENO-MIND Lean 4 Proofs",
         "description": "Static summary of proofs/XenoMind.lean theorem counts, toolchain pin, imports, and forbidden-keyword status.",
         "mimeType": "application/json",
+    },
+]
+
+RESOURCE_TEMPLATES: list[dict[str, Any]] = [
+    {
+        "uriTemplate": "xl-mind://header/{name}",
+        "name": "XENO-MIND Runtime Header Source",
+        "description": "Read a single installed runtime header file by filename (e.g. xl_qubo_bnb.h).",
+        "mimeType": "text/x-c",
+    },
+    {
+        "uriTemplate": "xl-mind://stdlib/{mod}",
+        "name": "XENO-MIND Stdlib XL Module",
+        "description": "Read a single installed stdlib .xl module by name (e.g. tensor or tensor.xl).",
+        "mimeType": "text/plain",
     },
 ]
 
@@ -899,6 +1177,177 @@ def _tool_check_xl(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_verify_wasm(
+    args: dict[str, Any],
+    *,
+    allow_wasm_dirs: Sequence[Path] | None = None,
+) -> dict[str, Any]:
+    has_path = "path" in args and args["path"] is not None
+    has_b64 = "wasm_base64" in args and args["wasm_base64"] is not None
+    if has_path == has_b64:
+        raise ValueError("Provide exactly one of path or wasm_base64")
+
+    if has_path:
+        path_str = _require_str(args["path"], "path")
+        if not path_str:
+            raise ValueError("path must be a non-empty string")
+        allowed = allow_wasm_dirs if allow_wasm_dirs is not None else _default_allow_wasm_dirs()
+        validated_path = _validate_wasm_path(path_str, allowed)
+        with Path(validated_path).open("rb") as fh:
+            raw = fh.read(_MAX_WASM_BYTES + 1)
+        if len(raw) > _MAX_WASM_BYTES:
+            raise ValueError(f"WASM binary exceeds maximum size of {_MAX_WASM_BYTES} bytes")
+    else:
+        b64_text = _require_str(args["wasm_base64"], "wasm_base64")
+        max_b64_len = ((_MAX_VERIFY_WASM_B64_BYTES + 2) // 3) * 4
+        if len(b64_text) > max_b64_len:
+            raise ValueError(
+                f"wasm_base64 exceeds maximum decoded size of {_MAX_VERIFY_WASM_B64_BYTES} bytes"
+            )
+        raw = _decode_b64(b64_text, "wasm_base64")
+        if len(raw) > _MAX_VERIFY_WASM_B64_BYTES:
+            raise ValueError(
+                f"WASM binary exceeds maximum size of {_MAX_VERIFY_WASM_B64_BYTES} bytes"
+            )
+
+    from xlc_core.wasm import verify_wasm_zero_imports
+
+    info = verify_wasm_zero_imports(raw)
+    has_start = bool(info.get("has_start_section", False))
+    dup_exports = list(info.get("duplicate_exports", []))
+    mem_limits = list(info.get("memory_limits", []))
+    imports = int(info["imports"])
+    ok = (imports == 0) and (not has_start) and (len(dup_exports) == 0)
+    return {
+        "ok": ok,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": int(info["bytes"]),
+        "version": int(info["version"]),
+        "imports": imports,
+        "exports": list(info["exports"]),
+        "has_simd128": bool(info["has_simd128"]),
+        "has_start_section": has_start,
+        "duplicate_exports": dup_exports,
+        "memory_limits": mem_limits,
+    }
+
+
+def _tool_verify_chain(args: dict[str, Any]) -> dict[str, Any]:
+    if "receipts" not in args:
+        raise ValueError("receipts is required")
+    receipts = args["receipts"]
+    if not isinstance(receipts, list) or not all(isinstance(r, dict) for r in receipts):
+        raise ValueError("receipts must be an array of objects")
+
+    try:
+        from xlc_core.verticals import verify_receipt_chain
+    except ImportError:
+        return {
+            "ok": False,
+            "length": len(receipts),
+            "chain_head_sha256": None,
+            "results": [],
+            "errors": ["xlc_core.verticals.verify_receipt_chain is unavailable"],
+        }
+    return verify_receipt_chain(receipts)
+
+
+def _tool_conformal_predict(args: dict[str, Any]) -> dict[str, Any]:
+    if "calibration_scores" not in args:
+        raise ValueError("calibration_scores is required")
+    if "alpha" not in args:
+        raise ValueError("alpha is required")
+
+    raw_cal = args["calibration_scores"]
+    if not isinstance(raw_cal, list) or len(raw_cal) == 0:
+        raise ValueError("calibration_scores must be a non-empty array of finite numbers")
+    cal = [_require_number(x, f"calibration_scores[{i}]") for i, x in enumerate(raw_cal)]
+
+    alpha = _require_number(args["alpha"], "alpha")
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must satisfy 0 < alpha < 1, got {alpha}")
+    alpha_frac = Fraction(str(alpha))
+    if not (Fraction(0) < alpha_frac < Fraction(1)):
+        raise ValueError(f"alpha must satisfy 0 < alpha < 1, got {alpha}")
+
+    n = len(cal)
+    k = math.ceil((n + 1) * (1 - alpha_frac))
+    sorted_cal = sorted(cal)
+    if k > n:
+        unbounded = True
+        q_hat: float | None = None
+    elif k < 1:
+        unbounded = False
+        q_hat = sorted_cal[0]
+    else:
+        unbounded = False
+        q_hat = sorted_cal[k - 1]
+
+    result: dict[str, Any] = {
+        "n_cal": n,
+        "alpha": alpha,
+        "alpha_exact": str(alpha_frac),
+        "target_coverage": float(1 - alpha_frac),
+        "k": k,
+        "unbounded": unbounded,
+        "q_hat": q_hat,
+    }
+
+    if "candidate_scores" in args and args["candidate_scores"] is not None:
+        raw_cands = args["candidate_scores"]
+        if not isinstance(raw_cands, list):
+            raise ValueError("candidate_scores must be an array of finite numbers")
+        cands = [_require_number(x, f"candidate_scores[{i}]") for i, x in enumerate(raw_cands)]
+        mask = [True if (unbounded or q_hat is None) else (s <= q_hat) for s in cands]
+        indices = [i for i, inc in enumerate(mask) if inc]
+        result["candidate_scores"] = cands
+        result["prediction_set_mask"] = mask
+        result["prediction_set_indices"] = indices
+        result["prediction_set_size"] = len(indices)
+
+    if "point_prediction" in args and args["point_prediction"] is not None:
+        pt = _require_number(args["point_prediction"], "point_prediction")
+        result["point_prediction"] = pt
+        if unbounded or q_hat is None:
+            result["interval"] = None
+        elif q_hat < 0.0:
+            result["interval"] = []
+        else:
+            result["interval"] = [pt - q_hat, pt + q_hat]
+
+    sign_flag = _require_bool(args["sign"], "sign") if "sign" in args else False
+    has_explicit_seed = "sign_seed_hex" in args and args["sign_seed_hex"] is not None
+    sign_seed_hex: str | None = None
+    if sign_flag or has_explicit_seed:
+        sign_seed_hex = _resolve_sign_seed_hex(args)
+
+    if sign_flag or sign_seed_hex is not None:
+        from xlc_core import ed25519
+
+        if sign_seed_hex is not None:
+            if len(sign_seed_hex) != 64 or not all(ch in "0123456789abcdefABCDEF" for ch in sign_seed_hex):
+                raise ValueError("sign_seed_hex must be exactly 64 hexadecimal characters (32 bytes)")
+            seed = bytes.fromhex(sign_seed_hex)
+            pub = ed25519.public_key_from_seed(seed)
+        else:
+            seed, pub = ed25519.keygen()
+
+        receipt_body = dict(result)
+        receipt_body["schema"] = "xl.mind.conformal.receipt.v1"
+        canon = json.dumps(receipt_body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        digest_hex = hashlib.sha256(canon).hexdigest()
+        sig = ed25519.sign(seed, bytes.fromhex(digest_hex))
+        receipt_body["receipt_sha256"] = digest_hex
+        receipt_body["signature"] = {
+            "alg": "ed25519",
+            "public_key_hex": pub.hex(),
+            "signature_hex": sig.hex(),
+        }
+        return receipt_body
+
+    return result
+
+
 _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "xl_mind_info": _tool_info,
     "xl_mind_doctor": _tool_doctor,
@@ -912,6 +1361,9 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "xl_mind_pot_verify": _tool_pot_verify,
     "xl_mind_plan_se3": _tool_plan_se3,
     "xl_mind_check_xl": _tool_check_xl,
+    "xl_mind_verify_wasm": _tool_verify_wasm,
+    "xl_mind_verify_chain": _tool_verify_chain,
+    "xl_mind_conformal_predict": _tool_conformal_predict,
 }
 
 
@@ -922,6 +1374,8 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 _LEAN_FORBIDDEN_RE = re.compile(r"\b(sorry|axiom|admit|unsafe|implemented_by|extern)\b")
 _LEAN_PUB_THM_RE = re.compile(r"^(?!\s*private\b)\s*(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)", re.M)
 _LEAN_PRIV_THM_RE = re.compile(r"^\s*private\s+(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)", re.M)
+_SAFE_HEADER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.h$")
+_SAFE_MOD_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 
 
 def _list_runtime_headers() -> dict[str, Any]:
@@ -945,7 +1399,7 @@ def _list_runtime_headers() -> dict[str, Any]:
 
 
 def _inspect_lean_proofs() -> dict[str, Any]:
-    proofs_dir = Path(__file__).resolve().parent.parent / "proofs"
+    proofs_dir = find_proofs_dir()
     proof_path = proofs_dir / "XenoMind.lean"
     tc_path = proofs_dir / "lean-toolchain"
     toolchain = tc_path.read_text(encoding="utf-8").strip() if tc_path.is_file() else None
@@ -987,6 +1441,24 @@ def _inspect_lean_proofs() -> dict[str, Any]:
     }
 
 
+def _read_template_file(uri: str, base_dir: Path, filename: str, mime_type: str) -> dict[str, Any]:
+    resolved_dir = base_dir.resolve()
+    target = (resolved_dir / filename).resolve()
+    if target.parent != resolved_dir:
+        raise ValueError(f"Path traversal rejected for resource: {uri}")
+    if not target.is_file():
+        raise KeyError(uri)
+    return {
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": mime_type,
+                "text": target.read_text(encoding="utf-8", errors="replace"),
+            }
+        ]
+    }
+
+
 def _read_resource(uri: str) -> dict[str, Any]:
     if uri == "xl-mind://info":
         payload = mind.get_info()
@@ -996,6 +1468,22 @@ def _read_resource(uri: str) -> dict[str, Any]:
         payload = _list_runtime_headers()
     elif uri == "xl-mind://lean-proofs":
         payload = _inspect_lean_proofs()
+    elif uri.startswith("xl-mind://header/"):
+        name = uri[len("xl-mind://header/"):]
+        if not name or ".." in name or "/" in name or "\\" in name or not _SAFE_HEADER_RE.fullmatch(name):
+            raise ValueError(f"Invalid header resource name: {name!r}")
+        return _read_template_file(uri, find_runtime_dir(), name, "text/x-c")
+    elif uri.startswith("xl-mind://stdlib/"):
+        mod = uri[len("xl-mind://stdlib/"):]
+        if not mod or ".." in mod or "/" in mod or "\\" in mod or not _SAFE_MOD_RE.fullmatch(mod):
+            raise ValueError(f"Invalid stdlib module name: {mod!r}")
+        if mod.endswith(".xl"):
+            fname = mod
+        elif "." in mod:
+            raise ValueError(f"Invalid stdlib module name: {mod!r}")
+        else:
+            fname = f"{mod}.xl"
+        return _read_template_file(uri, find_lib_dir(), fname, "text/plain")
     else:
         raise KeyError(uri)
     return {
@@ -1090,6 +1578,8 @@ class McpMindServer:
             obj = json.loads(text)
         except json.JSONDecodeError as exc:
             return _rpc_error(None, ERR_PARSE, f"Parse error: {exc.msg}")
+        except RecursionError:
+            return _rpc_error(None, ERR_INVALID_PARAMS, f"JSON nesting depth exceeds maximum of {_MAX_JSON_DEPTH}")
         return self.handle_message(obj)
 
     def handle_message(self, msg: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
@@ -1104,6 +1594,15 @@ class McpMindServer:
                 )
             responses: list[dict[str, Any]] = []
             for item in msg:
+                if not isinstance(item, dict):
+                    try:
+                        _check_json_depth(item, _MAX_JSON_DEPTH - 1)
+                    except ValueError:
+                        return _rpc_error(
+                            None,
+                            ERR_INVALID_PARAMS,
+                            f"JSON nesting depth exceeds maximum of {_MAX_JSON_DEPTH}",
+                        )
                 resp = self._handle_single(item)
                 if resp is not None:
                     responses.append(resp)
@@ -1112,6 +1611,10 @@ class McpMindServer:
 
     def _handle_single(self, req: Any) -> dict[str, Any] | None:
         if not isinstance(req, dict):
+            try:
+                _check_json_depth(req, _MAX_JSON_DEPTH)
+            except ValueError as exc:
+                return _rpc_error(None, ERR_INVALID_PARAMS, str(exc))
             return _rpc_error(None, ERR_INVALID_REQUEST, "JSON-RPC request must be an object")
 
         has_id = "id" in req
@@ -1120,6 +1623,11 @@ class McpMindServer:
             isinstance(msg_id, bool) or not isinstance(msg_id, (int, float, str))
         ):
             return _rpc_error(None, ERR_INVALID_REQUEST, "Invalid JSON-RPC id type")
+
+        try:
+            _check_json_depth(req, _MAX_JSON_DEPTH)
+        except ValueError as exc:
+            return _rpc_error(msg_id if has_id else None, ERR_INVALID_PARAMS, str(exc))
 
         if req.get("jsonrpc") != "2.0":
             return _rpc_error(msg_id if has_id else None, ERR_INVALID_REQUEST, "jsonrpc must be '2.0'")
@@ -1178,12 +1686,17 @@ class McpMindServer:
         if method == "resources/list":
             return _rpc_result(msg_id, {"resources": RESOURCES})
 
+        if method == "resources/templates/list":
+            return _rpc_result(msg_id, {"resourceTemplates": RESOURCE_TEMPLATES})
+
         if method == "resources/read":
             uri = params_dict.get("uri")
             if not isinstance(uri, str) or not uri:
                 return _rpc_error(msg_id, ERR_INVALID_PARAMS, "resources/read requires non-empty string 'uri'")
             try:
                 return _rpc_result(msg_id, _read_resource(uri))
+            except ValueError as exc:
+                return _rpc_error(msg_id, ERR_INVALID_PARAMS, str(exc))
             except KeyError:
                 return _rpc_error(msg_id, ERR_RESOURCE_NOT_FOUND, f"Resource not found: {uri}")
             except Exception as exc:
@@ -1230,6 +1743,8 @@ class McpMindServer:
             _check_allowed_keys(tool_args, _TOOL_KEYS[name], name)
             if name == "xl_mind_pot_verify":
                 result = _tool_pot_verify(tool_args, allow_wasm_dirs=self._allow_wasm_dirs)
+            elif name == "xl_mind_verify_wasm":
+                result = _tool_verify_wasm(tool_args, allow_wasm_dirs=self._allow_wasm_dirs)
             else:
                 result = handler(tool_args)
             return _rpc_result(
@@ -1241,6 +1756,7 @@ class McpMindServer:
                             "text": json.dumps(result),
                         }
                     ],
+                    "structuredContent": result,
                     "isError": False,
                 },
             )
@@ -1299,7 +1815,7 @@ def print_client_config() -> str:
 
 
 def run_self_test() -> dict[str, Any]:
-    """Run an in-process MCP handshake, tools/list, doctor, and NQ=4 QUBO check."""
+    """Run an in-process MCP handshake, tools/list, templates, depth guard, doctor, and NQ=4 QUBO check."""
     srv = McpMindServer()
     init_resp = srv.handle_message(
         {
@@ -1323,8 +1839,30 @@ def run_self_test() -> dict[str, Any]:
 
     list_resp = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert isinstance(list_resp, dict)
-    tool_names = [t["name"] for t in list_resp.get("result", {}).get("tools", [])]
-    tools_ok = len(tool_names) == 12
+    tools = list_resp.get("result", {}).get("tools", [])
+    tool_names = [t["name"] for t in tools]
+    tools_ok = len(tool_names) == 15 and all("outputSchema" in t for t in tools)
+
+    tmpl_resp = srv.handle_message({"jsonrpc": "2.0", "id": 5, "method": "resources/templates/list"})
+    assert isinstance(tmpl_resp, dict)
+    tmpl_uris = {t["uriTemplate"] for t in tmpl_resp.get("result", {}).get("resourceTemplates", [])}
+    templates_ok = tmpl_uris == {"xl-mind://header/{name}", "xl-mind://stdlib/{mod}"}
+
+    deep: Any = 1
+    for _ in range(_MAX_JSON_DEPTH + 2):
+        deep = {"a": deep}
+    depth_resp = srv.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "xl_mind_info", "arguments": deep},
+        }
+    )
+    depth_guard_ok = (
+        isinstance(depth_resp, dict)
+        and depth_resp.get("error", {}).get("code") == ERR_INVALID_PARAMS
+    )
 
     doc_resp = srv.handle_message(
         {
@@ -1337,6 +1875,7 @@ def run_self_test() -> dict[str, Any]:
     assert isinstance(doc_resp, dict)
     doc_res = doc_resp["result"]
     doc_data = json.loads(doc_res["content"][0]["text"])
+    doc_struct_ok = doc_res.get("structuredContent") == doc_data
     doctor_ok = (not doc_res["isError"]) and bool(doc_data.get("ok"))
 
     h = [0.7, -1.1, 0.3, -0.5]
@@ -1357,6 +1896,7 @@ def run_self_test() -> dict[str, Any]:
     assert isinstance(qubo_resp, dict)
     qubo_res = qubo_resp["result"]
     qubo_data = json.loads(qubo_res["content"][0]["text"])
+    qubo_struct_ok = qubo_res.get("structuredContent") == qubo_data
     bf_mask, bf_e = mind._brute_ising_energy(h, j_mat)
     qubo_ok = (
         (not qubo_res["isError"])
@@ -1364,8 +1904,18 @@ def run_self_test() -> dict[str, Any]:
         and qubo_data.get("best_mask") == bf_mask
         and abs(float(qubo_data.get("best_energy", 0.0)) - bf_e) < 1e-12
     )
+    structured_content_ok = doc_struct_ok and qubo_struct_ok
 
-    ok = init_ok and notif_ok and tools_ok and doctor_ok and qubo_ok
+    ok = (
+        init_ok
+        and notif_ok
+        and tools_ok
+        and templates_ok
+        and depth_guard_ok
+        and structured_content_ok
+        and doctor_ok
+        and qubo_ok
+    )
     return {
         "ok": ok,
         "protocol_version": init_resp.get("result", {}).get("protocolVersion"),
@@ -1374,6 +1924,9 @@ def run_self_test() -> dict[str, Any]:
         "notification_suppressed": notif_ok,
         "tool_count": len(tool_names),
         "tools": tool_names,
+        "templates_ok": templates_ok,
+        "depth_guard_ok": depth_guard_ok,
+        "structured_content_ok": structured_content_ok,
         "doctor_ok": doctor_ok,
         "qubo_ok": qubo_ok,
         "qubo_nq4": {

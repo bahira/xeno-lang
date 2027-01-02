@@ -19,6 +19,8 @@ def _read_uleb128(
             raise error_cls("invalid WASM binary: truncated LEB128 integer")
         b = data[pos]
         pos += 1
+        if max_bytes == 5 and i == 4 and (b & 0xF0) != 0:
+            raise error_cls("invalid WASM binary: u32 LEB128 overflow")
         val |= (b & 0x7F) << shift
         if (b & 0x80) == 0:
             return val, pos
@@ -129,7 +131,7 @@ def _scan_body_for_simd128(
 
 
 def verify_wasm_zero_imports(wasm_bytes: bytes, error_cls: type[Exception] = ValueError) -> dict[str, Any]:
-    """Parse a WASM binary and verify magic/version, imports == 0, exports, real SIMD128 opcodes."""
+    """Parse a WASM binary and verify magic/version, imports == 0, exports, memory limits, start section, and real SIMD128 opcodes."""
     total = len(wasm_bytes)
     if total < 8 or wasm_bytes[:4] != b"\x00asm":
         raise error_cls("invalid WASM binary: missing \\0asm magic")
@@ -139,6 +141,10 @@ def verify_wasm_zero_imports(wasm_bytes: bytes, error_cls: type[Exception] = Val
     pos = 8
     imports = 0
     exports: list[str] = []
+    seen_exports: set[str] = set()
+    dup_exports: set[str] = set()
+    memory_limits: list[dict[str, int | None]] = []
+    has_start_section = False
     has_simd128 = False
     while pos < total:
         sec_id = wasm_bytes[pos]
@@ -150,15 +156,36 @@ def verify_wasm_zero_imports(wasm_bytes: bytes, error_cls: type[Exception] = Val
         if sec_id == 2:  # import section
             cnt, _ = _read_uleb128(wasm_bytes, pos, sec_end, error_cls)
             imports += cnt
+        elif sec_id == 5:  # memory section
+            cnt, mp = _read_uleb128(wasm_bytes, pos, sec_end, error_cls)
+            for _ in range(cnt):
+                if mp >= sec_end:
+                    raise error_cls("invalid WASM binary: truncated memory limits flag")
+                flags = wasm_bytes[mp]
+                mp += 1
+                if flags not in (0x00, 0x01):
+                    raise error_cls(f"invalid WASM binary: invalid memory limits flag {flags:#x}")
+                min_pages, mp = _read_uleb128(wasm_bytes, mp, sec_end, error_cls)
+                max_pages: int | None = None
+                if flags == 0x01:
+                    max_pages, mp = _read_uleb128(wasm_bytes, mp, sec_end, error_cls)
+                memory_limits.append({"min_pages": min_pages, "max_pages": max_pages})
         elif sec_id == 7:  # export section
             cnt, ep = _read_uleb128(wasm_bytes, pos, sec_end, error_cls)
             for _ in range(cnt):
                 nlen, ep = _read_uleb128(wasm_bytes, ep, sec_end, error_cls)
                 if ep + nlen + 1 > sec_end:
                     raise error_cls("invalid WASM binary: truncated export entry")
-                exports.append(wasm_bytes[ep:ep + nlen].decode("utf-8", errors="replace"))
+                name = wasm_bytes[ep:ep + nlen].decode("utf-8", errors="replace")
+                if name in seen_exports:
+                    dup_exports.add(name)
+                else:
+                    seen_exports.add(name)
+                exports.append(name)
                 ep += nlen + 1  # kind byte
                 _, ep = _read_uleb128(wasm_bytes, ep, sec_end, error_cls)  # index
+        elif sec_id == 8:  # start section
+            has_start_section = True
         elif sec_id == 10:  # code section
             n_bodies, bp = _read_uleb128(wasm_bytes, pos, sec_end, error_cls)
             for _ in range(n_bodies):
@@ -176,6 +203,9 @@ def verify_wasm_zero_imports(wasm_bytes: bytes, error_cls: type[Exception] = Val
         "imports": imports,
         "exports": exports,
         "has_simd128": has_simd128,
+        "has_start_section": has_start_section,
+        "duplicate_exports": sorted(dup_exports),
+        "memory_limits": memory_limits,
     }
 
 
@@ -184,7 +214,7 @@ def has_wasm_toolchain(clang: str = "clang") -> tuple[bool, str]:
     clang_path = shutil.which(clang)
     if not clang_path:
         return False, f"{clang} not found on PATH"
-    for cand in ("wasm-ld", "wasm-ld-18", "wasm-ld-19", "wasm-ld-17", "wasm-ld-20"):
+    for cand in ("wasm-ld", "wasm-ld-18", "wasm-ld-19", "wasm-ld-17", "wasm-ld-20", "wasm-ld-21", "wasm-ld-22"):
         ld_path = shutil.which(cand)
         if ld_path:
             return True, f"{clang_path} + {ld_path}"
