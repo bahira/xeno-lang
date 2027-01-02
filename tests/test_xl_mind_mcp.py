@@ -647,3 +647,74 @@ def test_tool_plan_se3_and_errors():
     assert se3_ver["ok"] is True and se3_ver["digest_ok"] is True and se3_ver["signature_ok"] is True
 
 
+def test_m051_security_caps_allowlist_and_notifications(tmp_path, monkeypatch):
+    import io
+
+    srv = mcp_mind.McpMindServer()
+
+    # 1. Message cap is 16 MiB
+    assert mcp_mind._MAX_CONTENT_LENGTH == 16 * 1024 * 1024
+
+    # 2. Batch > 64 rejected, batch == 64 accepted
+    batch_65 = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(65)]
+    r_big = srv.handle_message(batch_65)
+    assert isinstance(r_big, dict) and r_big["error"]["code"] == -32600
+    batch_64 = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(64)]
+    r_ok = srv.handle_message(batch_64)
+    assert isinstance(r_ok, list) and len(r_ok) == 64
+
+    # 3. Header count > 32 rejected
+    hdrs = "Content-Type: application/json\r\n" + "".join(f"X-Test-{i}: 1\r\n" for i in range(33)) + "Content-Length: 2\r\n\r\n{}"
+    with pytest.raises(mcp_mind._FramingError):
+        mcp_mind.read_message(io.BytesIO(hdrs.encode("ascii")))
+
+    # 4. notifications/initialized: no id -> None; with id -> JSON-RPC -32600 error
+    assert srv.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    r_nid = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "notifications/initialized"})
+    assert isinstance(r_nid, dict) and r_nid["error"]["code"] == -32600
+
+    # 5. Tool numeric caps reject extreme values
+    is_err, err_steps = _call_tool(srv, "xl_mind_lie_rollout", {"steps": 10**9})
+    assert is_err and "error" in err_steps
+    is_err, err_nodes = _call_tool(srv, "xl_mind_plan_se3", {"max_nodes": 10**9})
+    assert is_err and "error" in err_nodes
+    is_err, err_bs = _call_tool(
+        srv, "xl_mind_solve_qubo", {"h": [0.0], "J": [[0.0]], "block_size": 999}
+    )
+    assert is_err and "error" in err_bs
+    is_err, err_sw = _call_tool(
+        srv, "xl_mind_solve_qubo", {"h": [0.0], "J": [[0.0]], "max_sweeps": 9999}
+    )
+    assert is_err and "error" in err_sw
+
+    # 6. wasm_path outside allowlist rejected; >16 MiB inside allowlist rejected
+    outside = tmp_path / "outside.wasm"
+    outside.write_bytes(b"\x00asm\x01\x00\x00\x00")
+    is_err, err_out = _call_tool(srv, "xl_mind_pot_verify", {"wasm_path": str(outside)})
+    assert is_err and "allowed" in err_out["error"].lower()
+
+    allow_dir = tmp_path / "allowed"
+    allow_dir.mkdir()
+    huge = allow_dir / "huge.wasm"
+    huge.write_bytes(b"\x00" * (16 * 1024 * 1024 + 1))
+    srv_allow = mcp_mind.McpMindServer(allow_wasm_dirs=[allow_dir])
+    is_err, err_huge = _call_tool(srv_allow, "xl_mind_pot_verify", {"wasm_path": str(huge)})
+    assert is_err and "16" in err_huge["error"] or "limit" in err_huge["error"].lower()
+
+    # 7. XL_MIND_ED25519_SEED_HEX env var signs without passing raw seed in JSON-RPC args
+    monkeypatch.setenv("XL_MIND_ED25519_SEED_HEX", "02" * 32)
+    is_err, rec = _call_tool(
+        srv, "xl_mind_plan_se3", {"scenario": "quadruped_gait", "horizon": 8, "emit_receipt": True}
+    )
+    assert not is_err, rec
+    assert rec["signature"]["alg"] == "ed25519"
+    is_err, ver = _call_tool(srv, "xl_mind_verify_receipt", {"receipt": rec})
+    assert not is_err and ver["signature_ok"] is True
+
+
+def test_m072_ed25519_compare_digest():
+    src = (ROOT / "xlc_core" / "ed25519.py").read_text(encoding="utf-8")
+    assert "hmac.compare_digest(" in src
+
+
+

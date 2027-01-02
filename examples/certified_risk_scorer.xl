@@ -3,7 +3,8 @@
 // Designed for auditable Fintech / EU AI Act / Edge-Privacy workloads (zero heap alloc).
 
 @certified("tanh")
-@pure
+@no_alloc
+@no_io
 @export
 fn score_batch_certified(
   features: f32[16384],
@@ -36,7 +37,8 @@ fn score_batch_certified(
 }
 
 @certified("tanh")
-@pure
+@no_alloc
+@no_io
 @export
 fn score_batch_dyn(
   features: f32[n_rows][16],
@@ -69,7 +71,8 @@ fn score_batch_dyn(
 }
 
 @kulisch
-@pure
+@no_alloc
+@no_io
 @export
 fn portfolio_pnl_kulisch(
   positions: f64[128],

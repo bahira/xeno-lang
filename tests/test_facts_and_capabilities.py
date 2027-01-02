@@ -384,6 +384,79 @@ fn prop_float_cap(x: f64) -> bool {
 
             self.assertIn("f32", PROP_SCALAR_CTYPES)
 
+    def test_m009_effect_system_soundness(self) -> None:
+        from xlc_core.checker import Checker
+        from xlc_core.lexer import lex
+        from xlc_core.parser import Parser
+
+        bad_pure_cases = [
+            # Direct param write
+            "@export\n@pure\nfn f(out: f32[4]) -> void { out[0] = 1.0 }\n",
+            # Transitive param write via helper
+            "fn w(out: f32[4]) -> void { out[0] = 1.0 }\n@export\n@pure\nfn f(a: f32[4]) -> void { w(a) }\n",
+            # view1d_set
+            "@export\n@pure\nfn f(a: f32[4]) -> void { let v: view1d_f32 = view1d_make(a, 4, 1) view1d_set(v, 0, 1.0) }\n",
+            # view2d_set
+            "@export\n@pure\nfn f(a: f32[4]) -> void { let v: view2d_f32 = view2d_make(a, 2, 2, 2, 1) view2d_set(v, 0, 0, 1.0) }\n",
+            # freivalds seed 0 (OS CSPRNG entropy/IO)
+            "@export\n@pure\nfn f(c: i64[4], a: i64[4], b: i64[4]) -> i32 { return freivalds_matmul_m61(c, a, b, 2, 2, 2, 0) }\n",
+            # @no_io with freivalds seed 0
+            "@export\n@no_io\nfn f(c: i64[4], a: i64[4], b: i64[4]) -> i32 { return freivalds_matmul_m61(c, a, b, 2, 2, 2, 0) }\n",
+            # dynamic seed could be 0 at runtime
+            "@export\n@pure\nfn f(c: i64[4], a: i64[4], b: i64[4], s: u64) -> i32 { return freivalds_matmul_m61(c, a, b, 2, 2, 2, s) }\n",
+        ]
+        for src in bad_pure_cases:
+            with self.subTest(src=src.strip()):
+                with self.assertRaises(xlc.XLError):
+                    xlc.compile_source(src)
+
+        # Without @pure/@no_io, --facts accurately infers impure / non-zero-io / entropy / writes_params
+        probe_src = """
+@export fn f_write(out: f32[4]) -> void { out[0] = 1.0 }
+@export fn f_view(a: f32[4]) -> void { let v: view1d_f32 = view1d_make(a, 4, 1) view1d_set(v, 0, 1.0) }
+@export fn f_fv0(c: i64[4], a: i64[4], b: i64[4]) -> i32 { return freivalds_matmul_m61(c, a, b, 2, 2, 2, 0) }
+@export @pure fn f_fv_det(c: i64[4], a: i64[4], b: i64[4]) -> i32 { return freivalds_matmul_m61(c, a, b, 2, 2, 2, 42) }
+"""
+        _code, _man, facts = xlc.compile_source_with_facts(probe_src)
+        by_name = {f["name"]: f for f in facts["functions"]}
+        self.assertFalse(by_name["f_write"]["capabilities"]["inferred_pure"])
+        self.assertTrue(by_name["f_write"]["writes_params"])
+        self.assertFalse(by_name["f_view"]["capabilities"]["inferred_pure"])
+        self.assertTrue(by_name["f_view"]["writes_params"])
+        self.assertFalse(by_name["f_fv0"]["capabilities"]["inferred_pure"])
+        self.assertFalse(by_name["f_fv0"]["capabilities"]["inferred_zero_io"])
+        self.assertFalse(by_name["f_fv0"]["capabilities"]["inferred_zero_entropy"])
+        self.assertTrue(by_name["f_fv_det"]["capabilities"]["inferred_pure"])
+        self.assertTrue(by_name["f_fv_det"]["capabilities"]["inferred_zero_io"])
+
+        # @no_alloc @no_io violating both emits 2 distinct diagnostics in check_all()
+        both_src = """
+extern fn host_ext() -> i32
+@export
+@no_alloc
+@no_io
+fn f_ext() -> i32 { return host_ext() }
+@export
+@no_alloc
+@no_io
+fn f_both(n: usize) -> i32 {
+  let p: &u8 = alloc(n)
+  print(1)
+  free(p)
+  return 0
+}
+"""
+        ck = Checker(Parser(lex(both_src)).parse())
+        diags = ck.check_all()
+        ext_diags = [d.msg for d in diags if "'f_ext'" in d.msg]
+        both_diags = [d.msg for d in diags if "'f_both'" in d.msg]
+        self.assertEqual(len(ext_diags), 2, ext_diags)
+        self.assertTrue(any("@no_alloc" in m for m in ext_diags))
+        self.assertTrue(any("@no_io" in m for m in ext_diags))
+        self.assertEqual(len(both_diags), 2, both_diags)
+        self.assertTrue(any("@no_alloc" in m for m in both_diags))
+        self.assertTrue(any("@no_io" in m for m in both_diags))
+
 
 if __name__ == "__main__":
     unittest.main()

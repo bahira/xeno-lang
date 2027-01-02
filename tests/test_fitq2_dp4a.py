@@ -32,7 +32,8 @@ struct Exl3Header {
   flags: u8,
 }
 
-@pure
+@no_alloc
+@no_io
 @packed("fitq2")
 @export
 fn fitq2_dp4a_eval(a: u32[N], b: u32[N], out_s8: i32[N], out_u8s8: i32[N], out_hash: u32[N]) -> void {
@@ -79,7 +80,7 @@ def test_fitq2_exl3_dp4a_c99_cuda_wgsl_and_wasm():
     assert cc is not None
     c_code, man = xlc.compile_source(FITQ2_XL)
     assert man[0]["packed"] == "fitq2"
-    assert man[0]["pure"] is True
+    assert man[0]["no_alloc"] is True and man[0]["no_io"] is True
     assert "xl_dp4a_s8" in c_code and "xl_fitq2_hash_u32" in c_code
 
     cu_code, cu_man = xlc_gpu.compile_gpu_source(FITQ2_XL, target="cuda")

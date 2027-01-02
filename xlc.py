@@ -160,8 +160,9 @@ def generate(
     require_signature: bool = False,
     bounds_check: bool = False,
     line_directives: bool = False,
+    strict_types: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
-    ck = Checker(prog)
+    ck = Checker(prog, strict_types=strict_types)
     ck.check()
     verified = _validate_program_certs(
         ck,
@@ -185,8 +186,9 @@ def generate_wasm(
     expected_pubkey: Optional[str] = None,
     require_signature: bool = False,
     bounds_check: bool = False,
+    strict_types: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
-    ck = Checker(prog)
+    ck = Checker(prog, strict_types=strict_types)
     ck.check()
     verified = _validate_program_certs(
         ck,
@@ -211,6 +213,7 @@ def compile_source(
     require_signature: bool = False,
     bounds_check: bool = False,
     line_directives: bool = False,
+    strict_types: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     prog = Parser(lex(src)).parse()
     for d in prog.decls:
@@ -228,6 +231,7 @@ def compile_source(
         require_signature=require_signature,
         bounds_check=bounds_check,
         line_directives=line_directives,
+        strict_types=strict_types,
     )
 
 
@@ -239,6 +243,7 @@ def compile_wasm_source(
     expected_pubkey: Optional[str] = None,
     require_signature: bool = False,
     bounds_check: bool = False,
+    strict_types: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     prog = Parser(lex(src)).parse()
     for d in prog.decls:
@@ -255,6 +260,7 @@ def compile_wasm_source(
         expected_pubkey=expected_pubkey,
         require_signature=require_signature,
         bounds_check=bounds_check,
+        strict_types=strict_types,
     )
 
 
@@ -269,6 +275,7 @@ def compile_wasm_binary(
     expected_pubkey: Optional[str] = None,
     require_signature: bool = False,
     bounds_check: bool = False,
+    strict_types: bool = False,
 ) -> dict[str, Any]:
     """Compile XL source -> freestanding wasm32 -msimd128 binary, assert imports == 0."""
     prog = Parser(lex(src)).parse()
@@ -289,6 +296,7 @@ def compile_wasm_binary(
         expected_pubkey=expected_pubkey,
         require_signature=require_signature,
         bounds_check=bounds_check,
+        strict_types=strict_types,
     )
 
 

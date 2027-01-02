@@ -9,16 +9,21 @@ from .ast_nodes import (
     BASE_TYPES,
     FAST1,
     FAST2,
+    FREIVALDS_FNS,
     HEAP_FNS,
     IO_FNS,
     MATH1,
     MATH2,
     MATH3,
+    MUTATING_VIEW_FNS,
     PACKED_FORMATS,
     RESERVED_FNS,
     SPEAR1,
     SPEAR2,
+    STR_ALLOC_FNS,
     STR_FNS,
+    VIEW_READ_FNS,
+    _INT_RANK,
     AddrOf,
     ArrayLit,
     Assign,
@@ -66,9 +71,98 @@ from .certs import safe_cert_symbol
 from .propcheck import PROP_SCALAR_CTYPES
 
 
+def _fits_int_type(val: int, target: Type) -> bool:
+    if target.ptr or target.is_array or target.base not in _INT_RANK:
+        return False
+    bits, signed = _INT_RANK[target.base]
+    if signed:
+        return -(1 << (bits - 1)) <= val <= (1 << (bits - 1)) - 1
+    return 0 <= val < (1 << bits)
+
+
+def _fits_int_literal(e: Optional[Node], target: Type) -> bool:
+    if e is None or not is_int(target):
+        return False
+    if isinstance(e, Num) and not num_is_float(e.raw):
+        return _fits_int_type(int(e.raw, 0), target)
+    if isinstance(e, Un) and e.op in ("+", "-") and isinstance(e.expr, Num) and not num_is_float(e.expr.raw):
+        v = int(e.expr.raw, 0)
+        return _fits_int_type(-v if e.op == "-" else v, target)
+    return False
+
+
+def _is_narrowing(src: Type, dst: Type, expr: Optional[Node] = None) -> bool:
+    if src.ptr or dst.ptr or src.is_array or dst.is_array or src == dst:
+        return False
+    if is_float(src) and is_int(dst):
+        return True
+    if src.base == "f64" and dst.base == "f32":
+        return True
+    if is_int(src) and is_int(dst):
+        if _fits_int_literal(expr, dst):
+            return False
+        ws, ss = _INT_RANK[src.base]
+        wd, sd = _INT_RANK[dst.base]
+        return wd < ws or (wd == ws and ss != sd)
+    return False
+
+
 def _propagate_num_type(e: Optional[Node], target: Type) -> None:
-    """Upgrade untyped float literals to f64 (never emit `f` suffix in f64 context)."""
+    """Propagate target float/int type to untyped literals for exact C99/CUDA suffixes."""
     if e is None or target.ptr or target.is_array:
+        return
+    if target.base in ("i64", "u64", "u32", "usize"):
+        if isinstance(e, Num) and not num_is_float(e.raw):
+            val = int(e.raw, 0)
+            if _fits_int_type(val, target):
+                if e.ty is None or (
+                    is_int(e.ty) and _INT_RANK[e.ty.base][0] <= _INT_RANK[target.base][0]
+                ):
+                    e.ty = Type(target.base)
+            return
+        if isinstance(e, Un) and e.op in ("+", "-"):
+            if e.op == "-" and isinstance(e.expr, Num) and not num_is_float(e.expr.raw) and int(e.expr.raw, 0) == 0x8000000000000000:
+                return
+            if target.base == "i64" and e.op == "-":
+                _propagate_num_type(e.expr, target)
+                if getattr(e.expr, "ty", None) == Type(target.base):
+                    e.ty = Type(target.base)
+            elif e.op == "+":
+                _propagate_num_type(e.expr, target)
+                if getattr(e.expr, "ty", None) == Type(target.base):
+                    e.ty = Type(target.base)
+            return
+        if isinstance(e, Bin) and e.op in ("<<", ">>"):
+            if e.left.ty is None or is_int(e.left.ty):
+                _propagate_num_type(e.left, target)
+            if e.left.ty is not None and e.left.ty.base == target.base:
+                e.ty = Type(target.base)
+            return
+        if isinstance(e, Bin) and e.op in ("+", "-", "*", "/", "%", "&", "|", "^"):
+            if e.left.ty is None or is_int(e.left.ty):
+                _propagate_num_type(e.left, target)
+            if e.right.ty is None or is_int(e.right.ty):
+                _propagate_num_type(e.right, target)
+            if (e.left.ty is not None and e.left.ty.base == target.base) or (
+                e.right.ty is not None and e.right.ty.base == target.base
+            ):
+                if e.ty is not None and is_int(e.ty) and _INT_RANK[e.ty.base][0] <= _INT_RANK[target.base][0]:
+                    e.ty = Type(target.base)
+            return
+        if isinstance(e, Ternary):
+            if e.a.ty is None or is_int(e.a.ty):
+                _propagate_num_type(e.a, target)
+            if e.b.ty is None or is_int(e.b.ty):
+                _propagate_num_type(e.b, target)
+            if (e.a.ty is not None and e.a.ty.base == target.base) or (
+                e.b.ty is not None and e.b.ty.base == target.base
+            ):
+                e.ty = Type(target.base)
+            return
+        if isinstance(e, Cast) and e.type.base == target.base and e.expr.ty is not None and is_int(e.expr.ty):
+            if isinstance(e.expr, (Num, Un, Bin, Ternary)):
+                _propagate_num_type(e.expr, target)
+            return
         return
     if target.base != "f64":
         return
@@ -129,8 +223,9 @@ def _is_untyped_float_lit(e: Node) -> bool:
 
 
 class Checker:
-    def __init__(self, prog: Program):
+    def __init__(self, prog: Program, *, strict_types: bool = False):
         self.prog = prog
+        self.strict_types = bool(strict_types)
         self.consts: dict[str, Any] = {}
         self.const_exprs: dict[str, ConstDecl] = {}
         self.const_types: dict[str, Type] = {}
@@ -146,10 +241,13 @@ class Checker:
         self.checked_instances: set[tuple[str, tuple[int, ...]]] = set()
         self.externs: set[str] = set()
         self.fn_effects: dict[str, dict[str, Any]] = {}
+        self.consumes_param: dict[str, set[int]] = {}
         self.current_ret = Type("void")
         self.loop_depth = 0
         self.loop_vars: list[str] = []
         self._pre_loop_envs: list[set[str]] = []
+        self._var_ranges: dict[str, tuple[Optional[int], Optional[int]]] = {}
+        self._alloc_sizes: dict[str, int] = {}
         self.dead: list[set[str]] = []
         self.ptr_alias: dict[str, str] = {}
         self.prov: dict[str, Any] = {}
@@ -390,6 +488,8 @@ class Checker:
                 except XLError as ex:
                     self._handle_decl_error(ex, d)
 
+        self._compute_consumes_params()
+
         for d in self.prog.decls:
             if isinstance(d, Fn) and not d.extern and not d.generics and d.name in self.fns:
                 self.cur_decl = d
@@ -553,13 +653,13 @@ class Checker:
         if d.extern:
             self.externs.add(d.name)
 
-    def _collect_calls(self, node: Any) -> list[str]:
-        calls: list[str] = []
-        stack = [node]
+    def _collect_call_nodes(self, node: Any) -> list[Call]:
+        calls: list[Call] = []
+        stack: list[Any] = [node]
         while stack:
             cur = stack.pop()
             if isinstance(cur, Call):
-                calls.append(cur.name)
+                calls.append(cur)
                 stack.extend(cur.args)
             elif isinstance(cur, Block):
                 stack.extend(cur.stmts)
@@ -573,49 +673,236 @@ class Checker:
                         stack.append(item)
         return calls
 
+    def _collect_calls(self, node: Any) -> list[str]:
+        return [c.name for c in self._collect_call_nodes(node)]
+
+    def _compute_consumes_params(self) -> None:
+        fn_map: dict[str, Fn] = {
+            d.name: d
+            for d in self.prog.decls
+            if isinstance(d, Fn) and not d.extern and not d.generics
+        }
+        consumes: dict[str, set[int]] = {name: set() for name in fn_map}
+
+        def walk_block(
+            blk: Block,
+            origins: dict[str, set[int]],
+            fn_name: str,
+        ) -> bool:
+            changed = False
+
+            def visit_expr(e: Optional[Node]) -> None:
+                nonlocal changed
+                if e is None:
+                    return
+                if isinstance(e, Call):
+                    for a in e.args:
+                        visit_expr(a)
+                    if e.name in ("free", "str_free") and len(e.args) == 1 and isinstance(e.args[0], Ident):
+                        hit = origins.get(e.args[0].name, set())
+                        if hit and not hit.issubset(consumes[fn_name]):
+                            consumes[fn_name].update(hit)
+                            changed = True
+                    elif e.name in consumes:
+                        for idx in consumes[e.name]:
+                            if idx < len(e.args) and isinstance(e.args[idx], Ident):
+                                hit = origins.get(e.args[idx].name, set())
+                                if hit and not hit.issubset(consumes[fn_name]):
+                                    consumes[fn_name].update(hit)
+                                    changed = True
+                    return
+                if isinstance(e, Node):
+                    for k, v in vars(e).items():
+                        if k.startswith("_"):
+                            continue
+                        if isinstance(v, Node):
+                            visit_expr(v)
+                        elif isinstance(v, (list, tuple)):
+                            for item in v:
+                                if isinstance(item, Node):
+                                    visit_expr(item)
+
+            for st in blk.stmts:
+                if isinstance(st, Let):
+                    visit_expr(st.expr)
+                    if isinstance(st.expr, Ident) and st.expr.name in origins:
+                        origins[st.name] = set(origins[st.expr.name])
+                    else:
+                        origins.pop(st.name, None)
+                elif isinstance(st, Assign):
+                    visit_expr(st.target)
+                    visit_expr(st.expr)
+                    if isinstance(st.target, Ident) and st.op == "=":
+                        if isinstance(st.expr, Ident) and st.expr.name in origins:
+                            origins[st.target.name] = set(origins[st.expr.name])
+                        else:
+                            origins.pop(st.target.name, None)
+                elif isinstance(st, Return):
+                    visit_expr(st.expr)
+                elif isinstance(st, ExprStmt):
+                    visit_expr(st.expr)
+                elif isinstance(st, (For, While)):
+                    if isinstance(st, While):
+                        visit_expr(st.cond)
+                    else:
+                        visit_expr(st.start)
+                        visit_expr(st.end)
+                    changed |= walk_block(st.body, dict(origins), fn_name)
+                elif isinstance(st, If):
+                    visit_expr(st.cond)
+                    changed |= walk_block(st.then, dict(origins), fn_name)
+                    if isinstance(st.otherwise, Block):
+                        changed |= walk_block(st.otherwise, dict(origins), fn_name)
+                    elif isinstance(st.otherwise, If):
+                        changed |= walk_block(Block([st.otherwise]), dict(origins), fn_name)
+            return changed
+
+        while True:
+            any_changed = False
+            for name, fn in fn_map.items():
+                origins: dict[str, set[int]] = {}
+                for i, p in enumerate(fn.params):
+                    tr = p.type_ref
+                    if (tr.base == "u8" and tr.ptr and not tr.dims) or (tr.base == "str" and not tr.ptr and not tr.dims):
+                        origins[p.name] = {i}
+                any_changed |= walk_block(fn.body, origins, name)
+            if not any_changed:
+                break
+
+        self.consumes_param = consumes
+
+    def _fn_direct_param_writes(self, fn: Fn) -> list[str]:
+        param_names = {p.name for p in fn.params if p.type_ref.dims or p.type_ref.ptr}
+        aliases = set(param_names)
+        view_makers = {"view1d_make", "view2d_make", "view1d_slice", "view2d_transpose", "view2d_subview"}
+        hits: list[str] = []
+
+        def root_ident_name(node: Node) -> Optional[str]:
+            cur: Node = node
+            while isinstance(cur, (Index, Field)):
+                cur = cur.base
+            return cur.name if isinstance(cur, Ident) else None
+
+        def walk(blk: Block) -> None:
+            for st in blk.stmts:
+                if isinstance(st, Let) and st.expr is not None:
+                    if isinstance(st.expr, Ident) and st.expr.name in aliases:
+                        aliases.add(st.name)
+                    elif isinstance(st.expr, Call) and st.expr.name in view_makers:
+                        if st.expr.args and isinstance(st.expr.args[0], Ident) and st.expr.args[0].name in aliases:
+                            aliases.add(st.name)
+                elif isinstance(st, Assign):
+                    if isinstance(st.target, Ident) and st.op == "=":
+                        if isinstance(st.expr, Ident) and st.expr.name in aliases:
+                            aliases.add(st.target.name)
+                        elif isinstance(st.expr, Call) and st.expr.name in view_makers:
+                            if st.expr.args and isinstance(st.expr.args[0], Ident) and st.expr.args[0].name in aliases:
+                                aliases.add(st.target.name)
+                    if isinstance(st.target, (Index, Field)):
+                        r = root_ident_name(st.target)
+                        if r is not None and r in aliases:
+                            hits.append("param_write")
+                elif isinstance(st, (For, While)):
+                    walk(st.body)
+                elif isinstance(st, If):
+                    walk(st.then)
+                    if isinstance(st.otherwise, Block):
+                        walk(st.otherwise)
+                    elif isinstance(st.otherwise, If):
+                        walk(Block([st.otherwise]))
+
+        walk(fn.body)
+        for c in self._collect_call_nodes(fn.body):
+            if c.name in MUTATING_VIEW_FNS:
+                hits.append(c.name)
+        return sorted(set(hits))
+
+    def _fn_direct_reads_mem(self, fn: Fn) -> bool:
+        stack: list[Any] = list(fn.body.stmts)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, Index):
+                return True
+            if isinstance(cur, Call) and cur.name in (VIEW_READ_FNS | FREIVALDS_FNS | {
+                "kulisch92_dot_f64", "kulisch32_dot_f32",
+                "welford_mean_f32", "welford_var_f32",
+                "hist_logsumexp_u8", "box_dot_ub", "box_abs_lb",
+            }):
+                return True
+            if isinstance(cur, Block):
+                stack.extend(cur.stmts)
+            elif isinstance(cur, Node):
+                for k, v in vars(cur).items():
+                    if not k.startswith("_") and isinstance(v, (Node, Block, list, tuple)):
+                        stack.append(v)
+            elif isinstance(cur, (list, tuple)):
+                for item in cur:
+                    if isinstance(item, (Node, Block, list, tuple)):
+                        stack.append(item)
+        return False
+
+    def _fn_direct_entropy_calls(self, fn: Fn) -> list[str]:
+        hits: list[str] = []
+        for c in self._collect_call_nodes(fn.body):
+            if c.name in FREIVALDS_FNS and c.args:
+                seed_val = self._try_const_int(c.args[-1])
+                if seed_val is None or seed_val == 0:
+                    hits.append(c.name)
+        return sorted(set(hits))
+
     def _check_capabilities(self) -> None:
-        impure_builtins = STR_FNS | HEAP_FNS | IO_FNS
-        fn_bodies: dict[str, Block] = {
-            d.name: d.body
+        impure_builtins = STR_ALLOC_FNS | HEAP_FNS | IO_FNS | MUTATING_VIEW_FNS
+        fn_bodies: dict[str, Fn] = {
+            d.name: d
             for d in self.prog.decls
             if isinstance(d, Fn) and not d.extern
         }
+        direct_writes: dict[str, list[str]] = {
+            name: self._fn_direct_param_writes(fn)
+            for name, fn in fn_bodies.items()
+        }
+        direct_entropy: dict[str, list[str]] = {
+            name: self._fn_direct_entropy_calls(fn)
+            for name, fn in fn_bodies.items()
+        }
+        direct_reads: dict[str, bool] = {
+            name: self._fn_direct_reads_mem(fn)
+            for name, fn in fn_bodies.items()
+        }
+
+        def emit_cap_err(msg: str, d: Fn, cap: str, reported: set[str]) -> None:
+            if cap in reported:
+                return
+            reported.add(cap)
+            err = XLError(msg, d.line, d.col, getattr(d, "file", None))
+            if self._collect_mode:
+                self._record_error(err, d)
+            else:
+                raise err
+
         for d in self.prog.decls:
             if not (isinstance(d, Fn) and not d.extern):
                 continue
             direct_calls = sorted(set(self._collect_calls(d.body)))
             visited: set[str] = {d.name}
             seen_via: dict[tuple[str, str], None] = {}
+            write_via: set[tuple[str, str]] = {(w, d.name) for w in direct_writes.get(d.name, ())}
+            entropy_via: set[tuple[str, str]] = {(ec, d.name) for ec in direct_entropy.get(d.name, ())}
+            reads_mem = direct_reads.get(d.name, False)
             transitive: set[str] = set()
             work: list[tuple[str, str]] = [(c, d.name) for c in self._collect_calls(d.body)]
             while work:
                 callee, via = work.pop()
                 transitive.add(callee)
                 seen_via[(callee, via)] = None
-                err: Optional[XLError] = None
-                if "pure" in d.attrs and (callee in impure_builtins or callee in self.externs):
-                    err = XLError(
-                        f"@pure function {d.name!r} cannot call impure function {callee!r} (via {via!r})",
-                        d.line, d.col, getattr(d, "file", None),
-                    )
-                elif "no_alloc" in d.attrs and (callee in ALLOC_FNS or callee in self.externs):
-                    err = XLError(
-                        f"@no_alloc function {d.name!r} cannot call allocating/extern function {callee!r} (via {via!r})",
-                        d.line, d.col, getattr(d, "file", None),
-                    )
-                elif "no_io" in d.attrs and (callee in IO_FNS or callee in self.externs):
-                    err = XLError(
-                        f"@no_io function {d.name!r} cannot call I/O/extern function {callee!r} (via {via!r})",
-                        d.line, d.col, getattr(d, "file", None),
-                    )
-                if err is not None:
-                    if self._collect_mode:
-                        self._record_error(err, d)
-                        break
-                    raise err
                 if callee in fn_bodies and callee not in visited:
                     visited.add(callee)
-                    for sub in self._collect_calls(fn_bodies[callee]):
+                    reads_mem = reads_mem or direct_reads.get(callee, False)
+                    for w in direct_writes.get(callee, ()):
+                        write_via.add((w, callee))
+                    for ec in direct_entropy.get(callee, ()):
+                        entropy_via.add((ec, callee))
+                    for sub in self._collect_calls(fn_bodies[callee].body):
                         work.append((sub, callee))
 
             def pick(pred: Any) -> list[dict[str, str]]:
@@ -626,16 +913,68 @@ class Checker:
             io_hits = pick(lambda c: c in IO_FNS)
             str_hits = pick(lambda c: c in STR_FNS)
             ext_hits = pick(lambda c: c in self.externs)
+            entropy_hits = [{"callee": c, "via": v} for c, v in sorted(entropy_via)]
+            write_hits = [{"callee": c, "via": v} for c, v in sorted(write_via)]
+
+            reported_caps: set[str] = set()
+            # Independent `if` checks so @no_alloc @no_io reports distinct diagnostics for both.
+            if "pure" in d.attrs:
+                impure_hit = next(iter(pick(lambda c: c in impure_builtins or c in self.externs)), None)
+                if impure_hit is not None:
+                    emit_cap_err(
+                        f"@pure function {d.name!r} cannot call impure function {impure_hit['callee']!r} (via {impure_hit['via']!r})",
+                        d, "pure", reported_caps,
+                    )
+                elif entropy_hits:
+                    eh = entropy_hits[0]
+                    emit_cap_err(
+                        f"@pure function {d.name!r} cannot call entropy/CSPRNG function {eh['callee']!r} with seed 0 or dynamic seed (via {eh['via']!r})",
+                        d, "pure", reported_caps,
+                    )
+                elif write_hits:
+                    wh = write_hits[0]
+                    emit_cap_err(
+                        f"@pure function {d.name!r} cannot mutate parameter/memory ({wh['callee']!r} via {wh['via']!r})",
+                        d, "pure", reported_caps,
+                    )
+            if "no_alloc" in d.attrs:
+                ah = next(iter(pick(lambda c: c in ALLOC_FNS or c in self.externs)), None)
+                if ah is not None:
+                    emit_cap_err(
+                        f"@no_alloc function {d.name!r} cannot call allocating/extern function {ah['callee']!r} (via {ah['via']!r})",
+                        d, "no_alloc", reported_caps,
+                    )
+            if "no_io" in d.attrs:
+                ih = next(iter(pick(lambda c: c in IO_FNS or c in self.externs)), None)
+                if ih is not None:
+                    emit_cap_err(
+                        f"@no_io function {d.name!r} cannot call I/O/extern function {ih['callee']!r} (via {ih['via']!r})",
+                        d, "no_io", reported_caps,
+                    )
+                elif entropy_hits:
+                    eh = entropy_hits[0]
+                    emit_cap_err(
+                        f"@no_io function {d.name!r} cannot call entropy/CSPRNG function {eh['callee']!r} with seed 0 or dynamic seed (via {eh['via']!r})",
+                        d, "no_io", reported_caps,
+                    )
+
             self.fn_effects[d.name] = {
                 "direct_calls": direct_calls,
                 "transitive_calls": sorted(transitive),
                 "alloc_calls": alloc_hits,
                 "io_calls": io_hits,
+                "entropy_calls": entropy_hits,
+                "write_param_calls": write_hits,
                 "str_calls": str_hits,
                 "extern_calls": ext_hits,
+                "reads_mem": reads_mem,
                 "inferred_zero_alloc": not alloc_hits and not ext_hits,
-                "inferred_zero_io": not io_hits and not ext_hits,
-                "inferred_pure": not alloc_hits and not io_hits and not str_hits and not ext_hits,
+                "inferred_zero_io": not io_hits and not entropy_hits and not ext_hits,
+                "inferred_zero_entropy": not entropy_hits and not ext_hits,
+                "inferred_pure": (
+                    not alloc_hits and not io_hits and not entropy_hits
+                    and not write_hits and not ext_hits
+                ),
             }
 
             if "prop" in d.attrs:
@@ -688,6 +1027,8 @@ class Checker:
         self.current_ret = ret
         self.prov = {}
         self.ptr_alias = {}
+        self._var_ranges = {}
+        self._alloc_sizes = {}
         old_dyn_p = self.dyn_dim_params
         self.dyn_dim_params = set(getattr(fn, "_dyn_dim_params", set()))
         env: dict[str, Type] = {}
@@ -701,6 +1042,35 @@ class Checker:
                 raise XLError(f"{fn.name}: missing return of {ret}")
         finally:
             self.dyn_dim_params = old_dyn_p
+
+    def _int_interval(self, e: Node) -> tuple[Optional[int], Optional[int]]:
+        """Conservative half-open [lo, hi) integer range for simple loop/const expressions."""
+        cv = self._try_const_int(e)
+        if cv is not None:
+            return (cv, cv + 1)
+        if isinstance(e, Ident) and e.name in self._var_ranges:
+            return self._var_ranges[e.name]
+        if isinstance(e, Cast):
+            return self._int_interval(e.expr)
+        if isinstance(e, Bin) and e.op in ("+", "-", "*"):
+            l_lo, l_hi = self._int_interval(e.left)
+            r_lo, r_hi = self._int_interval(e.right)
+            if e.op == "+":
+                lo = (l_lo + r_lo) if (l_lo is not None and r_lo is not None) else None
+                hi = (l_hi + r_hi - 1) if (l_hi is not None and r_hi is not None) else None
+                return (lo, hi)
+            if e.op == "-":
+                lo = (l_lo - (r_hi - 1)) if (l_lo is not None and r_hi is not None) else None
+                hi = (l_hi - r_lo) if (l_hi is not None and r_lo is not None) else None
+                return (lo, hi)
+            if e.op == "*":
+                rc = self._try_const_int(e.right)
+                lc = self._try_const_int(e.left)
+                if rc is not None and rc > 0 and l_lo is not None and l_hi is not None:
+                    return (l_lo * rc, (l_hi - 1) * rc + 1)
+                if lc is not None and lc > 0 and r_lo is not None and r_hi is not None:
+                    return (r_lo * lc, (r_hi - 1) * lc + 1)
+        return (None, None)
 
     def returns(self, b: Block) -> bool:
         for s in b.stmts:
@@ -815,11 +1185,23 @@ class Checker:
                     elif et != t and not (is_num(et) and is_num(t)):
                         raise XLError(f"let {s.name}: {et} vs {t}")
                     else:
+                        if self.strict_types and _is_narrowing(et, t, s.expr):
+                            raise XLError(
+                                f"let {s.name}: implicit narrowing conversion from {et} to {t} "
+                                f"(use explicit {t.base}(...) cast)"
+                            )
                         _propagate_num_type(s.expr, t)
                 env[s.name] = t
                 self.prov[s.name] = (
                     slice_span(s.expr, self.prov) if t.ptr and s.expr is not None else None
                 )
+                self._alloc_sizes.pop(s.name, None)
+                if s.expr is not None and isinstance(s.expr, Call) and s.expr.name == "alloc" and len(s.expr.args) == 1:
+                    asz = self._try_const_int(s.expr.args[0])
+                    if asz is not None and asz >= 0:
+                        self._alloc_sizes[s.name] = asz
+                elif s.expr is not None and isinstance(s.expr, Ident) and s.expr.name in self._alloc_sizes:
+                    self._alloc_sizes[s.name] = self._alloc_sizes[s.expr.name]
                 # Track heap pointer / string aliasing for sound UAF detection
                 if s.expr is not None and isinstance(s.expr, Ident) and (is_heap_ptr(t) or is_str(t)):
                     root = self.ptr_alias.get(s.expr.name, s.expr.name)
@@ -834,6 +1216,13 @@ class Checker:
                 raise XLError(f"let {s.name}: cannot bind a void value")
             env[s.name] = t
             self.prov[s.name] = None
+            self._alloc_sizes.pop(s.name, None)
+            if isinstance(s.expr, Call) and s.expr.name == "alloc" and len(s.expr.args) == 1:
+                asz = self._try_const_int(s.expr.args[0])
+                if asz is not None and asz >= 0:
+                    self._alloc_sizes[s.name] = asz
+            elif isinstance(s.expr, Ident) and s.expr.name in self._alloc_sizes:
+                self._alloc_sizes[s.name] = self._alloc_sizes[s.expr.name]
             if isinstance(s.expr, Ident) and (is_heap_ptr(t) or is_str(t)):
                 root = self.ptr_alias.get(s.expr.name, s.expr.name)
                 self.ptr_alias[s.name] = root
@@ -852,6 +1241,13 @@ class Checker:
                 et = self.infer(s.expr, env)
                 self._revive_var(s.target.name)
                 tt = self.infer(s.target, env)
+                self._alloc_sizes.pop(s.target.name, None)
+                if isinstance(s.expr, Call) and s.expr.name == "alloc" and len(s.expr.args) == 1:
+                    asz = self._try_const_int(s.expr.args[0])
+                    if asz is not None and asz >= 0:
+                        self._alloc_sizes[s.target.name] = asz
+                elif isinstance(s.expr, Ident) and s.expr.name in self._alloc_sizes:
+                    self._alloc_sizes[s.target.name] = self._alloc_sizes[s.expr.name]
                 if (is_heap_ptr(tt) or is_str(tt)) and isinstance(s.expr, Ident):
                     self.ptr_alias[s.target.name] = self.ptr_alias.get(s.expr.name, s.expr.name)
             else:
@@ -863,7 +1259,12 @@ class Checker:
                 raise XLError(f"operator {s.op!r} needs numeric operands, got {tt} and {et}")
             if not (is_num(tt) and is_num(et)) and tt != et:
                 raise XLError(f"assignment {tt} = {et}")
-            if is_float(tt):
+            if self.strict_types and is_num(tt) and is_num(et) and _is_narrowing(et, tt, s.expr):
+                raise XLError(
+                    f"implicit narrowing assignment from {et} to {tt} "
+                    f"(use explicit {tt.base}(...) cast)"
+                )
+            if is_float(tt) or tt.base in ("i64", "u64", "u32", "usize"):
                 _propagate_num_type(s.expr, tt)
             return
         if isinstance(s, For):
@@ -876,6 +1277,13 @@ class Checker:
             self.check_var_name(s.var)
             inner = dict(env)
             inner[s.var] = Type("usize")
+            prev_range = self._var_ranges.get(s.var)
+            lo_v = self._try_const_int(s.start)
+            hi_v = self._try_const_int(s.end)
+            if lo_v is not None or hi_v is not None:
+                self._var_ranges[s.var] = (lo_v, hi_v)
+            else:
+                self._var_ranges.pop(s.var, None)
             self.loop_depth += 1
             self.loop_vars.append(s.var)
             self._pre_loop_envs.append(set(env.keys()))
@@ -885,6 +1293,10 @@ class Checker:
                 self._pre_loop_envs.pop()
                 self.loop_vars.pop()
                 self.loop_depth -= 1
+                if prev_range is None:
+                    self._var_ranges.pop(s.var, None)
+                else:
+                    self._var_ranges[s.var] = prev_range
             if self.dead and killed:
                 self.dead[-1].update(n for n in killed if n in env)
             return
@@ -935,7 +1347,12 @@ class Checker:
                     and not t.ptr and not self.current_ret.ptr
                 )):
                     raise XLError(f"return {t} from a function declared {self.current_ret}")
-                if is_float(self.current_ret):
+                if self.strict_types and is_num(t) and is_num(self.current_ret) and _is_narrowing(t, self.current_ret, s.expr):
+                    raise XLError(
+                        f"implicit narrowing return from {t} to {self.current_ret} "
+                        f"(use explicit {self.current_ret.base}(...) cast)"
+                    )
+                if is_float(self.current_ret) or self.current_ret.base in ("i64", "u64", "u32", "usize"):
                     _propagate_num_type(s.expr, self.current_ret)
             elif self.current_ret.base != "void":
                 raise XLError(f"return needs {self.current_ret}")
@@ -1000,10 +1417,21 @@ class Checker:
             if t.base == "f64" and is_float(src):
                 _propagate_num_type(e.expr, t)
         elif isinstance(e, Un):
-            a = self.infer(e.expr, env)
-            if a.is_array or (a.base in self.structs and not a.ptr) or (a.ptr and e.op != "!") or is_str(a):
-                raise XLError(f"operator {e.op!r} cannot apply to {a}")
-            t = Type("bool") if e.op == "!" else a
+            if (
+                e.op == "-"
+                and isinstance(e.expr, Num)
+                and not num_is_float(e.expr.raw)
+                and int(e.expr.raw, 0) == 0x8000000000000000
+            ):
+                e.expr.ty = Type("i64")
+                t = Type("i64")
+            else:
+                a = self.infer(e.expr, env)
+                if a.is_array or (a.base in self.structs and not a.ptr) or (a.ptr and e.op != "!") or is_str(a):
+                    raise XLError(f"operator {e.op!r} cannot apply to {a}")
+                if e.op in ("+", "-", "~") and a.base == "bool":
+                    raise XLError(f"operator {e.op!r} cannot apply to bool")
+                t = Type("bool") if e.op == "!" else a
         elif isinstance(e, Bin):
             a = self.infer(e.left, env)
             b = self.infer(e.right, env)
@@ -1038,16 +1466,40 @@ class Checker:
             elif op in ("<<", ">>"):
                 if not (is_int(a) and is_int(b)):
                     raise XLError(f"'{op}' needs integers, got {a} and {b}")
+                bits = _INT_RANK[a.base][0]
+                sc = self._try_const_int(e.right)
+                if sc is not None:
+                    if sc < 0:
+                        raise XLError(f"shift count {sc} cannot be negative")
+                    if sc >= bits:
+                        if isinstance(e.left, Num) and not num_is_float(e.left.raw) and sc < 64:
+                            e.left.ty = Type("u64")
+                            a = Type("u64")
+                        else:
+                            raise XLError(f"shift count {sc} out of range for {a} (width {bits})")
+                    elif (
+                        op == "<<"
+                        and sc == 31
+                        and a.base == "i32"
+                        and isinstance(e.left, Num)
+                        and not num_is_float(e.left.raw)
+                        and int(e.left.raw, 0) > 0
+                    ):
+                        e.left.ty = Type("u32")
+                        a = Type("u32")
                 t = a
             elif op == "%" or op in ("&", "|", "^"):
                 if not (is_int(a) and is_int(b)):
                     raise XLError(f"'{op}' needs integers, got {a} and {b}")
                 t = promote_numeric(a, b)
+                if t.base in ("i64", "u64", "u32", "usize"):
+                    _propagate_num_type(e.left, t)
+                    _propagate_num_type(e.right, t)
             else:  # + - * /
                 if not (is_num(a) and is_num(b)):
                     raise XLError(f"'{op}' needs numbers, got {a} and {b}")
                 t = promote_numeric(a, b)
-                if t.base == "f64":
+                if t.base in ("f64", "i64", "u64", "u32", "usize"):
                     _propagate_num_type(e.left, t)
                     _propagate_num_type(e.right, t)
         elif isinstance(e, ArrayLit):
@@ -1068,7 +1520,7 @@ class Checker:
                 t = Type("str")
             elif is_num(a) and is_num(b):
                 t = promote_numeric(a, b)
-                if t.base == "f64":
+                if t.base in ("f64", "i64", "u64", "u32", "usize"):
                     _propagate_num_type(e.a, t)
                     _propagate_num_type(e.b, t)
             elif a == b:
@@ -1119,9 +1571,22 @@ class Checker:
             if bt.ptr and not bt.dims:
                 if len(e.indices) != 1:
                     raise XLError(f"too many indices for {bt}")
-                it = self.infer(e.indices[0], env)
+                ix = e.indices[0]
+                it = self.infer(ix, env)
                 if it.is_array or not is_int(it):
                     raise XLError("index must be an integer")
+                cv = self._try_const_int(ix)
+                ilo, ihi = self._int_interval(ix)
+                if cv is not None and cv < 0:
+                    raise XLError(f"index {cv} out of bounds (negative pointer index)")
+                if cv is None and ilo is not None and ilo < 0 and (ihi is None or ihi > ilo):
+                    raise XLError(f"index interval [{ilo}, {ihi}) may be negative")
+                if isinstance(e.base, Ident) and e.base.name in self._alloc_sizes:
+                    cap = self._alloc_sizes[e.base.name]
+                    if cv is not None and cv >= cap:
+                        raise XLError(f"index {cv} out of bounds for allocation of size {cap}")
+                    if cv is None and ihi is not None and (ilo is None or ihi > max(0, ilo)) and ihi > cap:
+                        raise XLError(f"index interval [{ilo}, {ihi}) out of bounds for allocation of size {cap}")
                 t = Type(bt.base)
                 e.ty = t
                 return t
@@ -1133,10 +1598,18 @@ class Checker:
                 it = self.infer(ix, env)
                 if it.is_array or not is_int(it):
                     raise XLError("index must be an integer")
+                cv = self._try_const_int(ix)
+                if cv is not None and cv < 0:
+                    raise XLError(f"index {cv} out of bounds (negative index)")
                 if isinstance(bt.dims[k], int):
-                    cv = self._try_const_int(ix)
-                    if cv is not None and (cv < 0 or cv >= bt.dims[k]):
+                    if cv is not None and cv >= bt.dims[k]:
                         raise XLError(f"index {cv} out of bounds for dimension {bt.dims[k]}")
+                    if cv is None:
+                        ilo, ihi = self._int_interval(ix)
+                        if ilo is not None and ilo < 0 and (ihi is None or ihi > ilo):
+                            raise XLError(f"index interval [{ilo}, {ihi}) out of bounds for dimension {bt.dims[k]}")
+                        if ihi is not None and (ilo is None or ihi > max(0, ilo)) and ihi > bt.dims[k]:
+                            raise XLError(f"index interval [{ilo}, {ihi}) out of bounds for dimension {bt.dims[k]}")
             t = Type(bt.base, bt.dims[len(e.indices):])
         elif isinstance(e, Slice):
             bt = self.infer(e.base, env)
@@ -1221,9 +1694,33 @@ class Checker:
                 elif not ((is_num(at) and is_num(pt)) or at == pt):
                     raise XLError(f"{e.name}({pname}): expected {pt}, got {at}")
                 else:
-                    if is_float(pt):
+                    if self.strict_types and is_num(at) and is_num(pt) and _is_narrowing(at, pt, arg):
+                        raise XLError(
+                            f"{e.name}({pname}): implicit narrowing conversion from {at} to {pt} "
+                            f"(use explicit {pt.base}(...) cast)"
+                        )
+                    if is_float(pt) or pt.base in ("i64", "u64", "u32", "usize"):
                         _propagate_num_type(arg, pt)
             self._check_restrict_aliases(e.name, arrays)
+            consumed = self.consumes_param.get(e.name)
+            if consumed:
+                seen_consumed: set[str] = set()
+                for ci in sorted(consumed):
+                    if ci < len(e.args) and isinstance(e.args[ci], Ident):
+                        nm = e.args[ci].name
+                        root = self.ptr_alias.get(nm, nm)
+                        if root in seen_consumed:
+                            raise XLError(
+                                f"{e.name}: variable {nm!r} (alias of {root!r}) passed to multiple consuming parameters"
+                            )
+                        seen_consumed.add(root)
+                        if self._pre_loop_envs:
+                            pre = self._pre_loop_envs[-1]
+                            if nm in pre or root in pre:
+                                raise XLError(
+                                    f"{e.name}: cannot pass pre-loop variable {nm!r} to consuming function inside a loop (potential double-free)"
+                                )
+                        self._kill_var(nm)
             return ret
         if e.name in MATH1 or e.name in MATH2 or e.name in MATH3 or e.name in SPEAR1 or e.name in SPEAR2 or e.name in FAST1 or e.name in FAST2:
             for a in e.args:

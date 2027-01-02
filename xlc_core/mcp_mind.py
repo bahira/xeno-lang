@@ -14,9 +14,10 @@ import base64
 import hashlib
 import json
 import math
-from pathlib import Path
+import os
 import re
 import sys
+from pathlib import Path
 from typing import Any, BinaryIO, Callable, Sequence
 
 from xlc_core import mind
@@ -46,7 +47,17 @@ ERR_INVALID_PARAMS = -32602
 ERR_INTERNAL = -32603
 ERR_RESOURCE_NOT_FOUND = -32002
 
-_MAX_CONTENT_LENGTH = 64 * 1024 * 1024  # 64 MiB guard against malformed headers
+_MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16 MiB guard matching xl_lsp.py
+_MAX_HEADER_LINE_BYTES = 8192
+_MAX_HEADERS = 32
+_MAX_BATCH_SIZE = 64
+_MAX_BLOCK_SIZE = 64
+_MAX_SWEEPS = 1000
+_MAX_NODES = 100_000_000
+_MAX_LIE_STEPS = 10_000
+_MAX_WASM_BYTES = 16 * 1024 * 1024
+_SIGN_SEED_ENV = "XL_MIND_ED25519_SEED_HEX"
+_ALLOW_WASM_DIRS_ENV = "XL_MIND_ALLOW_WASM_DIRS"
 _VALID_DOMAINS = ("portfolio", "placement", "scheduling")
 _VALID_SE3_SCENARIOS = ("quadruped_gait", "drone_6dof_dock", "arm_grasp")
 _VALID_TAMPERS = ("none", "logit", "weight", "state", "nonce")
@@ -80,6 +91,17 @@ def _read_exact(stream: BinaryIO, length: int) -> bytes:
     return b"".join(chunks)
 
 
+def _readline_bounded(stream: BinaryIO, limit: int, framing: str) -> bytes:
+    line = stream.readline(limit + 1)
+    if len(line) > limit:
+        raise _FramingError(
+            f"Message line exceeds {limit} bytes",
+            framing=framing,
+            code=ERR_INVALID_REQUEST,
+        )
+    return line
+
+
 def read_message(stream: BinaryIO) -> tuple[str, bytes] | None:
     """Read one JSON-RPC message from a binary stream.
 
@@ -87,7 +109,7 @@ def read_message(stream: BinaryIO) -> tuple[str, bytes] | None:
     `"content-length"`, or `None` on clean EOF.
     """
     while True:
-        line = stream.readline()
+        line = _readline_bounded(stream, _MAX_CONTENT_LENGTH, "ndjson")
         if not line:
             return None
         stripped = line.strip()
@@ -97,11 +119,25 @@ def read_message(stream: BinaryIO) -> tuple[str, bytes] | None:
         lower = stripped.lower()
         if lower.startswith(b"content-length:") or lower.startswith(b"content-type:"):
             headers: dict[str, str] = {}
+            header_count = 0
             cur_line = line
             while True:
+                if len(cur_line) > _MAX_HEADER_LINE_BYTES:
+                    raise _FramingError(
+                        f"Header line exceeds {_MAX_HEADER_LINE_BYTES} bytes",
+                        framing="content-length",
+                        code=ERR_INVALID_REQUEST,
+                    )
                 cur_stripped = cur_line.strip()
                 if not cur_stripped:
                     break
+                header_count += 1
+                if header_count > _MAX_HEADERS:
+                    raise _FramingError(
+                        f"Too many headers (max {_MAX_HEADERS})",
+                        framing="content-length",
+                        code=ERR_INVALID_REQUEST,
+                    )
                 if b":" not in cur_stripped:
                     raise _FramingError(
                         "Malformed header line in framed message",
@@ -112,7 +148,7 @@ def read_message(stream: BinaryIO) -> tuple[str, bytes] | None:
                 headers[k_raw.decode("ascii", errors="replace").strip().lower()] = v_raw.decode(
                     "ascii", errors="replace"
                 ).strip()
-                cur_line = stream.readline()
+                cur_line = _readline_bounded(stream, _MAX_HEADER_LINE_BYTES, "content-length")
                 if not cur_line:
                     raise _FramingError(
                         "Unexpected EOF in message headers",
@@ -214,6 +250,50 @@ def _decode_b64(val: Any, name: str) -> bytes:
         raise ValueError(f"{name} must be valid base64: {exc}") from exc
 
 
+def _default_allow_wasm_dirs() -> tuple[Path, ...]:
+    dirs: list[Path] = [
+        (mind._repo_root() / "docs" / "assets").resolve(strict=False),
+        mind._cache_dir().resolve(strict=False),
+    ]
+    raw_env = os.environ.get(_ALLOW_WASM_DIRS_ENV, "")
+    if raw_env:
+        for entry in raw_env.split(os.pathsep):
+            entry = entry.strip()
+            if entry:
+                dirs.append(Path(entry).expanduser().resolve(strict=False))
+    return tuple(dirs)
+
+
+def _validate_wasm_path(
+    wasm_path: str,
+    allow_dirs: Sequence[Path],
+) -> str:
+    target = Path(wasm_path).expanduser().resolve(strict=False)
+    allowed = [Path(d).expanduser().resolve(strict=False) for d in allow_dirs]
+    if not any(target.is_relative_to(base) for base in allowed):
+        raise ValueError("wasm_path is outside allowed directories")
+    if not target.is_file():
+        raise FileNotFoundError(f"WASM file not found: {target.name}")
+    size = target.stat().st_size
+    if size > _MAX_WASM_BYTES:
+        raise ValueError(f"WASM file exceeds {_MAX_WASM_BYTES} bytes limit ({size})")
+    return str(target)
+
+
+def _resolve_sign_seed_hex(args: dict[str, Any]) -> str | None:
+    if "sign_seed_hex" in args and args["sign_seed_hex"] is not None:
+        seed = _require_str(args["sign_seed_hex"], "sign_seed_hex")
+        print(
+            f"xl-mind-mcp warning: sign_seed_hex argument is deprecated; prefer {_SIGN_SEED_ENV}",
+            file=sys.stderr,
+        )
+        return seed
+    env_seed = os.environ.get(_SIGN_SEED_ENV)
+    if env_seed:
+        return env_seed.strip()
+    return None
+
+
 def _rpc_result(msg_id: Any, result: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
@@ -266,9 +346,9 @@ TOOLS: list[dict[str, Any]] = [
                 "J": _NUMBER_MATRIX,
                 "Q": _NUMBER_MATRIX,
                 "decomp": {"type": "boolean"},
-                "block_size": {"type": "integer", "minimum": 1},
-                "max_sweeps": {"type": "integer", "minimum": 0},
-                "max_nodes": {"type": "integer", "minimum": 0},
+                "block_size": {"type": "integer", "minimum": 1, "maximum": _MAX_BLOCK_SIZE},
+                "max_sweeps": {"type": "integer", "minimum": 0, "maximum": _MAX_SWEEPS},
+                "max_nodes": {"type": "integer", "minimum": 0, "maximum": _MAX_NODES},
             },
             "oneOf": [
                 {"required": ["h", "J"]},
@@ -288,11 +368,14 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": list(_VALID_DOMAINS),
                 },
                 "payload": {"type": "object"},
-                "sign_seed_hex": {"type": "string"},
+                "sign_seed_hex": {
+                    "type": "string",
+                    "description": "Deprecated: prefer XL_MIND_ED25519_SEED_HEX env var.",
+                },
                 "decomp": {"type": "boolean"},
-                "block_size": {"type": "integer", "minimum": 1},
-                "max_sweeps": {"type": "integer", "minimum": 0},
-                "max_nodes": {"type": "integer", "minimum": 0},
+                "block_size": {"type": "integer", "minimum": 1, "maximum": _MAX_BLOCK_SIZE},
+                "max_sweeps": {"type": "integer", "minimum": 0, "maximum": _MAX_SWEEPS},
+                "max_nodes": {"type": "integer", "minimum": 0, "maximum": _MAX_NODES},
             },
             "required": ["domain", "payload"],
             "additionalProperties": False,
@@ -367,7 +450,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "dim": {"type": "integer", "minimum": 1, "maximum": 256},
-                "steps": {"type": "integer", "minimum": 0},
+                "steps": {"type": "integer", "minimum": 0, "maximum": _MAX_LIE_STEPS},
                 "scale": {"type": "number"},
                 "backtrack": {"type": "boolean"},
             },
@@ -385,7 +468,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": list(_VALID_TAMPERS),
                 },
-                "sign_seed_hex": {"type": "string"},
+                "sign_seed_hex": {
+                    "type": "string",
+                    "description": "Deprecated: prefer XL_MIND_ED25519_SEED_HEX env var.",
+                },
             },
             "additionalProperties": False,
         },
@@ -402,9 +488,12 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "horizon": {"type": "integer", "minimum": 1, "maximum": 24},
                 "switch_penalty": {"type": ["number", "null"]},
-                "max_nodes": {"type": "integer", "minimum": 0},
+                "max_nodes": {"type": "integer", "minimum": 0, "maximum": _MAX_NODES},
                 "latent_dim": {"type": "integer", "minimum": 0, "maximum": 64},
-                "sign_seed_hex": {"type": "string"},
+                "sign_seed_hex": {
+                    "type": "string",
+                    "description": "Deprecated: prefer XL_MIND_ED25519_SEED_HEX env var.",
+                },
                 "emit_receipt": {"type": "boolean"},
             },
             "additionalProperties": False,
@@ -523,9 +612,9 @@ def _tool_doctor(_args: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_solve_qubo(args: dict[str, Any]) -> dict[str, Any]:
     decomp = _require_bool(args["decomp"], "decomp") if "decomp" in args else False
-    block_size = _require_int(args["block_size"], "block_size", minimum=1) if "block_size" in args else 20
-    max_sweeps = _require_int(args["max_sweeps"], "max_sweeps", minimum=0) if "max_sweeps" in args else 6
-    max_nodes = _require_int(args["max_nodes"], "max_nodes", minimum=0) if "max_nodes" in args else 50_000_000
+    block_size = _require_int(args["block_size"], "block_size", minimum=1, maximum=_MAX_BLOCK_SIZE) if "block_size" in args else 20
+    max_sweeps = _require_int(args["max_sweeps"], "max_sweeps", minimum=0, maximum=_MAX_SWEEPS) if "max_sweeps" in args else 6
+    max_nodes = _require_int(args["max_nodes"], "max_nodes", minimum=0, maximum=_MAX_NODES) if "max_nodes" in args else 50_000_000
 
     has_ising = "h" in args and "J" in args
     has_qubo = "Q" in args
@@ -564,16 +653,17 @@ def _tool_optimize_vertical(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("payload must be an object")
 
     kwargs: dict[str, Any] = {}
-    if "sign_seed_hex" in args and args["sign_seed_hex"] is not None:
-        kwargs["sign_seed_hex"] = _require_str(args["sign_seed_hex"], "sign_seed_hex")
+    seed = _resolve_sign_seed_hex(args)
+    if seed is not None:
+        kwargs["sign_seed_hex"] = seed
     if "decomp" in args:
         kwargs["decomp"] = _require_bool(args["decomp"], "decomp")
     if "block_size" in args:
-        kwargs["block_size"] = _require_int(args["block_size"], "block_size", minimum=1)
+        kwargs["block_size"] = _require_int(args["block_size"], "block_size", minimum=1, maximum=_MAX_BLOCK_SIZE)
     if "max_sweeps" in args:
-        kwargs["max_sweeps"] = _require_int(args["max_sweeps"], "max_sweeps", minimum=0)
+        kwargs["max_sweeps"] = _require_int(args["max_sweeps"], "max_sweeps", minimum=0, maximum=_MAX_SWEEPS)
     if "max_nodes" in args:
-        kwargs["max_nodes"] = _require_int(args["max_nodes"], "max_nodes", minimum=0)
+        kwargs["max_nodes"] = _require_int(args["max_nodes"], "max_nodes", minimum=0, maximum=_MAX_NODES)
 
     from xlc_core.verticals import optimize_vertical
 
@@ -651,16 +741,22 @@ def _tool_tans_cycle_check(args: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_lie_rollout(args: dict[str, Any]) -> dict[str, Any]:
     dim = _require_int(args["dim"], "dim", minimum=1, maximum=256) if "dim" in args else 64
-    steps = _require_int(args["steps"], "steps", minimum=0) if "steps" in args else 100
+    steps = _require_int(args["steps"], "steps", minimum=0, maximum=_MAX_LIE_STEPS) if "steps" in args else 100
     scale = _require_number(args["scale"], "scale") if "scale" in args else 0.08
     backtrack = _require_bool(args["backtrack"], "backtrack") if "backtrack" in args else True
     return mind.lie_so3_rollout(dim=dim, steps=steps, scale=scale, backtrack=backtrack)
 
 
-def _tool_pot_verify(args: dict[str, Any]) -> dict[str, Any]:
+def _tool_pot_verify(
+    args: dict[str, Any],
+    *,
+    allow_wasm_dirs: Sequence[Path] | None = None,
+) -> dict[str, Any]:
     wasm_path_raw = args.get("wasm_path")
     if wasm_path_raw is not None:
-        wasm_path = _require_str(wasm_path_raw, "wasm_path")
+        raw_path = _require_str(wasm_path_raw, "wasm_path")
+        allowed = allow_wasm_dirs if allow_wasm_dirs is not None else _default_allow_wasm_dirs()
+        wasm_path = _validate_wasm_path(raw_path, allowed)
     else:
         wasm_path = None
 
@@ -668,9 +764,7 @@ def _tool_pot_verify(args: dict[str, Any]) -> dict[str, Any]:
     if tamper not in _VALID_TAMPERS:
         raise ValueError(f"tamper must be one of {_VALID_TAMPERS}, got {tamper!r}")
 
-    sign_seed_hex: str | None = None
-    if "sign_seed_hex" in args and args["sign_seed_hex"] is not None:
-        sign_seed_hex = _require_str(args["sign_seed_hex"], "sign_seed_hex")
+    sign_seed_hex = _resolve_sign_seed_hex(args)
 
     if sign_seed_hex is not None:
         try:
@@ -695,12 +789,10 @@ def _tool_plan_se3(args: dict[str, Any]) -> dict[str, Any]:
     switch_penalty: float | None = None
     if "switch_penalty" in args and args["switch_penalty"] is not None:
         switch_penalty = _require_number(args["switch_penalty"], "switch_penalty")
-    max_nodes = _require_int(args["max_nodes"], "max_nodes", minimum=0) if "max_nodes" in args else 0
+    max_nodes = _require_int(args["max_nodes"], "max_nodes", minimum=0, maximum=_MAX_NODES) if "max_nodes" in args else 0
     latent_dim = _require_int(args["latent_dim"], "latent_dim", minimum=0, maximum=64) if "latent_dim" in args else 24
     emit_receipt = _require_bool(args["emit_receipt"], "emit_receipt") if "emit_receipt" in args else False
-    sign_seed_hex: str | None = None
-    if "sign_seed_hex" in args and args["sign_seed_hex"] is not None:
-        sign_seed_hex = _require_str(args["sign_seed_hex"], "sign_seed_hex")
+    sign_seed_hex = _resolve_sign_seed_hex(args)
 
     if emit_receipt or sign_seed_hex is not None:
         from xlc_core.verticals import plan_se3_receipt
@@ -981,6 +1073,14 @@ def _get_prompt(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 class McpMindServer:
     """Stateless JSON-RPC 2.0 dispatcher implementing MCP `2025-06-18`."""
 
+    def __init__(self, *, allow_wasm_dirs: Sequence[Path | str] | None = None) -> None:
+        if allow_wasm_dirs is None:
+            self._allow_wasm_dirs = _default_allow_wasm_dirs()
+        else:
+            self._allow_wasm_dirs = tuple(
+                Path(d).expanduser().resolve(strict=False) for d in allow_wasm_dirs
+            )
+
     def handle_raw(self, raw_bytes: bytes) -> dict[str, Any] | list[dict[str, Any]] | None:
         try:
             text = raw_bytes.decode("utf-8")
@@ -996,6 +1096,12 @@ class McpMindServer:
         if isinstance(msg, list):
             if len(msg) == 0:
                 return _rpc_error(None, ERR_INVALID_REQUEST, "Empty JSON-RPC batch")
+            if len(msg) > _MAX_BATCH_SIZE:
+                return _rpc_error(
+                    None,
+                    ERR_INVALID_REQUEST,
+                    f"JSON-RPC batch too large: {len(msg)} > {_MAX_BATCH_SIZE}",
+                )
             responses: list[dict[str, Any]] = []
             for item in msg:
                 resp = self._handle_single(item)
@@ -1036,6 +1142,13 @@ class McpMindServer:
         if not has_id:
             return None
 
+        if method == "notifications/initialized":
+            return _rpc_error(
+                msg_id,
+                ERR_INVALID_REQUEST,
+                "notifications/initialized is a notification and must not include 'id'",
+            )
+
         if method == "initialize":
             return _rpc_result(
                 msg_id,
@@ -1052,9 +1165,6 @@ class McpMindServer:
                     },
                 },
             )
-
-        if method == "notifications/initialized":
-            return None
 
         if method == "ping":
             return _rpc_result(msg_id, {})
@@ -1118,7 +1228,10 @@ class McpMindServer:
 
         try:
             _check_allowed_keys(tool_args, _TOOL_KEYS[name], name)
-            result = handler(tool_args)
+            if name == "xl_mind_pot_verify":
+                result = _tool_pot_verify(tool_args, allow_wasm_dirs=self._allow_wasm_dirs)
+            else:
+                result = handler(tool_args)
             return _rpc_result(
                 msg_id,
                 {
@@ -1278,6 +1391,12 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="xl-mind-mcp",
         description="Zero-dependency stdio MCP 2025-06-18 server for XENO-MIND.",
     )
+    parser.add_argument(
+        "--allow-wasm-dir",
+        action="append",
+        default=[],
+        help="Additional directory allowed for xl_mind_pot_verify wasm_path (repeatable)",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--print-config",
@@ -1312,7 +1431,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0 if summary["ok"] else 1
 
-    server = McpMindServer()
+    allow_dirs = list(_default_allow_wasm_dirs()) + [Path(d) for d in args.allow_wasm_dir]
+    server = McpMindServer(allow_wasm_dirs=allow_dirs)
     return server.serve_stdio()
 
 

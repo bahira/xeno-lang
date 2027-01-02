@@ -298,7 +298,6 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "}\n"
         "\n"
         "@export\n"
-        "@pure\n"
         "@no_alloc\n"
         "@no_io\n"
         "fn saxpy(out: f32[n], x: f32[n], y: f32[n], a: f32, n: usize) -> void {\n"
@@ -803,6 +802,8 @@ def _run_legacy(
     ap.add_argument("--prop-special-floats", action="store_true",
                     help="include inf, -inf, and NaN in @prop float boundary trials")
     ap.add_argument("--prop-json", help="write signed xlc.propcheck.v1 JSON receipt to this path")
+    ap.add_argument("--strict-types", action="store_true",
+                    help="reject implicit narrowing conversions without explicit casts")
     args = ap.parse_args(argv)
     if not args.check_props and not args.facts and not args.output:
         ap.error("the following arguments are required: -o/--output")
@@ -851,6 +852,7 @@ def _run_legacy(
                         prog, target="c", certs=certs_arg, require_certs=True,
                         expected_pubkey=pub, require_signature=args.require_cert_sig,
                         bounds_check=args.bounds_check, line_directives=args.line_directives,
+                        strict_types=args.strict_types,
                         source_name=src_label, compiler_version=VERSION,
                     )
                 else:
@@ -862,6 +864,7 @@ def _run_legacy(
                         require_signature=args.require_cert_sig,
                         bounds_check=args.bounds_check,
                         line_directives=args.line_directives,
+                        strict_types=args.strict_types,
                     )
                 with open(args.output, "w", encoding="utf-8") as f:
                     f.write(code)
@@ -875,14 +878,15 @@ def _run_legacy(
                         expected_pubkey=pub,
                         require_signature=args.require_cert_sig,
                         bounds_check=args.bounds_check,
+                        strict_types=args.strict_types,
                     )
                     manifest = info["manifest"]
                     if args.facts:
                         _, _, facts_report = generate_with_facts(
                             prog, target="wasm", certs=certs_arg, require_certs=True,
                             expected_pubkey=pub, require_signature=args.require_cert_sig,
-                            bounds_check=args.bounds_check, source_name=src_label,
-                            compiler_version=VERSION,
+                            bounds_check=args.bounds_check, strict_types=args.strict_types,
+                            source_name=src_label, compiler_version=VERSION,
                         )
                 else:
                     if args.facts:

@@ -65,10 +65,18 @@ FAST1 = {
     "spear_fast_tanh", "spear_fast_softplus", "spear_fast_mish", "spear_fast_normcdf",
 }
 FAST2 = {"swiglu_fast", "spear_fast_swiglu"}
-STR_FNS = {"str_len", "str_eq", "str_cmp", "str_concat", "str_free"}
+STR_PURE_FNS = {"str_len", "str_eq", "str_cmp"}
+STR_ALLOC_FNS = {"str_concat", "str_free"}
+STR_FNS = STR_PURE_FNS | STR_ALLOC_FNS
 HEAP_FNS = {"alloc", "free"}
-ALLOC_FNS = HEAP_FNS | {"str_concat", "str_free"}
+ALLOC_FNS = HEAP_FNS | STR_ALLOC_FNS
 IO_FNS = {"print", "newline"}
+MUTATING_VIEW_FNS = {"view1d_set", "view2d_set"}
+VIEW_READ_FNS = {"view1d_get", "view2d_get"}
+FREIVALDS_FNS = {
+    "freivalds_matmul_m61", "freivalds_matvec_m61",
+    "freivalds_bf16_matvec_m61", "freivalds_conv1d_m61", "freivalds_dist2_m61",
+}
 PACKED_FNS = {
     "b243_pack5", "b243_unpack", "int4_pack2", "int4_lo", "int4_hi",
     "bf16_to_f32", "f32_to_bf16", "dp4a_s8", "dp4a_u8s8", "fitq2_hash_u32",
@@ -465,9 +473,25 @@ def c_string(s: str) -> str:
     return "".join(out)
 
 
-def cval(v: Any) -> str:
+def cval(v: Any, ty: Optional[Type] = None) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
+    if isinstance(v, int):
+        if v == -0x8000000000000000:
+            return "(-9223372036854775807LL - 1LL)"
+        if ty is not None and not ty.ptr and not ty.is_array:
+            if ty.base == "u64":
+                return f"{v}ULL"
+            if ty.base == "i64":
+                return f"{v}LL"
+            if ty.base == "usize" and v > 0x7FFFFFFF:
+                return f"{v}ULL"
+            if ty.base == "u32" and v >= 0x80000000:
+                return f"{v}U"
+        if v > 0x7FFFFFFFFFFFFFFF:
+            return f"{v}ULL"
+        if v > 0x7FFFFFFF or v < -0x80000000:
+            return f"{v}LL"
     return repr(v)
 
 

@@ -94,8 +94,9 @@ def test_superspear_cli_lowering_c99_wasm_cuda_wgsl():
         )
         man = json.loads(man_out.read_text(encoding="utf-8"))
         assert man[0]["name"] == "spear_a_weighting_lite"
-        assert man[0]["pure"] is True
-        assert "@pure" in xl_out.read_text(encoding="utf-8")
+        assert man[0]["no_alloc"] is True and man[0]["no_io"] is True
+        xl_txt = xl_out.read_text(encoding="utf-8")
+        assert "@no_alloc" in xl_txt and "@no_io" in xl_txt
 
         # Run C99 numerical parity against pure-Python AST oracle
         xs = [1.0, 10.0, 100.0, 500.0, 1000.0, 0.0, -50.0, 2000.0]

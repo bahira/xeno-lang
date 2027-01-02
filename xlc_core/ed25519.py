@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 
 _B = 256
@@ -154,4 +155,4 @@ def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     k = int.from_bytes(_sha512(r_bytes + public_key + message), "little") % _L
     lhs = _scalarmult(_BASE_EXT, s)
     rhs = _edwards_add(r_pt, _scalarmult(a_pt, k))
-    return _encode_point(lhs) == _encode_point(rhs)
+    return hmac.compare_digest(_encode_point(lhs), _encode_point(rhs))

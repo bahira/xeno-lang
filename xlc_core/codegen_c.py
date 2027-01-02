@@ -1558,10 +1558,13 @@ class Codegen:
                 "declared": declared_caps,
                 "inferred_zero_alloc": bool(eff.get("inferred_zero_alloc", True)),
                 "inferred_zero_io": bool(eff.get("inferred_zero_io", True)),
+                "inferred_zero_entropy": bool(eff.get("inferred_zero_entropy", True)),
                 "inferred_pure": bool(eff.get("inferred_pure", True)),
             },
             "allocates": eff.get("alloc_calls", []),
             "io": eff.get("io_calls", []),
+            "entropy": eff.get("entropy_calls", []),
+            "writes_params": eff.get("write_param_calls", []),
             "extern_calls": eff.get("extern_calls", []),
             "calls": eff.get("direct_calls", []),
             "transitive_calls": eff.get("transitive_calls", []),
@@ -4331,9 +4334,19 @@ class Codegen:
                     return e.raw + "f"
                 return e.raw
             val = int(e.raw, 0)
-            if e.ty and e.ty.base == "u64" and val > 0x7FFFFFFFFFFFFFFF:
+            if e.ty and e.ty.base == "u64":
                 return f"{e.raw}ULL"
-            if e.ty and e.ty.base == "i64" and (val > 0x7FFFFFFF or val < -0x80000000):
+            if e.ty and e.ty.base == "i64":
+                if val == 0x8000000000000000:
+                    return "(-9223372036854775807LL - 1LL)"
+                return f"{e.raw}LL"
+            if e.ty and e.ty.base == "usize" and val > 0x7FFFFFFF:
+                return f"{e.raw}ULL"
+            if e.ty and e.ty.base == "u32" and val >= 0x80000000:
+                return f"{e.raw}U"
+            if val > 0x7FFFFFFFFFFFFFFF:
+                return f"{e.raw}ULL"
+            if val > 0x7FFFFFFF or val < -0x80000000:
                 return f"{e.raw}LL"
             return e.raw
         if isinstance(e, BoolLit):
@@ -4345,7 +4358,7 @@ class Codegen:
             if e.name in self.ck.genv:
                 return cval(self.ck.genv[e.name])
             if not getattr(e, "_is_local", False) and e.name in self.ck.consts:
-                return cval(self.ck.consts[e.name])
+                return cval(self.ck.consts[e.name], self.ck.const_types.get(e.name))
             if (
                 e.name in self._kulisch_accs
                 and e.name in self._kulisch_declared
@@ -4359,6 +4372,13 @@ class Codegen:
             t = self.ck.resolve(e.type, allow_dynamic=False)
             return f"(({self.ctype(t)})({self.expr(e.expr)}))"
         if isinstance(e, Un):
+            if (
+                e.op == "-"
+                and isinstance(e.expr, Num)
+                and not num_is_float(e.expr.raw)
+                and int(e.expr.raw, 0) == 0x8000000000000000
+            ):
+                return "(-9223372036854775807LL - 1LL)"
             return f"({e.op}{self.expr(e.expr)})"
         if isinstance(e, Bin):
             op = e.op
@@ -5803,10 +5823,13 @@ def _checker_only_facts(
                 "declared": sorted(a for a in ("pure", "no_alloc", "no_io") if a in d.attrs),
                 "inferred_zero_alloc": bool(eff.get("inferred_zero_alloc", True)),
                 "inferred_zero_io": bool(eff.get("inferred_zero_io", True)),
+                "inferred_zero_entropy": bool(eff.get("inferred_zero_entropy", True)),
                 "inferred_pure": bool(eff.get("inferred_pure", True)),
             },
             "allocates": eff.get("alloc_calls", []),
             "io": eff.get("io_calls", []),
+            "entropy": eff.get("entropy_calls", []),
+            "writes_params": eff.get("write_param_calls", []),
             "extern_calls": eff.get("extern_calls", []),
             "calls": eff.get("direct_calls", []),
             "transitive_calls": eff.get("transitive_calls", []),
@@ -5838,11 +5861,12 @@ def generate_with_facts(
     require_signature: bool = False,
     bounds_check: bool = False,
     line_directives: bool = False,
+    strict_types: bool = False,
     source_name: Optional[str] = None,
     compiler_version: str = "2.7.0",
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Check a merged program and return ``(code, manifest, signed_facts_report)``."""
-    ck = Checker(prog)
+    ck = Checker(prog, strict_types=strict_types)
     ck.check()
     verified = validate_program_certs(
         ck, certs,
@@ -5876,6 +5900,7 @@ def compile_source_with_facts(
     require_signature: bool = False,
     bounds_check: bool = False,
     line_directives: bool = False,
+    strict_types: bool = False,
     compiler_version: str = "2.7.0",
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Compile an XL source string and return ``(code, manifest, signed_facts_report)``."""
@@ -5899,6 +5924,7 @@ def compile_source_with_facts(
         require_signature=require_signature,
         bounds_check=bounds_check,
         line_directives=line_directives,
+        strict_types=strict_types,
         compiler_version=compiler_version,
     )
 
@@ -5914,9 +5940,10 @@ def compile_wasm_program(
     expected_pubkey: Optional[str] = None,
     require_signature: bool = False,
     bounds_check: bool = False,
+    strict_types: bool = False,
 ) -> dict[str, Any]:
     """Compile a resolved XL Program (supports imports!) -> freestanding 0-import wasm32 binary."""
-    ck = Checker(prog)
+    ck = Checker(prog, strict_types=strict_types)
     ck.check()
     verified = validate_program_certs(
         ck, certs,
@@ -5939,7 +5966,7 @@ def compile_wasm_program(
             "-Wl,--no-entry", "-Wl,--export-memory",
             *extra_flags, c_path, "-o", out_wasm,
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if r.returncode != 0:
             raise XLError(f"wasm32 clang failed:\n{r.stderr}")
     with open(out_wasm, "rb") as f:

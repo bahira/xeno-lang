@@ -300,7 +300,7 @@ def lower_superspear_to_xl(
             f"const {dim_ident}: usize = {n}",
             "",
         ]
-    attrs = ["@pure"]
+    attrs = ["@no_alloc", "@no_io"]
     if spear_fast:
         attrs.append("@spear_fast")
     attrs.append("@export")

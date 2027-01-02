@@ -327,3 +327,113 @@ def test_superspear_collision_avoidance():
     assert meta["fn_name"]
     code, _ = xlc.compile_source(xl_src)
     assert "XL_EXPORT" in code
+
+
+def test_m002_i64_u64_int64_min_and_shifts():
+    src = """
+    const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+    const I64_MIN_C: i64 = -9223372036854775808
+    @export fn get_u64_max() -> u64 { return U64_MAX }
+    @export fn get_i64_min() -> i64 { return I64_MIN_C }
+    @export fn lit_i64_min_lt_zero() -> bool { return -9223372036854775808 < 0 }
+    @export fn lit_i64_min_var() -> i64 { let x: i64 = -9223372036854775808 return x }
+    @export fn shift_1_40() -> u64 { let s: u64 = 1 << 40 return s }
+    @export fn add_u64_wide(x: u64) -> u64 { let a: u64 = x + 0x100000000 return a }
+    @export fn add_u64_msb32(x: u64) -> u64 { let a: u64 = x + 0x80000000 return a }
+    """
+    code, _ = xlc.compile_source(src)
+    assert "18446744073709551615ULL" in code
+    assert "(-9223372036854775807LL - 1LL)" in code
+    assert "1ULL" in code
+    assert "0x80000000ULL" in code
+
+    with tempfile.TemporaryDirectory() as td:
+        cc = shutil.which("gcc") or shutil.which("clang")
+        assert cc is not None
+        cp = Path(td) / "m002.c"
+        sp = Path(td) / "m002.so"
+        cp.write_text(code, encoding="utf-8")
+        r = subprocess.run(
+            [cc, "-std=c99", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+             f"-I{ROOT / 'runtime'}", str(cp), "-lm", "-o", str(sp)],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+        lib = ctypes.CDLL(str(sp))
+        lib.xl_get_u64_max.restype = ctypes.c_uint64
+        lib.xl_get_i64_min.restype = ctypes.c_int64
+        lib.xl_lit_i64_min_lt_zero.restype = ctypes.c_bool
+        lib.xl_lit_i64_min_var.restype = ctypes.c_int64
+        lib.xl_shift_1_40.restype = ctypes.c_uint64
+        lib.xl_add_u64_wide.argtypes = [ctypes.c_uint64]
+        lib.xl_add_u64_wide.restype = ctypes.c_uint64
+        lib.xl_add_u64_msb32.argtypes = [ctypes.c_uint64]
+        lib.xl_add_u64_msb32.restype = ctypes.c_uint64
+        assert lib.xl_get_u64_max() == 0xFFFFFFFFFFFFFFFF
+        assert lib.xl_get_i64_min() == -(1 << 63)
+        assert lib.xl_lit_i64_min_lt_zero() is True
+        assert lib.xl_lit_i64_min_var() == -(1 << 63)
+        assert lib.xl_shift_1_40() == (1 << 40)
+        assert lib.xl_add_u64_wide(5) == 0x100000005
+        assert lib.xl_add_u64_msb32(5) == 0x80000005
+
+    # Invalid shifts rejected
+    bad_shifts = [
+        "@export fn f(x: u32) -> u32 { return x << 32 }",
+        "@export fn f() -> u64 { return 1 << 64 }",
+        "@export fn f(x: u64) -> u64 { return x >> -1 }",
+    ]
+    for bad in bad_shifts:
+        with pytest.raises(xlc.XLError):
+            xlc.compile_source(bad)
+
+
+def test_m010_bounds_bool_narrowing_and_interproc_uaf():
+    probes = [
+        # 1. Static loop OOB
+        "@export fn f(a: f32[4]) -> f32 {\n  let s: f32 = 0.0\n  for i in 0..8 { s += a[i] }\n  return s\n}\n",
+        # 2. Negative pointer index and dynamic array negative index
+        "@export fn f(p: &u8) -> u8 { return p[-1] }\n",
+        "@export fn f(a: f32[n], n: usize) -> f32 { return a[-1] }\n",
+        # 3. Constant OOB on alloc(4)
+        "@export fn f() -> u8 {\n  let p: &u8 = alloc(4)\n  return p[100]\n}\n",
+        # 4. Unary arithmetic/bitwise on bool
+        "@export fn f() -> bool { return -true }\n",
+        "@export fn f() -> bool { return +false }\n",
+        "@export fn f() -> bool { return ~true }\n",
+        # 5. Interprocedural UAF
+        "fn drop(p: &u8) -> void { free(p) }\n@export fn f() -> u8 {\n  let p: &u8 = alloc(8)\n  drop(p)\n  return p[0]\n}\n",
+        # 6. Interprocedural 2-level double-free
+        "fn drop(p: &u8) -> void { free(p) }\nfn drop2(p: &u8) -> void { drop(p) }\n@export fn f() -> void {\n  let p: &u8 = alloc(8)\n  drop2(p)\n  drop2(p)\n}\n",
+    ]
+    for bad in probes:
+        with pytest.raises(xlc.XLError) as ei:
+            xlc.compile_source(bad)
+        assert ei.value.line is not None and ei.value.line > 0, (bad, ei.value)
+
+    # 7. Narrowing rejected under --strict-types (passes with explicit cast)
+    for narrow in (
+        "@export fn f(x: u64) -> i8 { return x }\n",
+        "@export fn f(x: f64) -> f32 { return x }\n",
+    ):
+        with pytest.raises(xlc.XLError) as ei:
+            xlc.compile_source(narrow, strict_types=True)
+        assert ei.value.line is not None and ei.value.line > 0
+
+    xlc.compile_source("@export fn f(x: u64) -> i8 { return i8(x) }\n", strict_types=True)
+    xlc.compile_source("@export fn f(x: f64) -> f32 { return f32(x) }\n", strict_types=True)
+
+    # Borrowing &u8 helper must NOT produce a false positive
+    ok_borrow = """
+    fn peek(p: &u8) -> u8 { return p[0] }
+    fn drop(p: &u8) -> void { free(p) }
+    @export fn f() -> u8 {
+      let p: &u8 = alloc(8)
+      let v: u8 = peek(p)
+      drop(p)
+      return v
+    }
+    @export fn neg_ok() -> bool { return !true }
+    """
+    xlc.compile_source(ok_borrow)
+

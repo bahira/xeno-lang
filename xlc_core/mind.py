@@ -22,7 +22,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -180,7 +182,7 @@ def _compile_header_lib(
             ]
             if link_math and os.name != "nt":
                 cmd.append("-lm")
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"Failed to compile {name} shim:\n"
@@ -1740,6 +1742,9 @@ def pot_verify_wasm(
         if not target.is_file():
             raise FileNotFoundError(f"WASM file not found: {target}")
 
+    wasm_size = target.stat().st_size
+    if wasm_size > 16 * 1024 * 1024:
+        raise ValueError(f"WASM file exceeds 16 MiB limit ({wasm_size} bytes): {target}")
     wasm_bytes = target.read_bytes()
     info = verify_wasm_zero_imports(wasm_bytes)
     zero_imports = info["imports"] == 0
@@ -1760,7 +1765,7 @@ def pot_verify_wasm(
     live_detail: dict[str, Any] | None = None
 
     if node is not None and node_script is not None:
-        js_path = _cache_dir() / f".pot_verify_{os.getpid()}.mjs"
+        js_path = _cache_dir() / f".pot_verify_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}.mjs"
         try:
             js_path.write_text(node_script, encoding="utf-8")
             proc = subprocess.run(

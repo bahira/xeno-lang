@@ -479,7 +479,7 @@ struct Vec {
     y: f32,
 }
 
-@export @pure @no_alloc @no_io
+@export @no_alloc @no_io
 fn add_scaled(a: f32[8], b: f32[8], out: f32[8], s: f32) {
     for i in 0..8 {
         out[i] = a[i] + s * b[i];
@@ -495,12 +495,12 @@ fn add_scaled(a: f32[8], b: f32[8], out: f32[8], s: f32) {
     assert len(res["exports"]) == 1
     exp = res["exports"][0]
     assert exp["name"] == "add_scaled"
-    assert exp["pure"] is True
+    assert exp["pure"] is False
     assert exp["no_alloc"] is True
     assert exp["no_io"] is True
     assert exp["inferred_zero_alloc"] is True
     assert exp["inferred_zero_io"] is True
-    assert exp["inferred_pure"] is True
+    assert exp["inferred_pure"] is False
 
     # Lex error
     is_err, lex_bad = _call_tool(srv, "xl_mind_check_xl", {"source": "fn bad() { let s = \"unterminated"})
