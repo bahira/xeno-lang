@@ -57,33 +57,43 @@ def test_docs_site_pages_and_seo_outputs(monkeypatch, tmp_path: pathlib.Path) ->
     assert page_sources["XENO_MIND.md"] == "XENO-MIND v3"
     assert page_sources.get("CLI.md") == "CLI reference"
 
-    default_out = ROOT / "docs" / "_site"
-    existed_before = default_out.exists()
-
-    out_dir = tmp_path / "_site"
-    monkeypatch.setattr(site, "OUT", out_dir)
-    site.main()
-
-    assert default_out.exists() == existed_before, "docs/site.py wrote to docs/_site instead of monkeypatched OUT"
-    assert (out_dir / "index.html").is_file()
-    assert (out_dir / "MCP.html").is_file()
-    assert (out_dir / "XENO_MIND.html").is_file()
-    assert (out_dir / "dashboard.svg").is_file()
-
-    sitemap_path = out_dir / "sitemap.xml"
-    assert sitemap_path.is_file()
-    root_el = ET.fromstring(sitemap_path.read_text(encoding="utf-8"))
+    base = "https://bahira.github.io/xeno-lang/"
+    sample_xml = site.build_sitemap(["index.html", "MCP.html", "XENO_MIND.html"])
+    root_el = ET.fromstring(sample_xml)
     ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
     locs = [el.text for el in root_el.findall("sm:url/sm:loc", ns)]
-    assert locs, "sitemap.xml contains no <loc> entries"
-    base = "https://bahira.github.io/xeno-lang/"
-    assert all(loc and loc.startswith(base) for loc in locs), f"non-canonical sitemap URL(s): {locs}"
-    for req in ("index.html", "MCP.html", "XENO_MIND.html"):
-        assert base + req in locs, f"missing {base + req} in sitemap.xml"
+    assert locs == [base + "index.html", base + "MCP.html", base + "XENO_MIND.html"]
 
-    robots = (out_dir / "robots.txt").read_text(encoding="utf-8")
-    assert "User-agent: *" in robots
-    assert f"Sitemap: {base}sitemap.xml" in robots
+    robots_txt = site.build_robots()
+    assert "User-agent: *" in robots_txt
+    assert f"Sitemap: {base}sitemap.xml" in robots_txt
+
+    if importlib.util.find_spec("markdown") is not None:
+        default_out = ROOT / "docs" / "_site"
+        existed_before = default_out.exists()
+
+        out_dir = tmp_path / "_site"
+        monkeypatch.setattr(site, "OUT", out_dir)
+        site.main()
+
+        assert default_out.exists() == existed_before, "docs/site.py wrote to docs/_site instead of monkeypatched OUT"
+        assert (out_dir / "index.html").is_file()
+        assert (out_dir / "MCP.html").is_file()
+        assert (out_dir / "XENO_MIND.html").is_file()
+        assert (out_dir / "dashboard.svg").is_file()
+
+        sitemap_path = out_dir / "sitemap.xml"
+        assert sitemap_path.is_file()
+        rendered_el = ET.fromstring(sitemap_path.read_text(encoding="utf-8"))
+        rendered_locs = [el.text for el in rendered_el.findall("sm:url/sm:loc", ns)]
+        assert rendered_locs, "sitemap.xml contains no <loc> entries"
+        assert all(loc and loc.startswith(base) for loc in rendered_locs), f"non-canonical sitemap URL(s): {rendered_locs}"
+        for req in ("index.html", "MCP.html", "XENO_MIND.html"):
+            assert base + req in rendered_locs, f"missing {base + req} in sitemap.xml"
+
+        robots = (out_dir / "robots.txt").read_text(encoding="utf-8")
+        assert "User-agent: *" in robots
+        assert f"Sitemap: {base}sitemap.xml" in robots
 
 
 def test_docs_content_hygiene() -> None:

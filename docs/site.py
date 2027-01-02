@@ -12,8 +12,6 @@ import html
 import pathlib
 import shutil
 
-import markdown
-
 DOCS = pathlib.Path(__file__).resolve().parent
 OUT = DOCS / "_site"
 
@@ -106,6 +104,8 @@ def build_robots(base_url: str = SITE_URL) -> str:
 
 
 def main() -> None:
+    import markdown
+
     if OUT.exists():
         shutil.rmtree(OUT)
     OUT.mkdir(parents=True)

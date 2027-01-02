@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://bahira.github.io/xeno-lang/sitemap.xml
