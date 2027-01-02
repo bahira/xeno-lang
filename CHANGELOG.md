@@ -6,6 +6,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/), versions follow
 
 ## [Unreleased]
 
+### Added
+- **2027-01-02 — Clean-room `dice_bole` & `anchorkv_dp` stdlib kernels (`ba3f1f7`)**:
+  - [`lib/dice_bole.xl`](lib/dice_bole.xl) (6 `@export @no_alloc @no_io @pure` kernels: SplitMix64 counter-based DICE PRNG `dice_hash64`/`dice_u01_f64`/`dice_gumbel_f64`/`dice_score_tokens_f32` + Bole DeltaNet tree verify/commit `bole_deltanet_tree_verify_f32`/`bole_deltanet_tree_commit_f32`) and [`lib/anchorkv_dp.xl`](lib/anchorkv_dp.xl) (4 `@export @no_alloc @no_io` kernels: Proposition 1 break-even `anchorkv_breakeven_rho_f64`/`anchorkv_min_saving_spacing_i32` + exact `O(k·L²)` DP planner `anchorkv_plan_dp_i32` with `O(L)` `prev_dem` and `u8[128][128]` successor table).
+  - Tests: [`tests/test_dice_bole.py`](tests/test_dice_bole.py), [`tests/test_anchorkv_dp.py`](tests/test_anchorkv_dp.py) (`21 passed, 3 skipped, 17 subtests passed`); verified across C99 `-Wall -Wextra -Werror`, `wasm32-simd128`, `arm64-neon`, `sanitizers`, and `Shift-Left Gate` (CI [`53285697005`](https://github.com/bahira/xeno-lang/actions/runs/53285697005)).
+
 ## [2.6.1] - 2026-12-31
 
 ### Added
